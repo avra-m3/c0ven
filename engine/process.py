@@ -690,7 +690,6 @@ def main(argv: list[str] | None = None) -> int:
         cards=len(cards) or 2,
         usable_vram=card_size,
         card_vram=per_card_vram,
-        devices=devices,
         experts_per_layer=args.experts,
         prompt_chunk=args.prompt_chunk,
         kv_resident=args.kv_resident,
@@ -703,7 +702,7 @@ def main(argv: list[str] | None = None) -> int:
         arena_memlock=the_host.memlock if the_host and not os.environ.get("ENGINE_UNLOCKED_ARENA") else None,
         ram_max=round(args.ram_max * GIB) if args.ram_max is not None else None,
         hugetlb_pool=hugetlb_pool(args.hugepages and native, the_host),
-    )
+    ).placed(devices=devices)
     if the_host is not None and the_host.huge_page_size:
         options = dataclasses.replace(options, huge_page=the_host.huge_page_size)
     try:
@@ -851,7 +850,7 @@ def main(argv: list[str] | None = None) -> int:
     rule: CheckpointRule = model.checkpoint_rule(args.model if native else None, args.table_cache)
     engine = make_engine(args.backend, args.realtime, arch)
     controller = None
-    if inventory is not None and plan.replan is not None:
+    if inventory is not None and config.replan is not None:
         config = dataclasses.replace(config, ranks=placement.bind(cards, plan))
         controller = placement.Controller(inventory, options, config, plan, native)
     status = serve(

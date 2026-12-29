@@ -199,4 +199,4 @@ def open_config(
     def replan(o: PlanOptions) -> MemoryPlan:
         return choose_split(resize(o), o, resize, measure)
 
-    return replace(config, image_layout=protocol.ROW_IMAGE_LAYOUT), replace(mp, replan=replan)
+    return replace(config, image_layout=protocol.ROW_IMAGE_LAYOUT, replan=replan), mp

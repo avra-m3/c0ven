@@ -161,7 +161,7 @@ def test_balance_when_extra_capacity_would_be_idle(monkeypatch: pytest.MonkeyPat
         vram = a * GIB, b * GIB
         options = plan_options(cards=2, usable_vram=min(vram), card_vram=vram, slots=1, context=32768)
         chosen = memory_plan(TABLE, options)
-        balanced = memory_plan(TABLE, replace(options, equal=True))
+        balanced = memory_plan(TABLE, options.placed(equal=True))
         assert chosen.ranks
         assert not balanced.ranks
         assert (chosen.ranks[0].ff > chosen.ranks[1].ff) == (a > b)

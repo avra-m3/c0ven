@@ -7,6 +7,7 @@ model (ADR-0024, item 3).
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
@@ -28,7 +29,7 @@ from engine.models.qwen_family import (
     read_draft_shapes,
     vision_file,
 )
-from engine.models.qwen_vision import plan_with_vision
+from engine.models.qwen_vision import planner_with_vision
 
 if TYPE_CHECKING:
     from engine.scheduler import CheckpointRule
@@ -47,6 +48,18 @@ def memory_plan(
 ) -> MemoryPlan:
     """draft: a drafter directory, GGUF or checkpoint index whose tensors size the drafter. Without one, a served
     start (`served`, a model file) plans no drafter; the mock and the reference plan the committed MTP layer."""
+    return _planner(table, options, draft, served=served, model=model, table_cache=table_cache)(options)
+
+
+def _planner(
+    table: TensorTable,
+    options: PlanOptions,
+    draft: Path | None,
+    *,
+    served: bool,
+    model: Path | None,
+    table_cache: Path | None,
+) -> Callable[[PlanOptions], MemoryPlan]:
     shapes: dict[str, tuple[int, ...]] | None
     mtp_expert_bytes: tuple[int, int] | None
     if draft is not None:
@@ -65,7 +78,7 @@ def memory_plan(
             mtp_expert_bytes=mtp_expert_bytes,
         )
 
-    return plan_with_vision(size(options), options, table, size)
+    return planner_with_vision(options, table, size)
 
 
 @lru_cache(maxsize=4)
@@ -96,12 +109,13 @@ def open_config(
     table = table_of(model, table_cache)
     if model is not None:
         options = replace(options, draft=draft is not None)
-    mp = memory_plan(table, options, draft, served=model is not None, model=model, table_cache=table_cache)
+    replan = _planner(table, options, draft, served=model is not None, model=model, table_cache=table_cache)
     return open_from_plan(
         table,
         options,
-        mp,
+        replan(options),
         split_of,
+        replan=replan,
         served=model is not None,
         draft=draft,
         deterministic=deterministic,

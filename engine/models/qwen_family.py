@@ -570,13 +570,15 @@ def open_from_plan(
     mp: MemoryPlan,
     split_of: Callable[[str], SplitKind],
     *,
+    replan: Callable[[PlanOptions], MemoryPlan],
     served: bool,
     draft: Path | None,
     deterministic: bool,
     cpu_workers: int,
 ) -> tuple[OpenConfig, MemoryPlan]:
     """Build the ABI config for `mp` and `options`. A served model supplies its tensor offsets and splits;
-    the mock has none. `draft` is the optional drafter path. `ENGINE_CPU_WORKERS` overrides `cpu_workers`."""
+    the mock has none. `replan` retains only the metadata needed to size new targets.
+    `draft` is the optional drafter path. `ENGINE_CPU_WORKERS` overrides `cpu_workers`."""
     tensors = (
         tuple(
             Tensor(t.name, t.ggml_type, t.shard - 1, t.offset, t.nbytes, t.shape, split_of(t.name), t.layer)
@@ -600,4 +602,4 @@ def open_from_plan(
     )
     if served and table.shard_paths and is_safetensors(table.shard_paths[0]):
         config = replace(config, prepare=checkpoint(table.shard_paths[0]).prepare)
-    return config, mp
+    return replace(config, replan=replan), mp

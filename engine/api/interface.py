@@ -19,12 +19,15 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 import numpy as np
 import numpy.typing as npt
 
 import protocol
+
+if TYPE_CHECKING:
+    from engine.memory_plan import MemoryPlan, PlanOptions
 
 PAGE_CELLS = 4
 """Cells per KV page: one indexer block (DESIGN.md, section 4). Also in the layout header the core and kernels share."""
@@ -208,6 +211,9 @@ class OpenConfig:
     disables confidence-based prefix selection for a lone writer. Shared rounds then pool timings across writer
     counts, price CPU expert misses per row and can skip drafting without two plain-step timings or a predicted
     2% speed gain."""
+    replan: Callable[[PlanOptions], MemoryPlan] | None = field(default=None, compare=False, repr=False)
+    """Size a new placement from the open model's metadata. Raise PlanError if it cannot fit.
+    Lives with the engine, not in the serialisable memory accounting sent between processes."""
     prepare: Callable[[OpenConfig], OpenConfig] | None = None
     """Optional one-time file adapter at native open. Return a config for the planned layout or raise
     OSError or ValueError. Planning and warm wake never run this hook."""

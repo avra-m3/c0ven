@@ -219,7 +219,7 @@ class Controller:
         """
         try:
             source, prior, facts = self.config, self.plan, self.active
-            replan = prior.replan
+            replan = source.replan
             if replan is None or facts is None:
                 raise PlanError("backend does not support live placement changes")
             cards, limits = self.inventory.select(request)
@@ -230,9 +230,8 @@ class Controller:
                 prior_groups.setdefault(entry.get("group"), []).append(source.ranks[i].pci)
             keep = tuple((g[0], g[1]) for g in prior_groups.values() if len(g) == 2)
             options = replace(
-                self.options,
+                self.options.placed(devices=members(cards, limits, original=self.options.cards, keep=keep)),
                 draft=prior.options.draft,
-                devices=members(cards, limits, original=self.options.cards, keep=keep),
                 cards=len(cards),
                 card_vram=limits,
                 usable_vram=min(limits),
@@ -282,7 +281,7 @@ class Controller:
                 checkpoint_hugetlb=options.checkpoint_hugetlb,
                 huge_fallback_bytes=None if limit is None else max(0, limit - plan.host_bytes),
             )
-            return Prepared(source, config, replace(plan, replan=replan), room, estimate, pinned)
+            return Prepared(source, config, plan, room, estimate, pinned)
         except (ValueError, OSError, MemoryError, OverflowError, KeyError, IndexError) as exc:
             return protocol.Placement("failed", {"error": str(exc) or type(exc).__name__})
 
