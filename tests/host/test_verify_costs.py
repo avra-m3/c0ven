@@ -119,6 +119,12 @@ def test_matrix_rejects_missing_pairs_mixed_binaries_and_zero_cache_hit():
     assert f"{key}: sample counts differ (1 != 2)" in count.issues
 
 
+def test_instrumentation_uses_the_median_of_an_even_sample():
+    off = OverheadSample("short", HASH, False, {"request_ns": (10, 12)})
+    on = OverheadSample("short", HASH, True, {"request_ns": (11, 13)})
+    assert compare_instrumentation(off, on).deltas[0].change_percent == 100 * (12 / 11 - 1)
+
+
 def test_instrumentation_overhead_requires_same_binary_and_reports_unknown():
     off = OverheadSample("short", HASH, False, {"request_ns": (100, 110, 120)})
     on = OverheadSample("short", HASH, True, {"request_ns": (105, 115, 125)})

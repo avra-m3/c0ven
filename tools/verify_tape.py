@@ -1,6 +1,6 @@
 """Controlled replay tape and checkpoint-restore experiment checks.
 
-A run records unforced target scores and draft proposals before each forced token. Comparisons reject any observed
+A run records target scores and draft proposals before each continuation token. Comparisons reject any observed
 state, score, work, placement or backing difference and any silent full prefill. Unobserved evidence, or two
 uninterrupted runs that differ from each other, gives an unknown outcome. Checkpoint reuse is diagnostic only:
 restore resets drafting and omits the last row's logits, so acceptance never enables it.
@@ -9,7 +9,6 @@ restore resets drafting and omits the last row's logits, so acceptance never ena
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Sequence
 from dataclasses import dataclass, fields
 from typing import Literal
 
@@ -41,7 +40,7 @@ class CheckpointBinding:
 
 @dataclass(frozen=True)
 class Score:
-    """One unforced target candidate recorded before advancing the forced token."""
+    """A target candidate and its logit before the token advanced."""
 
     token: int
     logit: float
@@ -49,35 +48,12 @@ class Score:
 
 @dataclass(frozen=True)
 class Step:
-    """One forced continuation position with the unforced scores and draft proposals observed before it advanced."""
+    """One continuation token with the scores and draft proposals observed before it advanced."""
 
     position: int
     token: int
     scores: tuple[Score, ...] | None
     drafts: tuple[int, ...] | None = None
-
-
-def record_tape(
-    prefix: Sequence[int],
-    continuation: Sequence[int],
-    *,
-    score: Callable[[int, tuple[int, ...]], tuple[Score, ...] | None],
-    advance: Callable[[int, int], tuple[int, ...]],
-) -> tuple[Step, ...]:
-    """Record unforced scores and draft proposals before advancing each forced token in order.
-
-    `score(position, tokens_before)` returns the unforced target candidates before the step; `advance(position,
-    token)` feeds the fixed token and returns the draft proposals observed. Raising leaves the partial tape out.
-    """
-    steps: list[Step] = []
-    before = list(prefix)
-    for offset, token in enumerate(continuation):
-        position = len(prefix) + offset
-        scores = score(position, tuple(before))
-        drafts = advance(position, token)
-        steps.append(Step(position, token, scores, drafts))
-        before.append(token)
-    return tuple(steps)
 
 
 @dataclass(frozen=True)
@@ -456,12 +432,3 @@ def evaluate_experiment(
     except ValueError as exc:
         return ReuseReport(None, (f"cost: {exc}",), None, True, REUSE_FOR_ACCEPTANCE, REUSE_LIMITATIONS)
     return ReuseReport(True, (), break_even, True, REUSE_FOR_ACCEPTANCE, REUSE_LIMITATIONS)
-
-
-def measured_break_even(profile: CostProfile, counts: Sequence[int] = (1, 2, 3, 4)) -> tuple[int | None, list[float]]:
-    """Observed savings at the supplied continuation counts and the first cheaper count among them."""
-    if not counts or any(n < 1 for n in counts):
-        raise ValueError("counts must be positive")
-    savings = [profile.savings_s(n) for n in counts]
-    first = next((n for n, saved in zip(counts, savings, strict=True) if saved >= 0), None)
-    return first, savings

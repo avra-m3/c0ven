@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from tools.verify_picks import Pick, parse_pick_line, parse_pick_lines
+from tools.verify_picks import Pick, parse_pick_line
 from tools.verify_tape import Score
 
 
@@ -18,10 +18,6 @@ def test_parse_pick_line_keeps_request_identity_and_candidates():
         (Score(-4, 1.5), Score(9, -0.225)),
     )
     assert parse_pick_line("PICK 0 0 7 7:1", request_id="req") == Pick("req", 0, 0, 7, (Score(7, 1.0),))
-    assert parse_pick_lines("noise\nPICK 0 0 7 7:1 8:0.5\nPICK 0 1 8 8:0.75 7:0.25\n", request_id="req") == (
-        Pick("req", 0, 0, 7, (Score(7, 1.0), Score(8, 0.5))),
-        Pick("req", 0, 1, 8, (Score(8, 0.75), Score(7, 0.25))),
-    )
 
 
 @pytest.mark.parametrize(
