@@ -31,7 +31,7 @@ def test_sizes_from_the_header():
     assert abi.MAX_CARDS == 8
     assert ctypes.sizeof(abi.CRank) == 40
     assert ctypes.sizeof(abi.CConfig) == 152
-    assert ctypes.sizeof(abi.CMigration) == 96
+    assert ctypes.sizeof(abi.CMigration) == 104
     assert ctypes.sizeof(abi.CTarget) == 104
     assert ctypes.sizeof(abi.CPartition) == 80
     assert ctypes.sizeof(abi.CInfo) == 1024

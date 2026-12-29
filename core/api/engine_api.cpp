@@ -2176,6 +2176,7 @@ engine_status engine_reshard(engine_ctx *e, const engine_target *target, engine_
       t.stats->pinned_bytes = drain.pinned();
       t.stats->direct_bytes = drain.transfer.direct_bytes();
       t.stats->bounced_bytes = drain.transfer.bounced_bytes();
+      t.stats->peer_bytes = drain.transfer.peer_bytes();
     }
     drain.commit();
     auto old = std::move(e->model);
@@ -2394,7 +2395,8 @@ uint32_t engine_abi_layout(engine_abi_row *table, uint32_t cap) {
       ROW(engine_target, kv_huge_bytes), ROW(engine_target, checkpoint_huge_bytes),
       ROW(engine_target, huge_fallback_bytes), ROW(engine_target, stats), SIZE(engine_target),
       ROW(engine_migration, device_bytes), ROW(engine_migration, host_bytes), ROW(engine_migration, pinned_bytes),
-      ROW(engine_migration, direct_bytes), ROW(engine_migration, bounced_bytes), SIZE(engine_migration),
+      ROW(engine_migration, direct_bytes), ROW(engine_migration, bounced_bytes), ROW(engine_migration, peer_bytes),
+      SIZE(engine_migration),
       ROW(engine_partition, group), ROW(engine_partition, rank), ROW(engine_partition, layers_first),
       ROW(engine_partition, layers_end), ROW(engine_partition, ff_first), ROW(engine_partition, ff_end),
       ROW(engine_partition, keys_first), ROW(engine_partition, keys_end), ROW(engine_partition, q_first),
