@@ -1441,10 +1441,10 @@ void Model::record_head(ze::List &L, Card &card, const StepPlan *plan, uint32_t 
     uint32_t post = shape_.hc_lr, lw = shape_.hc_lr + shape_.hc;
     L.launch(common("matvec_bf16_ks"), {card.out_down, shape_.hc_lr, shape_.hc_dim(), card.n, shape_.hc_dim(),
                                         &plan->nrows, card.lr, lw, mode_silu, quarter, post}, shape_.hc_lr, 1, 1, 256);
-    uint32_t lpr = bf16_lanes(shape_.hc_lr);
+    const auto bf = kernel_layout::select_matvec_bf16(lib_->arch(dev), bf16_lanes(shape_.hc_lr));
     L.launch(common("matvec_bf16"), {card.out_up, shape_.hc_dim(), shape_.hc_lr, card.lr, lw, W, card.a,
-                                     shape_.hc_dim(), zero, one, lpr},
-             (shape_.hc_dim() + 64 / lpr - 1) / (64 / lpr), 1, 1, 64);
+                                     shape_.hc_dim(), zero, one, bf.lpr},
+             bf.groups_n(shape_.hc_dim()), 1, 1, bf.local_x);
   }
   L.launch(q4("hc_mix"), {card.n, card.a, plan, card.x}, shape_.embd / 64, W, 1, 64);
   uint32_t units = shape_.embd / 32 * W;

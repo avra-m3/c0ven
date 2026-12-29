@@ -336,13 +336,13 @@ REQD_SG __kernel void quantize_a8_last(__global const float *x, uint K, uint x_s
 
 // y[t * y_stride + r] = post(scale * W[r] . x_t) for a BF16 matrix of rows x K (K a multiple of 8 lpr) and f32
 // activations, t < ntok <= BF_MAXT. post is the identity (mode 0), SiLU (1) or the sigmoid (2). lpr lanes share a row
-// (16, 8, 4 or 2), so a sub-group takes 16 / lpr rows; 4 sub-groups per work-group: groups ceil(rows / (64 / lpr)), 64.
+// (16, 8, 4 or 2), so a sub-group takes 16 / lpr rows; work-groups hold 1 or 4 sub-groups (get_num_sub_groups()).
 // Each lane reads 8 weights (16 bytes) at a time, and every token reuses them.
 #define BF_MAXT STEP_ROWS
 REQD_SG __kernel void matvec_bf16(__global const ushort *W, uint rows, uint K, __global const float *x, uint x_stride,
                                   uint ntok, __global float *y, uint y_stride, uint mode, float scale, uint lpr) {
   const uint lane = sg_lane(), sub = lane % lpr;
-  uint r = (get_group_id(0) * 4 + sg_id()) * (SG_SIZE / lpr) + lane / lpr;
+  uint r = (get_group_id(0) * get_num_sub_groups() + sg_id()) * (SG_SIZE / lpr) + lane / lpr;
   const bool valid = r < rows;
   if (!valid) r = rows - 1;
   __global const ushort *w = W + (ulong)r * K;
