@@ -39,7 +39,7 @@ class KvShareVm {
   };
 
   uint64_t blk = 0;
-  uint32_t max_experts = 0;
+  BankRows banks{0, 0};  // borrows the model's target offsets
   std::vector<KvRegionSpec> kv_specs;
   std::vector<uint64_t> slot_bytes;  // per layer
   std::vector<CardRegions> cards;
@@ -56,7 +56,8 @@ class KvShareVm {
   }
 
   uint32_t cache_slots(uint32_t l, size_t blocks) const {
-    return vm_cache_slots(cards.at(0).cache.at(l).fixed, blk, slot_bytes.at(l), max_experts, blocks);
+    if (!slot_bytes.at(l)) throw std::invalid_argument("empty cache slot");
+    return vm_cache_slots(cards.at(0).cache.at(l).fixed, blk, slot_bytes[l], banks.range(l).count, blocks);
   }
 
   uint32_t cache_slots_now(uint32_t l) const {
@@ -125,12 +126,14 @@ class KvShareVm {
     const size_t need = blocks_needed_for_kv(target_pages);
     const size_t spare = spare_blocks();
     if (need <= spare) return {};
-    const uint32_t layers = uint32_t(slot_bytes.size());
+    const uint32_t layers = banks.size();
+    if (slot_of.size() != layers || slot_bytes.size() != layers || cards.at(0).cache.size() != layers)
+      throw std::invalid_argument("incomplete cache eviction table");
     std::vector<LayerSlots> state(layers);
     for (uint32_t l = 0; l < layers; ++l) state[l] = {0, cards[0].cache[l].blocks.size(), slot_of[l], {}};
     std::vector<size_t> want_blocks = {need - spare};
     auto sfn = [this](uint32_t l, size_t b) { return cache_slots(l, b); };
-    const auto choices = plan_cache_eviction(max_experts, want_blocks, use, state, sfn);
+    const auto choices = plan_cache_eviction(banks, want_blocks, use, state, sfn);
     std::vector<LayerEvict> out;
     out.reserve(choices.size());
     for (const auto &ch : choices) {
@@ -156,19 +159,29 @@ class KvShareVm {
                                          std::span<const std::span<const int32_t>> slot_of,
                                          std::span<const std::span<const uint32_t>> uncached,
                                          uint32_t max_refills) const {
-    const uint32_t layers = uint32_t(slot_bytes.size());
+    const uint32_t layers = banks.size();
+    if (slot_of.size() != layers || uncached.size() != layers || slot_bytes.size() != layers ||
+        cards.at(0).cache.size() != layers)
+      throw std::invalid_argument("incomplete cache refill table");
     std::vector<LayerSlots> state(layers);
     for (uint32_t l = 0; l < layers; ++l)
       state[l] = {0, cards[0].cache[l].blocks.size(), slot_of[l], uncached[l]};
     std::vector<size_t> spare = {spare_blocks()};
     auto sfn = [this](uint32_t l, size_t b) { return cache_slots(l, b); };
-    return plan_cache_refills(max_experts, spare, use, state, sfn, max_refills);
+    return plan_cache_refills(banks, spare, use, state, sfn, max_refills);
   }
 
   bool map_cache_for_slot(uint32_t l, int32_t slot) {
     if (slot < 0) return false;
-    size_t target = cards[0].cache[l].blocks.size();
-    while (cache_slots(l, target) <= uint32_t(slot)) ++target;
+    if (uint32_t(slot) >= banks.range(l).count || !blk || !slot_bytes.at(l))
+      throw std::invalid_argument("invalid cache slot");
+    const auto fixed = cards.at(0).cache.at(l).fixed;
+    const size_t target = vm_region_blocks(fixed, blk, slot_bytes[l], 1, uint32_t(slot) + 1);
+    for (const auto &card : cards) {
+      const auto &cache = card.cache.at(l);
+      if (cache.fixed != fixed || target > cache.blocks.size() + card.spare.size())
+        throw std::logic_error("cache slot does not fit on every rank");
+    }
     bool moved = false;
     for (auto &card : cards) {
       if (card.cache[l].blocks.size() < target)
