@@ -12,7 +12,9 @@
 #include "ggml.h"
 #include "load/gguf.h"
 #include "load/runs.h"
+#include "models/shared/align.h"
 #include "models/shared/kernel_layout.h"
+#include "models/shared/quant_ops.h"
 #include "moe_tile.h"
 #include "quant.h"
 #include "test_util.h"
@@ -21,13 +23,6 @@
 using namespace engine;
 
 namespace {
-
-std::string lower(std::string s) {
-  for (auto &c : s) c = (char)std::tolower(c);
-  return s;
-}
-
-uint64_t align256(uint64_t x) { return (x + 255) & ~255ull; }
 
 // With unit activations these blocks expose rounding the scale before the weight.
 std::vector<uint8_t> cancellation_block(uint32_t type) {
@@ -96,7 +91,7 @@ int main() {
     auto *dO = static_cast<uint16_t *>(rt.alloc_host((size_t)rows * K * 2));
     L.copy(dW, runs.data(), runs.size());
     uint32_t zero = 0;
-    L.launch(lib.get(card, "qgemm_" + lower(ggml_type_label(type)), "dequant_f16"),
+    L.launch(lib.get(card, model_ops::qgemm_module(type), "dequant_f16"),
              {dW, rows, bpr, zero, units, dO, K, grids}, (rows * units + 63) / 64, 1, 1, 64);
     L.synchronize();
     std::vector<double> ref(wf.begin(), wf.end());
@@ -104,7 +99,7 @@ int main() {
     ck.check(what.c_str(), ref, dO);
     if (lib.arch(card).prefer_packed_gemm && rows % 8 == 0) {
       auto *packed = static_cast<uint16_t *>(rt.alloc_host((size_t)rows * K * 2, 64));
-      L.launch(lib.get(card, "qgemm_" + lower(ggml_type_label(type)), "dequant_packed"),
+      L.launch(lib.get(card, model_ops::qgemm_module(type), "dequant_packed"),
                {dW, rows, bpr, units, packed, grids}, (units + 7) / 8, rows / 8, 1, 64);
       L.synchronize();
       for (uint32_t r = 0; r < rows; r++)
@@ -153,13 +148,13 @@ int main() {
     std::vector<uint8_t> buf;
     uint64_t up_off;
     if (file) {
-      up_off = align256(half * rb);
+      up_off = shared::align256(half * rb);
       buf.assign(2 * up_off, 0);
       std::memcpy(buf.data(), gd + f0 * rb, half * rb);
       std::memcpy(buf.data() + up_off, ud + f0 * rb, half * rb);
     } else {
       uint64_t sb = runs_bytes(type, (uint64_t)half * bpr);
-      up_off = align256(sb);
+      up_off = shared::align256(sb);
       buf.assign(2 * up_off, 0);
       to_runs(type, {{gd, rb, f0, half, 0, bpr}}, buf.data());
       to_runs(type, {{ud, rb, f0, half, 0, bpr}}, buf.data() + up_off);
@@ -180,7 +175,7 @@ int main() {
     auto *dW = static_cast<uint8_t *>(rt.alloc_device(card, buf.size() + QUANT_FILE_PAD));
     L.copy(dW, buf.data(), buf.size());
     uint64_t slot_bytes = buf.size();
-    const std::string base = "qgemm_" + lower(ggml_type_label(type)) + (file ? "_file" : "");
+    const std::string base = model_ops::qgemm_module(type, file);
     const auto gl = kernel_layout::select_qgemm_gate_up(lib.arch(card), type, half, E, file, lib.spirv(card),
                                                         lib.has_module(card, base + "_wide"));
     const std::string &mod = gl.module;
@@ -242,7 +237,7 @@ int main() {
     L.copy(dW, buf.data(), buf.size());
     std::fill(dOut, dOut + (size_t)nasg * E, 0x7e00);
     uint64_t slot_bytes = buf.size(), down_off = 0;
-    std::string mod = "qgemm_" + lower(ggml_type_label(type)) + (file ? "_file" : "");
+    std::string mod = model_ops::qgemm_module(type, file);
     L.launch(lib.get(card, mod, "moe_down_t"),
              {dW, slot_bytes, down_off, dTiles, dN, E, bpr, b0, dH, half, dOut, grids}, E / 64, 2, 1, 64);
     L.synchronize();
@@ -284,7 +279,7 @@ int main() {
   // A band spans two experts. The last tile is partial and the grid extends past the list.
   for (uint32_t type : {QT_Q5_K, QT_Q6_K}) {
     constexpr uint32_t rows = 2048, k = 256, n = 4 * MOE_TILE + 11;
-    const uint64_t slot = align256(runs_bytes(type, rows));
+    const uint64_t slot = shared::align256(runs_bytes(type, rows));
     std::vector<uint8_t> weights(2 * slot + QUANT_FILE_PAD);
     for (uint32_t e = 0; e < 2; ++e) {
       auto blocks = test::random_blocks(type, rows, rng);
@@ -301,7 +296,7 @@ int main() {
     L.copy(w, weights.data(), weights.size());
     L.copy(in, h.data(), h.size() * 2);
     auto *out = static_cast<uint16_t *>(rt.alloc_host((n + 1) * rows * 2));
-    const std::string mod = "qgemm_" + lower(ggml_type_label(type));
+    const std::string mod = model_ops::qgemm_module(type);
     auto product = [&](const std::string &module, uint32_t height) {
       std::fill_n(out, (n + 1) * rows, 0x7e00);
       L.launch(lib.get(card, module, "moe_down_t"),

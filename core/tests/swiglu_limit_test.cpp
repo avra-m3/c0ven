@@ -10,36 +10,16 @@
 
 #include "ggml.h"
 #include "load/runs.h"
+#include "models/shared/align.h"
 #include "moe_tile.h"
 #include "quant.h"
+#include "quant_reference.h"
 #include "test_util.h"
 #include "ze/library.h"
 
 using namespace engine;
 
 namespace {
-
-// The a8 rule of kernels/common.cl, on the host.
-std::vector<uint8_t> quantize_a8(const std::vector<float> &x) {
-  size_t K = x.size();
-  std::vector<uint8_t> a(K + K / 8);
-  for (size_t u = 0; u < K / 32; u++) {
-    float amax = 0;
-    for (int i = 0; i < 32; i++) amax = std::fmax(amax, std::fabs(x[32 * u + i]));
-    float d = amax / 127.0f, id = d != 0 ? 1.0f / d : 0.0f;
-    for (int i = 0; i < 32; i++) a[32 * u + i] = (uint8_t)(int8_t)std::round(x[32 * u + i] * id);
-    std::memcpy(a.data() + K + 4 * u, &d, 4);
-  }
-  return a;
-}
-
-double a8_value(const std::vector<uint8_t> &a, size_t K, size_t i) {
-  float d;
-  std::memcpy(&d, a.data() + K + 4 * (i / 32), 4);
-  return (double)d * (int8_t)a[i];
-}
-
-uint64_t align256(uint64_t x) { return (x + 255) & ~255ull; }
 
 // The SwiGLU with limit L (0: none), as kernels/include/swiglu.h defines it.
 double swiglu(double g, double u, double L) {
@@ -114,14 +94,14 @@ int main() {
   std::vector<double> g8((size_t)nasg * rows), u8(g8.size()), g16(g8.size()), u16(g8.size());
   std::vector<uint8_t> act;
   for (uint32_t t = 0; t < NTOK; t++) {
-    auto a = quantize_a8(x[t]);
+    auto a = test::quantize_a8(x[t]);
     act.insert(act.end(), a.begin(), a.end());
     for (uint32_t j = 0; j < PER; j++) {
       const uint32_t m = t * PER + j, e = expert_of(m);
       for (uint32_t r = 0; r < rows; r++) {
         double ga = 0, ua = 0, gh = 0, uh = 0;
         for (uint32_t i = 0; i < K; i++) {
-          double xa = a8_value(a, K, i), xh = ggml_fp16_to_fp32(ggml_fp32_to_fp16(x[t][i]));
+          double xa = test::a8_value(a, K, i), xh = ggml_fp16_to_fp32(ggml_fp32_to_fp16(x[t][i]));
           ga += gw[e][(size_t)r * K + i] * xa;
           ua += uw[e][(size_t)r * K + i] * xa;
           gh += gw[e][(size_t)r * K + i] * xh;
@@ -148,7 +128,7 @@ int main() {
   }
 
   // The decode step's kernels: the experts in the runs layout, one slot each, gate then up; one group per expert.
-  const uint64_t mat = align256(runs_bytes(type, (uint64_t)rows * bpr)), slot_bytes = 2 * mat, up_off = mat;
+  const uint64_t mat = shared::align256(runs_bytes(type, (uint64_t)rows * bpr)), slot_bytes = 2 * mat, up_off = mat;
   std::vector<uint8_t> host(NEXP * slot_bytes);
   for (uint32_t e = 0; e < NEXP; e++) {
     to_runs(type, {{gq[e].data(), rb, 0, rows, 0, bpr}}, host.data() + e * slot_bytes);
@@ -198,7 +178,7 @@ int main() {
   }
 
   // The prompt path's kernel, the experts in the file's layout: the assignments grouped by expert, one tile each.
-  const uint64_t pup_off = align256(rows * rb), pslot = 2 * pup_off;
+  const uint64_t pup_off = shared::align256(rows * rb), pslot = 2 * pup_off;
   std::vector<uint8_t> pbuf(NEXP * pslot, 0);
   for (uint32_t e = 0; e < NEXP; e++) {
     std::memcpy(pbuf.data() + e * pslot, gq[e].data(), rows * rb);

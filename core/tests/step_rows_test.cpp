@@ -15,25 +15,13 @@
 #include "models/shared/kernel_layout.h"
 #include "moe_tile.h"
 #include "step.h"
+#include "quant_reference.h"
 #include "test_util.h"
 #include "ze/library.h"
 
 using namespace engine;
 
 namespace {
-
-uint16_t to_bf16(float f) {
-  uint32_t u;
-  std::memcpy(&u, &f, 4);
-  return (uint16_t)((u + (0x7fffu + ((u >> 16) & 1))) >> 16);
-}
-
-float from_bf16(uint16_t h) {
-  uint32_t u = (uint32_t)h << 16;
-  float f;
-  std::memcpy(&f, &u, 4);
-  return f;
-}
 
 struct Group {
   int32_t slot;
@@ -109,7 +97,7 @@ void check_combine(ze::Runtime &rt, ze::Library &lib, ze::List &L, uint32_t card
           for (uint32_t i = 0; i < Q_EMBD; i++) {
             const size_t j = base + i;
             const double v = R[j] * rs * gamma[s * Q_EMBD + i];
-            EXPECT(std::abs(out[j] - v) < 1e-5 && bf[j] == to_bf16(out[j]), "norm at %zu", j);
+            EXPECT(std::abs(out[j] - v) < 1e-5 && bf[j] == test::to_bf16(out[j]), "norm at %zu", j);
           }
         }
       }
@@ -142,7 +130,7 @@ void check_matvec_bf16(ze::Runtime &rt, ze::Library &lib, ze::List &L, uint32_t 
   auto *got = static_cast<float *>(rt.alloc_host(out_n * sizeof(float)));
   std::vector<uint16_t> hW((size_t)rows * K);
   std::vector<float> hX((size_t)max_t * K);
-  for (auto &v : hW) v = to_bf16(normal(rng) * 0.05f);
+  for (auto &v : hW) v = test::to_bf16(normal(rng) * 0.05f);
   for (auto &v : hX) v = normal(rng);
   L.copy(W, hW.data(), hW.size() * sizeof(uint16_t));
   L.copy(X, hX.data(), hX.size() * sizeof(float));
@@ -188,8 +176,8 @@ void check_hpg_bf16(ze::Runtime &rt, ze::Library &lib, ze::List &L, uint32_t car
                   Shape{1025, 2560, 1025, 0, 1025, 1.0f, false},
                   Shape{1025, 112, 1025, 0, 1030, 1.0f, true}}) {
     std::vector<uint16_t> hW((size_t)s.rows * s.K), hX((size_t)STEP_MAX_ROWS * s.K);
-    for (auto &v : hW) v = to_bf16(normal(rng) * 0.05f);
-    for (auto &v : hX) v = to_bf16(normal(rng));
+    for (auto &v : hW) v = test::to_bf16(normal(rng) * 0.05f);
+    for (auto &v : hX) v = test::to_bf16(normal(rng));
     const size_t y_n = (size_t)STEP_MAX_ROWS * s.stride, yb_n = (size_t)STEP_MAX_ROWS * s.post_rows;
     auto *dW = static_cast<uint16_t *>(rt.alloc_device(card, hW.size() * 2));
     auto *dX = static_cast<uint16_t *>(rt.alloc_device(card, hX.size() * 2));
@@ -215,7 +203,7 @@ void check_hpg_bf16(ze::Runtime &rt, ze::Library &lib, ze::List &L, uint32_t car
         for (uint32_t r = 0; r < s.rows; r++) {
           double ref = 0.0;
           for (uint32_t k = 0; k < s.K; k++)
-            ref += (double)from_bf16(hW[(size_t)r * s.K + k]) * from_bf16(hX[(size_t)t * s.K + k]);
+            ref += (double)test::from_bf16(hW[(size_t)r * s.K + k]) * test::from_bf16(hX[(size_t)t * s.K + k]);
           if (r < s.post_rows) {
             ref *= s.scale;
             if (s.mode == 1) ref = ref / (1.0 + std::exp(-ref));
@@ -224,7 +212,7 @@ void check_hpg_bf16(ze::Runtime &rt, ze::Library &lib, ze::List &L, uint32_t car
           big = std::max(big, std::abs(ref));
           worst = std::max(worst, std::abs(ref - dY[(size_t)t * s.stride + r]));
           if (s.yb && r < s.post_rows)
-            EXPECT(dYb[(size_t)t * s.post_rows + r] == to_bf16(dY[(size_t)t * s.stride + r]),
+            EXPECT(dYb[(size_t)t * s.post_rows + r] == test::to_bf16(dY[(size_t)t * s.stride + r]),
                    "%s yb mismatch", mv.entry);
         }
         for (uint32_t r = s.rows; r < s.stride; r++)
@@ -246,8 +234,8 @@ void check_hpg_bf16(ze::Runtime &rt, ze::Library &lib, ze::List &L, uint32_t car
     const uint32_t hc_dim = Q_HC * uc.embd;
     std::vector<uint16_t> hW((size_t)hc_dim * uc.hc_lr), hLrb((size_t)STEP_MAX_ROWS * uc.hc_lr);
     std::vector<float> hN((size_t)STEP_MAX_ROWS * hc_dim);
-    for (auto &v : hW) v = to_bf16(normal(rng) * 0.05f);
-    for (auto &v : hLrb) v = to_bf16(normal(rng));
+    for (auto &v : hW) v = test::to_bf16(normal(rng) * 0.05f);
+    for (auto &v : hLrb) v = test::to_bf16(normal(rng));
     for (auto &v : hN) v = normal(rng);
     auto *dW = static_cast<uint16_t *>(rt.alloc_device(card, hW.size() * 2));
     auto *dLrb = static_cast<uint16_t *>(rt.alloc_device(card, hLrb.size() * 2));
@@ -272,14 +260,14 @@ void check_hpg_bf16(ze::Runtime &rt, ze::Library &lib, ze::List &L, uint32_t car
             double a = 0.0;
             const uint16_t *wr = hW.data() + ((size_t)i * Q_HC + s) * uc.hc_lr;
             for (uint32_t k = 0; k < uc.hc_lr; k++)
-              a += (double)from_bf16(wr[k]) * from_bf16(hLrb[(size_t)m * uc.hc_lr + k]);
+              a += (double)test::from_bf16(wr[k]) * test::from_bf16(hLrb[(size_t)m * uc.hc_lr + k]);
             mix += (double)hN[(size_t)m * hc_dim + (size_t)s * uc.embd + i] / (1.0 + std::exp(-a));
           }
           mix /= (double)Q_HC;
           const size_t idx = (size_t)m * uc.embd + i;
           EXPECT(std::abs(dX[idx] - mix) <= 1e-4 * std::max(1.0, std::abs(mix)),
                  "%s %s T=%u i=%u err %g", uc.mod, up.entry, ntok, i, std::abs(dX[idx] - mix));
-          EXPECT(dXb[idx] == to_bf16(dX[idx]), "%s %s xb mismatch", uc.mod, up.entry);
+          EXPECT(dXb[idx] == test::to_bf16(dX[idx]), "%s %s xb mismatch", uc.mod, up.entry);
         }
       }
     }
@@ -390,14 +378,14 @@ int main() {
     std::mt19937 rng(11);
     std::normal_distribution<float> normal(0.0f, 1.0f);
     std::vector<uint16_t> W((size_t)N * K), X((size_t)STEP_MAX_ROWS * K);
-    for (auto &w : W) w = to_bf16(normal(rng) * 0.05f);
-    for (auto &x : X) x = to_bf16(normal(rng));
+    for (auto &w : W) w = test::to_bf16(normal(rng) * 0.05f);
+    for (auto &x : X) x = test::to_bf16(normal(rng));
     const size_t size = (size_t)STEP_MAX_ROWS * N;
     std::vector<double> ref(size);
     double big = 0, worst = 0;
     for (size_t i = 0; i < size; ++i) {
       for (uint32_t k = 0; k < K; ++k)
-        ref[i] += (double)from_bf16(W[i % N * K + k]) * from_bf16(X[i / N * K + k]);
+        ref[i] += (double)test::from_bf16(W[i % N * K + k]) * test::from_bf16(X[i / N * K + k]);
       big = std::max(big, std::abs(ref[i]));
     }
 
@@ -425,7 +413,7 @@ int main() {
           L.launch(kernel, {dW, N, K, K, dX, ntok, y, N, 0u, 1.f, N, ks, yb}, (N + 15) / 16, 1, 1, 16 * ks);
         L.synchronize();
         for (size_t i = 0; i < n * N; ++i) {
-          EXPECT(std::isfinite(y[i]) && yb[i] == to_bf16(y[i]), "missing or misrounded output at %zu", i);
+          EXPECT(std::isfinite(y[i]) && yb[i] == test::to_bf16(y[i]), "missing or misrounded output at %zu", i);
           worst = std::max(worst, std::abs(ref[i] - y[i]));
         }
         for (size_t i = n * N; i < size + N; ++i)

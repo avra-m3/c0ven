@@ -12,6 +12,7 @@
 
 #include "ggml.h"
 #include "qwen-family/vision_sizes.h"
+#include "quant_reference.h"
 #include "test_util.h"
 #include "ze/library.h"
 
@@ -22,13 +23,6 @@ namespace {
 struct Case {
   uint32_t gh, gw, heads, head, side, merge, grid;
 };
-
-float bf16_to_f32(uint16_t x) {
-  uint32_t u = (uint32_t)x << 16;
-  float f;
-  std::memcpy(&f, &u, 4);
-  return f;
-}
 
 int failures = 0;
 
@@ -164,7 +158,7 @@ int main() {
           const double inv = 1 / std::sqrt(v / D + 1e-6);
           for (uint32_t i = 0; i < D; i++) {
             ref[(size_t)t * D + i] = (xs[(size_t)t * D + i] - m) * inv * g[i] + b[i];
-            got[(size_t)t * D + i] = bf16_to_f32(out[(size_t)t * D + i]);
+            got[(size_t)t * D + i] = test::from_bf16(out[(size_t)t * D + i]);
           }
         }
         report("v_norm", ref, got, 1e-2);
@@ -246,7 +240,7 @@ int main() {
               double acc = 0;
               for (uint32_t i = 0; i < N; i++) acc += s[i] * ggml_fp16_to_fp32(v[(size_t)i * W + h * HDP + d]);
               aref[(size_t)t * D + h * HD + d] = acc / sum;
-              agot[(size_t)t * D + h * HD + d] = bf16_to_f32(o[(size_t)t * D + h * HD + d]);
+              agot[(size_t)t * D + h * HD + d] = test::from_bf16(o[(size_t)t * D + h * HD + d]);
             }
           }
         report("v_attn", aref, agot, 1e-2);
@@ -268,7 +262,7 @@ int main() {
         for (uint32_t t = 0; t < N; t++)
           for (uint32_t i = 0; i < ldo; i++) {
             ref[(size_t)t * ldo + i] = i < cols ? gelu_tanh((double)y[(size_t)t * ldy + i] + b[i]) : 0;
-            got[(size_t)t * ldo + i] = bf16_to_f32(out[(size_t)t * ldo + i]);
+            got[(size_t)t * ldo + i] = test::from_bf16(out[(size_t)t * ldo + i]);
           }
         report("v_bias_gelu", ref, got, 1e-2);
         rt.free(out);
@@ -324,7 +318,7 @@ int main() {
       for (uint32_t i = 0; i < n; i++) {
         const float x = xs[i];
         const float want = x <= -10 ? 0.0f : x >= 10 ? x : ggml_fp16_to_fp32(gtab[ggml_fp32_to_fp16(x)]);
-        bad += bf16_to_f32(out[i]) != bf(want);
+        bad += test::from_bf16(out[i]) != bf(want);
       }
       std::printf("gelu         %u of %u fp16 inputs differ %s\n", bad, n, bad ? "FAIL" : "ok");
       failures += bad != 0;

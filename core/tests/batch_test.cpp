@@ -9,35 +9,10 @@
 #include <fstream>
 
 #include "models/qwen4exp/model.h"
+#include "prompt_fixture.h"
 #include "test_util.h"
 
 using namespace engine;
-
-namespace {
-
-std::vector<int32_t> ints_after(const std::string &line, const std::string &key) {
-  std::vector<int32_t> v;
-  size_t p = line.find("\"" + key + "\":[");
-  if (p == std::string::npos) p = line.find("\"" + key + "\": [");
-  if (p == std::string::npos) return v;
-  p = line.find('[', p) + 1;
-  while (line[p] != ']') {
-    size_t q;
-    v.push_back(std::stoi(line.substr(p), &q));
-    p += q;
-    if (line[p] == ',') p++;
-  }
-  return v;
-}
-
-bool same(const std::vector<Candidate> &a, const std::vector<Candidate> &b) {
-  if (a.size() != b.size()) return false;
-  for (size_t i = 0; i < a.size(); i++)
-    if (a[i].token != b[i].token || std::memcmp(&a[i].logit, &b[i].logit, 4) != 0) return false;
-  return true;
-}
-
-}  // namespace
 
 int main(int argc, char **argv) {
   if (test::gpus() == 0) return test::no_gpu();
@@ -50,7 +25,7 @@ int main(int argc, char **argv) {
     std::ifstream pf(std::string(argv[1]) + "/prompts.jsonl");
     std::string line;
     while (std::getline(pf, line) && seqs.size() < S) {
-      auto t = ints_after(line, "tokens");
+      auto t = test::tokens_of(line);
       if (t.size() >= N) seqs.push_back(std::vector<int32_t>(t.begin(), t.begin() + N));
     }
   }
@@ -82,7 +57,7 @@ int main(int argc, char **argv) {
     for (uint32_t j = 0; j < STEP_MAX_RUN; j++) rows.push_back(row(0, i + j));
     auto out = model.step(rows.data(), STEP_MAX_RUN, true, i ? StepInput::prompt_last : StepInput::prompt_prefix);
     for (uint32_t j = 0; j < STEP_MAX_RUN; j++)
-      EXPECT(i && j + 1 == STEP_MAX_RUN ? same(out[j], alone[0][i + j]) : out[j].empty(), "prompt row %u", i + j);
+      EXPECT(i && j + 1 == STEP_MAX_RUN ? test::same_candidates(out[j], alone[0][i + j]) : out[j].empty(), "prompt row %u", i + j);
     model.commit(0, i, STEP_MAX_RUN);
   }
   // Rows of several sequences.
@@ -93,7 +68,7 @@ int main(int argc, char **argv) {
       std::vector<StepIn> rows;
       for (uint32_t s = 0; s < width; s++) rows.push_back(row(s, i));
       auto out = model.step(rows.data(), width);
-      for (uint32_t s = 0; s < width; s++) bad += !same(out[s], alone[s][i]);
+      for (uint32_t s = 0; s < width; s++) bad += !test::same_candidates(out[s], alone[s][i]);
     }
     std::printf("%u sequences per step: %u of %u rows differ from alone\n", width, bad, width * N);
     failures += bad != 0;
@@ -106,7 +81,7 @@ int main(int argc, char **argv) {
       std::vector<StepIn> rows;
       for (uint32_t k = 0; k < 4; k++) rows.push_back(row(3, i + k));
       auto out = model.step(rows.data(), 4);
-      for (uint32_t k = 0; k < 4; k++) bad += !same(out[k], alone[3][i + k]);
+      for (uint32_t k = 0; k < 4; k++) bad += !test::same_candidates(out[k], alone[3][i + k]);
     }
     std::printf("windows of 4 positions: %u of %u rows differ from alone\n", bad, N);
     failures += bad != 0;
@@ -131,7 +106,7 @@ int main(int argc, char **argv) {
         rows.push_back(r);
       }
       auto out = model.step(rows.data(), w, true);
-      for (uint32_t k = 0; k < accept; k++) bad += !same(out[k], alone[5][i + k]);
+      for (uint32_t k = 0; k < accept; k++) bad += !test::same_candidates(out[k], alone[5][i + k]);
       model.commit(5, i, accept);
       i += accept;
       windows++;
@@ -166,7 +141,7 @@ int main(int argc, char **argv) {
       auto out = model.step(rows.data(), (uint32_t)rows.size(), true);
       for (const CommitRun &run : runs) {
         const uint32_t k = run.slot - seq[0];
-        for (uint32_t j = 0; j < run.n; j++) bad += !same(out[run.row0 + j], alone[run.slot][run.pos0 + j]);
+        for (uint32_t j = 0; j < run.n; j++) bad += !test::same_candidates(out[run.row0 + j], alone[run.slot][run.pos0 + j]);
         at[k] += run.n;
         committed += run.n;
       }

@@ -12,34 +12,11 @@
 #include "load/runs.h"
 #include "models/shared/quant_ops.h"
 #include "quant.h"
+#include "quant_reference.h"
 #include "test_util.h"
 #include "ze/library.h"
 
 using namespace engine;
-
-namespace {
-
-// The a8 rule of kernels/common.cl, on the host.
-std::vector<uint8_t> quantize_a8(const std::vector<float> &x) {
-  size_t K = x.size();
-  std::vector<uint8_t> a(K + K / 8);
-  for (size_t u = 0; u < K / 32; u++) {
-    float amax = 0;
-    for (int i = 0; i < 32; i++) amax = std::fmax(amax, std::fabs(x[32 * u + i]));
-    float d = amax / 127.0f, id = d != 0 ? 1.0f / d : 0.0f;
-    for (int i = 0; i < 32; i++) a[32 * u + i] = (uint8_t)(int8_t)std::round(x[32 * u + i] * id);
-    std::memcpy(a.data() + K + 4 * u, &d, 4);
-  }
-  return a;
-}
-
-double a8_value(const std::vector<uint8_t> &a, size_t K, size_t i) {
-  float d;
-  std::memcpy(&d, a.data() + K + 4 * (i / 32), 4);
-  return (double)d * (int8_t)a[i];
-}
-
-}  // namespace
 
 int main() {
   if (test::gpus() == 0) return test::no_gpu();
@@ -76,7 +53,7 @@ int main() {
     for (uint32_t tk = 0; tk < capacity; tk++) {
       std::vector<float> x(K);
       for (auto &v : x) v = normal(rng) * (tk + 1);
-      a8[tk] = quantize_a8(x);
+      a8[tk] = test::quantize_a8(x);
       act.insert(act.end(), a8[tk].begin(), a8[tk].end());
     }
     auto *dW = static_cast<uint8_t *>(rt.alloc_device(card, runs.size()));
@@ -112,7 +89,7 @@ int main() {
         for (uint32_t tk = 0; tk < nt; tk++)
           for (uint64_t r = 0; r < rows; r++) {
             double ref = 0;
-            for (uint64_t i = 0; i < K; i++) ref += (double)wref[r * K + i] * a8_value(a8[tk], K, i);
+            for (uint64_t i = 0; i < K; i++) ref += (double)wref[r * K + i] * test::a8_value(a8[tk], K, i);
             maxref = std::max(maxref, std::fabs(ref));
             double e = std::fabs(ref - dY[tk * rows + r]);
             maxerr = std::isnan(e) ? INFINITY : std::max(maxerr, e);

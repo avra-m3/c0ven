@@ -1,7 +1,5 @@
 // Level 1 (docs/TESTING.md): the released Qwen4 decoder layout, its optional NextN block and packed weights.
 #include <array>
-#include <map>
-#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -9,134 +7,33 @@
 #include "models/qwen4/layout.h"
 #include "models/shared/qwen-family/packed_weights.h"
 #include "models/qwen4/shape.h"
-#include "models/shared/qwen-family/banks.h"
-#include "test_util.h"
+#include "qwen_shape_fixture.h"
 
-using engine::GgufTensor;
-using engine::GgufValue;
 using engine::qwen4::read_shape;
 using engine::qwen4::shape_mismatches;
-using engine::qwen_family::check_split;
 
-namespace {
-
-using Meta = std::map<std::string, GgufValue>;
-using Tensors = std::map<std::string, GgufTensor>;
-
-// File dimensions not fixed by the Qwen4 kernels.
-constexpr uint32_t kLayers = 40, kKeyHeads = 16, kValueHeads = 32, kFF = 512, kVocab = 248320, kExperts = 256;
-
-// The compress ratios of a file of this many layers: the indexer's block on every fourth layer.
-std::vector<int64_t> ratios_for(uint32_t layers) {
-  std::vector<int64_t> ratios(layers, 0);
-  for (uint32_t l = 3; l < layers; l += 4) ratios[l] = Q_IDX_BLOCK;
-  return ratios;
-}
-
-// The shared GGUF identifier is independent of the chosen decoder.
-Meta good_meta() {
-  Meta m;
-  const auto set = [&](const std::string &key, GgufValue v) { m["qwen4exp." + key] = std::move(v); };
-  set("embedding_length", (int64_t)Q_EMBD);
-  set("block_count", (int64_t)kLayers);
-  set("hyper_connection.count", (int64_t)Q_HC);
-  set("hyper_connection.low_rank", (int64_t)Q_HC_LR);
-  set("ssm.group_count", (int64_t)kKeyHeads);
-  set("ssm.time_step_rank", (int64_t)kValueHeads);
-  set("ssm.state_size", (int64_t)Q_GDN_D);
-  set("ssm.inner_size", (int64_t)(kValueHeads * Q_GDN_D));
-  set("ssm.conv_kernel", (int64_t)Q_GDN_CONV);
-  set("attention.head_count", (int64_t)Q_ATT_H);
-  set("attention.head_count_kv", (int64_t)Q_ATT_KV);
-  set("attention.key_length", (int64_t)Q_ATT_D);
-  set("attention.value_length", (int64_t)Q_ATT_D);
-  set("context_length", (int64_t)1048576);
-  set("rope.dimension_count", (int64_t)Q_ROT);
-  set("rope.freq_base", (double)Q_ROPE_BASE);
-  set("rope.dimension_sections", std::vector<int64_t>{Q_ROPE_SEC_T, Q_ROPE_SEC_H, Q_ROPE_SEC_W, 0});
-  set("attention.layer_norm_rms_epsilon", (double)Q_EPS);
-  set("attention.indexer.head_count", (int64_t)Q_IDX_H);
-  set("attention.indexer.key_length", (int64_t)Q_IDX_D);
-  set("attention.indexer.top_k", (int64_t)Q_IDX_TOPK);
-  set("attention.compress_ratios", ratios_for(kLayers));
-  set("full_attention_interval", (int64_t)4);
-  set("expert_count", (int64_t)kExperts);
-  set("expert_used_count", (int64_t)Q_USED);
-  set("expert_feed_forward_length", (int64_t)kFF);
-  set("expert_shared_feed_forward_length", (int64_t)kFF);
-  set("ple.head_vocab_sizes", std::vector<int64_t>(16, 1));
-  set("embedding_length_per_layer_input", (int64_t)128);
-  set("ple.ngram_size", (int64_t)Q_PLE_DIL);
-  set("ple.conv_kernel", (int64_t)4);
-  return m;
-}
-
-void add(Tensors &t, const std::string &name, std::vector<uint64_t> shape) {
-  GgufTensor g;
-  g.name = name;
-  g.shape = std::move(shape);
-  t[name] = g;
-}
-
-Tensors tensors_for(uint64_t experts, uint32_t layers = kLayers, uint32_t embd = Q_EMBD, uint32_t ff = kFF) {
-  Tensors t;
-  add(t, "output.weight", {embd, kVocab});
-  for (uint32_t l = 0; l < layers; l++) {
-    const std::string b = "blk." + std::to_string(l) + ".";
-    add(t, b + "ffn_gate_exps.weight", {embd, ff, experts});
-    add(t, b + "ffn_up_exps.weight", {embd, ff, experts});
-    add(t, b + "ffn_down_exps.weight", {ff, embd, experts});
-    add(t, b + "ffn_gate_inp.weight", {embd, experts});
-    if ((l + 1) % 4 != 0) {
-      add(t, b + "attn_qkv_gate.weight", {embd, 2 * (kKeyHeads + kValueHeads) * Q_GDN_D});
-      add(t, b + "ssm_beta_alpha.weight", {embd, 2 * kValueHeads});
-    }
-  }
-  return t;
-}
-
-std::vector<std::string> mismatches(const Meta &m, const Tensors &t) { return shape_mismatches(read_shape(m, t), t); }
-
-bool names(const std::vector<std::string> &bad, const std::string &text) {
-  for (const std::string &b : bad)
-    if (b.find(text) != std::string::npos) return true;
-  return false;
-}
-
-std::string read_error(const Meta &m, const Tensors &t) {
-  try {
-    read_shape(m, t);
-  } catch (const std::runtime_error &e) {
-    return e.what();
-  }
-  return "";
-}
-
-}  // namespace
+constexpr QwenFile file{
+    .layers = 40, .value_heads = 32, .ff = 512, .experts = 256,
+    .context = 1048576, .ple_input = 128, .packed = true,
+    .read = read_shape, .check = shape_mismatches,
+};
 
 int main() {
   // Qwen4-35B-A3B has the same expert count as Coder but a different embedding, router and attention layout.
   {
-    Meta m = good_meta();
-    auto t = tensors_for(kExperts);
+    Meta m = file.metadata();
+    auto t = file.tensors(file.experts);
     t["blk.0.ffn_down_exps.weight"].type = QT_Q4_K;
     const auto s = read_shape(m, t);
-    const auto banks = engine::qwen_family::bank_layout(s);
-    const auto &last = banks.target().back();
-    EXPECT(last.id == s.layers - 1 && last.layer == last.id && last.experts == kExperts && last.used == Q_USED,
-           "target bank IDs and routing width");
-    EXPECT(last.inputs == Q_EMBD && last.hidden == kFF && last.outputs == Q_EMBD && banks.draft().empty(),
-           "expert dimensions");
-    EXPECT(banks.experts() == s.layers * kExperts && banks.blocks(1, s.layers) == std::make_pair(1u, s.layers),
-           "target expert rows and cuts");
+    const auto banks = file.check_banks(s);
     engine::qwen_family::MtpShape head{};
     head.target.embd = Q_EMBD;
     head.experts = 512;
     head.used = Q_USED;
-    head.ff = kFF;
+    head.ff = file.ff;
     const auto with_head = engine::qwen_family::bank_layout(s, head);
     EXPECT(with_head.experts() == banks.experts() && with_head.draft().size() == 1 &&
-               with_head.draft()[0].id == kLayers && with_head.draft()[0].experts == 512,
+               with_head.draft()[0].id == file.layers && with_head.draft()[0].experts == 512,
            "a wider NextN bank has its own rows");
     EXPECT(shape_mismatches(s, t).empty(), "35B-A3B shape");
     EXPECT(s.idx_cells() == Q_IDX_CELLS && s.idx_cand() == Q_IDX_CAND, "QSA result and candidate row strides");
@@ -155,59 +52,59 @@ int main() {
     add(t, "blk.40.nextn.eh_proj.weight", {2 * Q_EMBD, Q_EMBD});
     EXPECT(read_shape(with_nextn, t).layers == 40, "accept a materialized NextN block");
     with_nextn["qwen4exp.nextn_predict_layers"] = (int64_t)2;
-    const auto tail_error = read_error(with_nextn, t);
+    const auto tail_error = file.read_error(with_nextn, t);
     EXPECT(tail_error.find("nextn_predict_layers") != std::string::npos &&
                tail_error.find("blk.39.") != std::string::npos,
            "NextN cannot hide a decoder block");
     with_nextn["qwen4exp.nextn_predict_layers"] = (int64_t)1;
     ratios.pop_back();
-    EXPECT(!read_error(with_nextn, t).empty(), "cannot truncate an incomplete per-block table");
+    EXPECT(!file.read_error(with_nextn, t).empty(), "cannot truncate an incomplete per-block table");
     with_nextn["qwen4exp.nextn_predict_layers"] = (int64_t)42;
-    EXPECT(!read_error(with_nextn, t).empty(), "cannot remove more than block_count layers");
+    EXPECT(!file.read_error(with_nextn, t).empty(), "cannot remove more than block_count layers");
     m["qwen4exp.expert_count"] = (int64_t)512;
-    EXPECT(mismatches(m, tensors_for(512)).empty(), "512 router rows");
+    EXPECT(file.mismatches(m, file.tensors(512)).empty(), "512 router rows");
     m["qwen4exp.expert_count"] = (int64_t)383;
-    EXPECT(mismatches(m, tensors_for(383)).empty(), "partial sub-group");
-    EXPECT(names(mismatches(m, t), "blk.0.ffn_gate_inp.weight"), "mismatched router metadata");
+    EXPECT(file.mismatches(m, file.tensors(383)).empty(), "partial sub-group");
+    EXPECT(names(file.mismatches(m, t), "blk.0.ffn_gate_inp.weight"), "mismatched router metadata");
     m["qwen4exp.expert_count"] = (int64_t)7;
     m["qwen4exp.expert_used_count"] = (int64_t)10;
     m["qwen4exp.hyper_connection.low_rank"] = (int64_t)320;
-    const auto bad = mismatches(m, t);
+    const auto bad = file.mismatches(m, t);
     EXPECT(names(bad, "expert_count") && names(bad, "expert_used_count") && names(bad, "hyper_connection.low_rank"),
            "do not mix independently supported sizes across shapes");
   }
 
   {
-    const auto m = good_meta();
-    auto t = tensors_for(kExperts);
+    const auto m = file.metadata();
+    auto t = file.tensors(file.experts);
     t["output.weight"].shape = {Q_EMBD / 2, 2ull * kVocab};
-    const auto error = read_error(m, t);
+    const auto error = file.read_error(m, t);
     EXPECT(error.find("output.weight") != std::string::npos &&
                error.find(std::to_string(Q_EMBD / 2)) != std::string::npos &&
                error.find(std::to_string(Q_EMBD)) != std::string::npos,
            "output.weight must match the embedding width");
     t["output.weight"].shape = {kVocab, Q_EMBD};
-    EXPECT(read_error(m, t).find("output.weight") != std::string::npos, "reject a transposed output.weight");
+    EXPECT(file.read_error(m, t).find("output.weight") != std::string::npos, "reject a transposed output.weight");
   }
 
   {
-    auto m = good_meta();
-    auto t = tensors_for(kExperts);
+    auto m = file.metadata();
+    auto t = file.tensors(file.experts);
     t.erase("blk.0.attn_qkv_gate.weight");
-    EXPECT(names(mismatches(m, t), "blk.0.attn_qkv_gate.weight is missing"), "require the packed GDN projection");
-    t = tensors_for(kExperts);
+    EXPECT(names(file.mismatches(m, t), "blk.0.attn_qkv_gate.weight is missing"), "require the packed GDN projection");
+    t = file.tensors(file.experts);
     m["qwen4exp.ssm.time_step_rank"] = (int64_t)kKeyHeads;
     m["qwen4exp.ssm.inner_size"] = (int64_t)(kKeyHeads * Q_GDN_D);
-    const auto bad = mismatches(m, t);
+    const auto bad = file.mismatches(m, t);
     EXPECT(names(bad, "blk.0.attn_qkv_gate.weight") && names(bad, "blk.0.ssm_beta_alpha.weight"),
            "both packed GDN projections must agree with the head counts");
   }
 
   {
-    auto m = good_meta();
+    auto m = file.metadata();
     m["qwen4exp.expert_feed_forward_length"] = (int64_t)256;
     m["qwen4exp.expert_shared_feed_forward_length"] = (int64_t)256;
-    auto t = tensors_for(kExperts, kLayers, Q_EMBD, 256);
+    auto t = file.tensors(file.experts, file.layers, 256);
     t["blk.0.ffn_down_exps.weight"].type = QT_Q8_0;
     add(t, "blk.0.ffn_down_shexp.weight", {256, Q_EMBD});
     t["blk.0.ffn_down_shexp.weight"].type = QT_Q4_K;
@@ -219,38 +116,38 @@ int main() {
   }
 
   {
-    const auto t = tensors_for(kExperts);
-    const auto s = read_shape(good_meta(), t);
+    const auto t = file.tensors(file.experts);
+    const auto s = read_shape(file.metadata(), t);
     EXPECT(names(check_split(s, t, 4), "card count 4"), "reject four cards for the decoder split");
     EXPECT(names(check_split(s, t, 0), "card count 0"), "reject zero cards before dividing");
   }
 
   {
-    auto t = tensors_for(kExperts);
+    auto t = file.tensors(file.experts);
     auto &gate = t.at("blk.0.ffn_gate_exps.weight");
     auto &up = t.at("blk.0.ffn_up_exps.weight");
     gate.type = QT_Q4_K;
     gate.bytes = engine::ggml_type_bytes(gate.type, gate.elements());
     up.type = QT_Q5_K;
     up.bytes = engine::ggml_type_bytes(up.type, up.elements());
-    const auto bad = mismatches(good_meta(), t);
+    const auto bad = file.mismatches(file.metadata(), t);
     EXPECT(bad.size() == 1 && names(bad, "blk.0.ffn_gate_exps.weight") && names(bad, "blk.0.ffn_up_exps.weight") &&
                names(bad, "Q4_K") && names(bad, "Q5_K"),
            "expert gate and up must use the same quantization type");
   }
 
   {
-    auto m = good_meta();
-    const auto t = tensors_for(kExperts);
+    auto m = file.metadata();
+    const auto t = file.tensors(file.experts);
     EXPECT(read_shape(m, t).ple_hist() == 9, "released PLE history is nine positions");
     m["qwen4exp.ple.conv_kernel"] = (int64_t)3;
-    EXPECT(names(mismatches(m, t), "ple.conv_kernel"), "reject a PLE convolution width of three");
+    EXPECT(names(file.mismatches(m, t), "ple.conv_kernel"), "reject a PLE convolution width of three");
   }
 
   {
-    auto m = good_meta();
+    auto m = file.metadata();
     m["qwen4exp.context_length"] = (int64_t)0;
-    EXPECT(names(mismatches(m, tensors_for(kExperts)), "context_length is 0"), "reject a zero trained context");
+    EXPECT(names(file.mismatches(m, file.tensors(file.experts)), "context_length is 0"), "reject a zero trained context");
   }
 
   // Quantised rows use block bytes for the cut, both in the staging buffer and in the shard.

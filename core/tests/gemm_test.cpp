@@ -12,24 +12,13 @@
 #include <vector>
 
 #include "ggml.h"
+#include "quant_reference.h"
 #include "test_util.h"
 #include "ze/library.h"
 
 using namespace engine;
 
 namespace {
-
-uint16_t to_bf16(float f) {
-  uint32_t u;
-  std::memcpy(&u, &f, 4);
-  return (uint16_t)((u + (0x7fffu + ((u >> 16) & 1))) >> 16);
-}
-float from_bf16(uint16_t h) {
-  uint32_t u = (uint32_t)h << 16;
-  float f;
-  std::memcpy(&f, &u, 4);
-  return f;
-}
 
 void check_tiles(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
   constexpr uint32_t pitch = 64, size = 17 * pitch, count = 16 * (8 + 16 + 16 + 16);
@@ -86,7 +75,7 @@ void check_packed(ze::Runtime &rt, ze::Library &lib, bool bf) {
   std::mt19937 rng(72);
   auto sample = [&] {
     float v = (int(rng() % 15) - 7) / 16.0f;
-    return bf ? to_bf16(v) : ggml_fp32_to_fp16(v);
+    return bf ? test::to_bf16(v) : ggml_fp32_to_fp16(v);
   };
   std::generate_n(w, N * K, sample);
   auto pack = lib.get(0, mod, "pack_gemm");
@@ -127,7 +116,7 @@ void check_packed(ze::Runtime &rt, ze::Library &lib, bool bf) {
       for (uint32_t t = 0; t < count; t++) {
         const uint32_t col = t * 17 % N;
         double sum = 0;
-        auto read = [&](uint16_t v) { return bf ? from_bf16(v) : ggml_fp16_to_fp32(v); };
+        auto read = [&](uint16_t v) { return bf ? test::from_bf16(v) : ggml_fp16_to_fp32(v); };
         for (uint32_t k = 0; k < K; k++) sum += read(x[t * K + k]) * read(w[col * K + k]);
         const uint32_t i = t * pitch + col;
         EXPECT(bf ? reinterpret_cast<float *>(y)[i] == sum : y[i] == ggml_fp32_to_fp16(float(sum)),
@@ -173,8 +162,8 @@ int main() {
       auto fill = [&](std::vector<uint16_t> &v, std::vector<double> &f, float sc) {
         for (size_t i = 0; i < v.size(); i++) {
           float x = normal(rng) * sc;
-          v[i] = bf ? to_bf16(x) : ggml_fp32_to_fp16(x);
-          f[i] = bf ? from_bf16(v[i]) : ggml_fp16_to_fp32(v[i]);
+          v[i] = bf ? test::to_bf16(x) : ggml_fp32_to_fp16(x);
+          f[i] = bf ? test::from_bf16(v[i]) : ggml_fp16_to_fp32(v[i]);
         }
       };
       fill(W, wf, 0.05f);
@@ -264,7 +253,7 @@ int main() {
                      (s.N + 127) / 128, (s.T + 63) / 64, 1, 64);
             L.synchronize();
             bool bf_ok = true;
-            for (size_t idx = 0; idx < n16 && bf_ok; idx++) bf_ok = hb[idx] == to_bf16(dY[idx]);
+            for (size_t idx = 0; idx < n16 && bf_ok; idx++) bf_ok = hb[idx] == test::to_bf16(dY[idx]);
             failures += !bf_ok;
             std::printf("bf16 T %4u N %4u K %5u mode %u: bf16 Y %s\n", s.T, s.N, s.K, mode, bf_ok ? "ok" : "FAIL");
             rt.free(hb);
