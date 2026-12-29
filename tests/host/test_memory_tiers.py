@@ -14,6 +14,7 @@ from engine.host import Card, Host
 from engine.memory_plan import GIB, SSD_TIER_HEADROOM, ModelMemory, PlanError, PlanOptions, plan
 from engine.models.qwen4exp.memory import model_memory
 from engine.models.qwen4exp.tensors import from_tsv
+from engine.models.shared.banks import BankLayout, ExpertBank
 from engine.process import report
 from tests.helpers import plan_options
 
@@ -566,20 +567,16 @@ def test_no_routes_given_leaves_the_reads_unknown():
     assert rows["ssd_token"].plan == ""
 
 
-def test_the_cores_count_is_the_truth_in_the_report():
-    """The core caches 40 a layer: VRAM scales to it, the arena keeps its experts, the SSD takes the rest."""
+def test_the_cores_mean_does_not_determine_any_tier_size():
     p = plan(three_tiers(), options(27))
     t = p.tiers
     assert t is not None
-    core = t.with_core(40)
-    assert core.vram == (48, 48, 32, 32)
-    assert core.arena == t.arena
-    assert core.ssd == (20, 20, 47, 47)
-    row = next(r for r in fit.tier_rows(p, 40) if r.key == "tier_vram")
-    assert row.plan.startswith("42-64_a_layer")
-    assert row.core.startswith("32-48_a_layer")
-    assert t.with_core(1000).vram == (100,) * 4
-    assert t.with_core(1000).arena == (0,) * 4
+    assert t.bytes_of((48, 48, 32, 32)) != t.bytes_of((32, 32, 48, 48))
+    for mean in (40, sum(t.vram) // 4):
+        rows = {row.key: row for row in fit.tier_rows(p, mean)}
+        assert rows["tier_vram"].plan.startswith("42-64_a_layer")
+        assert rows["tier_vram"].core == f"{mean}_a_layer,mean"
+        assert not any(rows[key].core for key in ("tier_arena", "tier_ssd", "ssd_token"))
 
 
 def test_huge_pages_are_reported_as_the_whole_process():
@@ -622,7 +619,7 @@ def test_the_report_after_a_load_holds_the_tiers(monkeypatch: pytest.MonkeyPatch
         version="t",
     )
     rows = {r.key: r for r in report(the_host, [card, card], p, 2, facts)[0]}
-    assert rows["tier_vram"].core.startswith("32-48_a_layer")
+    assert rows["tier_vram"].core == "40_a_layer,mean"
     assert rows["process_huge"].host == "3.00GiB"
 
 
@@ -670,3 +667,103 @@ def test_memlock_limits_ordinary_not_reserved_arena_pieces(pieces: int):
     assert p.arena_bytes <= pieces * GIB
     assert p.arena_hugetlb_claim == pieces * GIB
     assert p.arena_bytes >= pieces * GIB - 4 * max(m.layer_expert_bytes)
+
+
+def bank_ledger(counts: tuple[int, int]) -> ModelMemory:
+    target = (ExpertBank(12, 1, counts[0], 4, 8, 64, 8), ExpertBank(19, 4, counts[1], 8, 8, 32, 8))
+    draft = (ExpertBank(20, 0, 16, 2, 4, 16, 4),)
+    return three_tiers(
+        cards=1,
+        layers=2,
+        experts=sum(counts),
+        banks=BankLayout(target, (0, 3, 6), draft),
+        weights_per_card=0,
+        working_per_card=0,
+        expert_bytes=0,
+        layer_expert_bytes=(MIB, 2 * MIB),
+        engram_cache=0,
+        ssd_staging_ring=0,
+        prompt_host_ring=0,
+        routes_per_row=0,
+    )
+
+
+@pytest.mark.parametrize(
+    ("counts", "size", "vram"),
+    [((160, 160), 480, (160, 160)), ((64, 256), 576, (64, 218)), ((256, 64), 384, (256, 64))],
+)
+def test_bank_ledgers(counts: tuple[int, int], size: int, vram: tuple[int, int]):
+    model = bank_ledger(counts)
+    opts = replace(options(None), cards=1, usable_vram=500 * MIB)
+    for limit in (None, 0, 128):
+        placed = plan(model, replace(opts, experts_per_layer=limit))
+        t = placed.tiers
+        assert t is not None
+        assert t.bytes_of(counts) == size * MIB
+        assert t.bytes_of(t.vram) <= 500 * MIB
+        assert t.vram == (vram if limit is None else tuple(min(n, limit) for n in counts))
+        assert t.arena == (0, 0)
+        assert t.ssd == tuple(e - g for e, g in zip(counts, t.vram, strict=True))
+        assert placed.experts_cached == sum(t.vram)
+        assert placed.experts_total == sum(counts)
+    disk = plan(model, replace(opts, experts_per_layer=0)).tiers
+    assert disk is not None
+    assert disk.ssd_per_token() == (12, 20 * MIB)
+    with pytest.raises(PlanError, match="--experts"):
+        plan(model, replace(opts, experts_per_layer=max(counts) + 1))
+
+
+def test_different_k_weights_the_profile_and_traffic():
+    model = replace(bank_ledger((64, 256)), hit_curve=((0.5, 0.75),))
+    p = plan(model, replace(options(None), cards=1, usable_vram=320 * MIB))
+    t = p.tiers
+    assert t is not None
+    assert t.vram == (64, 128)
+    assert t.routing_shares() == pytest.approx((10 / 12, 0, 2 / 12))
+    assert t.ssd_per_token() == (2, 4 * MIB)
+    assert next(r for r in fit.tier_rows(p) if r.key == "ssd_token").plan.startswith("2.0_reads")
+
+
+def test_rank_slices_round_each_bank_before_the_next():
+    model = replace(
+        bank_ledger((64, 256)), cards=2, rank_slot_bytes=((MIB // 4, 3 * MIB // 4), (MIB // 2, 3 * MIB // 2))
+    )
+    opts = replace(
+        options(None), cards=2, usable_vram=144 * MIB, card_vram=(144 * MIB, 448 * MIB), vm_blocks=(8 * MIB, 32 * MIB)
+    )
+    for delta in (-1, 0, 1):
+        p = plan(model, replace(opts, card_vram=(144 * MIB, 448 * MIB + delta)))
+        t = p.tiers
+        assert t is not None
+        assert t.vram[0] == 64
+        assert t.vram[1] == (234 if delta < 0 else 256)
+        for rank, block in enumerate(opts.vm_blocks):
+            payload = (n * row[rank] for n, row in zip(t.vram, model.rank_slot_bytes, strict=True))
+            assert sum(-(-n // block) * block for n in payload) <= p.card_free[rank]
+    empty = plan(model, replace(opts, card_vram=(144 * MIB, 1))).tiers
+    assert empty is not None
+    assert empty.vram == (0, 0)
+    with pytest.raises(ValueError, match="each rank"):
+        replace(model, rank_slot_bytes=((1,), (1, 2)))
+    with pytest.raises(ValueError, match="coupled"):
+        replace(model, uniform_cache=True)
+
+
+def test_bank_counts_set_full_kv_boundary():
+    m = replace(
+        bank_ledger((64, 256)),
+        host_kv_only_if_streamed=True,
+        kv_cell_per_card=1024,
+        kv_cell_host=1024,
+        resident_cells=64,
+        min_stream_pages=4,
+    )
+    opts = replace(options(None), cards=1, context=4096, vm_blocks=(2 * MIB,))
+    minimum = (576 + 4) * MIB
+    for delta in (-1, 0, 1):
+        p = plan(m, replace(opts, usable_vram=minimum + delta))
+        assert p.kv_resident_cells == (64 if delta < 0 else 0)
+        assert p.streamed_kv_bytes == (4 * MIB if delta < 0 else 0)
+    with pytest.raises(PlanError, match="resident pages"):
+        plan(m, replace(opts, kv_resident=12))
+    assert plan(m, replace(opts, kv_resident=16)).kv_resident_cells == 16

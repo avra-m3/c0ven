@@ -227,6 +227,7 @@ def model_memory(
             groups=tuple(g.devs for g in groups),
             group_layers=tuple((g.l0, g.l1) for g in groups),
             cache_slot_bytes=tuple(slots),
+            packed_cache=True,
             card_weights=tuple(weights) if len(groups) > 1 else (),
             card_draft=tuple(drafter) if len(groups) > 1 else (),
             card_working=tuple(working) if len(groups) > 1 else (),
