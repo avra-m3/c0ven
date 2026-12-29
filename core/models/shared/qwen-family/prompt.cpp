@@ -122,11 +122,12 @@ void Runtime::fetch_experts(uint32_t dev, const std::vector<std::vector<uint32_t
   const uint32_t c = card.c;
   std::optional<ze::List> copy;
   if (!P.stage_cpu) copy.emplace(*rt_, dev, ze::List::immediate, true);
-  auto one = [&](const HostLayer &hl, uint8_t *slot, uint32_t e) {
+  auto *backing = cold_ ? &cold_->backing() : nullptr;
+  const auto slots = backing ? backing->stream_slots(ncards_) : 0;
+  auto one = [&](const HostLayer &hl, uint8_t *slot, uint32_t e, const ExpertWeights &weights) {
     const auto offset = (slot - P.stage) + uint64_t(hl.stage_of[e]) * hl.stg_bytes;
     uint8_t *to = P.stage_cpu ? P.stage_cpu + offset : P.stage_upload;
-    qwen_family::ExpertLeases lease(cold_.get());
-    hl.stage(to, c, lease.get(hl, e));
+    hl.stage(to, c, weights);
     if (copy) {
       copy->copy(P.stage + offset, to, hl.stg_bytes);
       copy->synchronize();
@@ -159,13 +160,13 @@ void Runtime::fetch_experts(uint32_t dev, const std::vector<std::vector<uint32_t
       if (status == ZE_RESULT_SUCCESS) break;
       if (status != ZE_RESULT_NOT_READY) ZE_CHECK(status);
       if (!hl.arena[e]) continue;  // Never issue speculative SSD reads.
-      one(hl, slot, e);
+      one(hl, slot, e, hl.weights[e]);
       done[e] = 1;
     }
     wait(routed);
     const uint32_t *cnt = P.routed + banks_->offsets()[l];
-    for (uint32_t e : hl.uncached)
-      if (cnt[e] > cpu_rows && !done[e]) one(hl, slot, e);
+    hl.stage_routed(cnt, done, cpu_rows, shared::MissLeases(backing, slots),
+                    [&](uint32_t e, const auto &w) { one(hl, slot, e, w); });
     if (P.stage_cpu) (void)ze::readback_mapped_byte(P.stage_cpu, wb);
     rusage r1 = {};
     getrusage(RUSAGE_THREAD, &r1);

@@ -2,6 +2,8 @@
 #include <unistd.h>
 
 #include <array>
+#include <future>
+#include <latch>
 #include <stdexcept>
 #include <string>
 
@@ -17,24 +19,44 @@ auto parts(uint32_t id) { return std::array{DiskSpan{0, id, 1}}; }
 
 void synchronous(DiskBacking &disk) {
   MissLeases owner(&disk);
+  const MissLeases::Request rows[] = {{0, 0}, {0, 1}};
   try {
-    owner.acquire(0, [](uint32_t) { return parts(4096); });
+    owner.gather(rows, [](uint32_t) { return parts(4096); }, [](size_t, const auto &) {});
     EXPECT(false, "short read");
   } catch (const std::runtime_error &) {
   }
-  const auto &first = owner.acquire(0, parts);
-  const auto &again = owner.acquire(0, [](uint32_t) {
-    EXPECT(false, "duplicate ID resolved twice");
-    return parts(0);
+  const uint8_t *first = nullptr;
+  owner.gather(rows, parts, [&](size_t row, const auto &lease) {
+    if (!row) first = lease.part(0).data();
+    EXPECT(first == lease.part(0).data() && *first == 0, "lost first lease");
   });
-  EXPECT(&first == &again && first.part(0).front() == 0, "lost first lease");
   try {
     disk.acquire(parts(1));
     EXPECT(false, "retired borrowed lease");
   } catch (const std::runtime_error &) {
   }
   owner.retire();
-  EXPECT(owner.acquire(1, parts).part(0).front() == 1, "stale bank lease");
+  owner.gather(rows, [](uint32_t) { return parts(1); },
+               [](size_t, const auto &lease) { EXPECT(lease.part(0).front() == 1, "stale bank lease"); });
+}
+
+void streams(DiskBacking &disk) {
+  std::latch start{2};
+  auto rank = [&](uint32_t first) {
+    MissLeases owner(&disk, disk.stream_slots(2));
+    const uint32_t ids[] = {first, first + 1, first + 2, first + 3};
+    size_t at = 0;
+    start.arrive_and_wait();
+    owner.prefetch(ids, parts);
+    owner.consume(parts, [&](auto batch, const auto &weights, double) {
+      for (size_t i = 0; i < batch.size(); ++i)
+        EXPECT(weights.leases[i].part(0).front() == ids[at++], "ranks exchanged leases");
+    });
+    EXPECT(at == std::size(ids), "incomplete rank");
+  };
+  auto other = std::async(std::launch::async, rank, 7);
+  rank(0);
+  other.get();
 }
 
 void gather(DiskBacking &disk) {
@@ -130,7 +152,10 @@ int main() {
     DiskBacking one(reader, 1, 4096);
     synchronous(one);
     grouped(one);
+    DiskBacking two(reader, 2, 4096);
+    streams(two);
     DiskBacking four(reader, 4, 4096);
+    streams(four);
     grouped(four);
     gather(four);
   } catch (const std::runtime_error &e) {
