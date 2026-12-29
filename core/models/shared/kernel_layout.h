@@ -13,6 +13,7 @@
 #include "moe_tile.h"
 #include "quant.h"
 #include "step.h"
+#include "step/width.h"
 #include "ze/arch.h"
 
 namespace engine::kernel_layout {
@@ -164,33 +165,35 @@ struct QuantMatvecLayout {
   std::string entry;
   uint32_t lanes = 16;
   uint32_t ksplit = 0;
-  uint32_t token_tiles = 0;
   uint32_t local_x = 64;
   uint32_t rows_per_wg = 4;
 
-  uint32_t groups_n(uint32_t rows) const {
-    return token_tiles ? rows / 4u : (rows + rows_per_wg - 1u) / rows_per_wg;
-  }
+  uint32_t groups_n(uint32_t rows) const { return (rows + rows_per_wg - 1u) / rows_per_wg; }
 };
 
 inline QuantMatvecLayout select_quant_matvec(const ze::ArchProfile &arch, uint32_t type, uint32_t k, uint32_t rows,
                                              uint32_t width, uint32_t ks_max_rows = 512) {
   QuantMatvecLayout out;
   out.lanes = model_ops::lanes_for(type, k);
-  out.module = model_ops::mv_module(type, out.lanes, width);
-  const bool hpg_short = arch.prefer_hpg_short_matvec;
+  out.rows_per_wg = arch.vector_sg / out.lanes;
   if (rows <= ks_max_rows && out.lanes == 8) {
     out.ksplit = 4;
-    out.entry = model_ops::mv_ks_entry(type, width, hpg_short);
+    const bool one = arch.prefer_hpg_short_matvec && width == 1 && MATVEC_STEP_MODULE(type, out.lanes);
+    out.entry = one ? "matvec_ks_1" : "matvec_ks";
     out.local_x = arch.vector_sg * out.ksplit;
-    out.rows_per_wg = 2;
-    return out;
+  } else if (MATVEC_STEP_MODULE(type, out.lanes)) {
+    // Equal token tiles keep sub-groups reading the same weights together, without splitting a sum.
+    const uint32_t recorded = step_width(width);
+    const uint32_t tiles = (recorded + 7) / 8;
+    width = recorded / tiles;
+    out.entry = "matvec_step_" + std::to_string(width);
+    out.local_x = arch.vector_sg * tiles;
+  } else {
+    out.entry = "matvec";
+    out.local_x = arch.vector_sg * 4;
+    out.rows_per_wg *= 4;
   }
-  const model_ops::MvEntry mv = model_ops::mv_entry(type, out.lanes, k, rows, width, hpg_short);
-  out.entry = mv.name;
-  out.token_tiles = mv.token_tiles;
-  out.local_x = 64;
-  out.rows_per_wg = mv.token_tiles ? 4u : 4u * (arch.vector_sg / out.lanes);
+  out.module = model_ops::mv_module(type, out.lanes, width);
   return out;
 }
 
