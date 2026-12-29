@@ -8,6 +8,7 @@
 
 #include "models/nemochonk/experts.h"
 #include "models/nemochonk/router.h"
+#include "models/shared/expert_misses.h"
 
 namespace engine::nemochonk {
 namespace {
@@ -22,27 +23,24 @@ double seconds(Clock::duration d) {
 }  // namespace
 
 struct Misses::Pending {
+  explicit Pending(DiskBacking &backing) : reads(&backing) {}
   std::span<const ResidentExpert> layer;
   std::vector<std::vector<MissJob>> by_id;
   std::vector<uint32_t> host, disk;
   uint32_t rows;
-  size_t batch_size;
-  Completion<DiskBacking::Batch> reads;
+  shared::MissLeases reads;
   MissStats stats;
 
-  void prefetch(DiskBacking &backing, size_t first) {
-    std::vector<std::vector<DiskSpan>> requests;
-    for (size_t i = first; i < std::min(first + batch_size, disk.size()); ++i) {
-      const auto parts = layer[disk[i]].reads();
-      requests.emplace_back(parts.begin(), parts.end());
+  auto planes() {
+    return [this](uint32_t id) {
+      const auto parts = layer[id].reads();
       for (const auto &s : parts) stats.disk_bytes += DirectReader::span(s.offset, s.bytes);
-    }
-    reads = backing.prefetch(std::move(requests));
+      return parts;
+    };
   }
 
   MissStats run(const Misses &service, const uint16_t *input, float *output) {
     auto &cpu = service.cpu_;
-    auto &backing = service.backing_;
     std::vector<float> x, halves;
     std::vector<CpuExperts::Job> jobs;
     std::vector<size_t> scatter, half_scatter;
@@ -99,22 +97,13 @@ struct Misses::Pending {
     };
 
     if (!host.empty()) compute(host, {});
-    for (size_t first = 0; first < disk.size();) {
-      const bool pending = !reads.ready();
-      const auto wait = Clock::now();
-      auto batch = reads.get();
-      if (pending) stats.disk_wait_seconds += seconds(Clock::now() - wait);
-      stats.disk_seconds += batch.seconds;
-      stats.disk.push_back({batch.begin, batch.end});
-      const auto ids = std::span(disk).subspan(first, batch.leases.size());
-      first += ids.size();
-      // The next read uses free slots. This batch owns its planes until the CPU pool joins.
-      if (first < disk.size() && backing.capacity() > 1) prefetch(backing, first);
-      compute(ids, batch.leases);
-      if (first < disk.size() && backing.capacity() == 1) {
-        batch.leases.clear();
-        prefetch(backing, first);
-      }
+    if (!disk.empty()) {
+      reads.consume(planes(), [&](auto ids, const DiskBacking::Batch &batch, double wait) {
+        stats.disk_wait_seconds += wait;
+        stats.disk_seconds += batch.seconds;
+        stats.disk.push_back({batch.begin, batch.end});
+        compute(ids, batch.leases);
+      });
     }
     return std::move(stats);
   }
@@ -129,7 +118,7 @@ Misses::~Misses() = default;
 void Misses::submit(std::span<const ResidentExpert> layer, std::span<const MissJob> jobs, uint32_t rows) {
   if (pending_) throw std::logic_error("Nano misses already submitted");
   if (jobs.size() > UINT32_MAX) throw std::invalid_argument("too many Nano misses");
-  auto p = std::make_unique<Pending>();
+  auto p = std::make_unique<Pending>(backing_);
   p->layer = layer;
   p->rows = rows;
   p->by_id.resize(layer.size());
@@ -149,12 +138,7 @@ void Misses::submit(std::span<const ResidentExpert> layer, std::span<const MissJ
   }
   p->stats.host_experts = p->host.size();
   p->stats.disk_experts = p->disk.size();
-  if (!p->disk.empty()) {
-    // A decode fits in one read. Longer prompts alternate two sets of staging slots.
-    const auto slots = backing_.capacity();
-    p->batch_size = p->disk.size() <= slots ? slots : std::max<size_t>(1, slots / 2);
-    p->prefetch(backing_, 0);
-  }
+  if (!p->disk.empty()) p->reads.prefetch(p->disk, p->planes());
   pending_ = std::move(p);
 }
 
