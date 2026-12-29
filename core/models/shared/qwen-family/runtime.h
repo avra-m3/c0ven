@@ -255,6 +255,13 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   struct DfCard;
   struct PromptCard;
   struct PromptGemm;
+  struct PromptAttention {
+    std::string module;
+    uint32_t runs, new_kv_groups;
+    bool merge_scores;
+    uint32_t flushes = 0, pending[2]{};  // Previous layer using each host copy buffer.
+  };
+  void record_prompt_attention(const PromptGemm &gemm, const Layer &layer, PromptCard *peer, PromptAttention &attn);
   enum Idle { idleA, idleB };
   void load_prompt(Card &card);
 
