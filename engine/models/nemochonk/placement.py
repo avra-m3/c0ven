@@ -45,7 +45,7 @@ def _calibration(widths: dict[int, int]) -> dict[int, list[int]]:
 
 def _capacities(mp: MemoryPlan) -> Iterator[tuple[int, int, int, int]]:
     banks, tiers = mp.banks, mp.tiers
-    if banks is None or tiers is None or any(len(v) != len(banks.target) for v in (tiers.vram, tiers.arena, tiers.ssd)):
+    if tiers is None or any(len(v) != len(banks.target) for v in (tiers.vram, tiers.arena, tiers.ssd)):
         raise PlanError("expected a Nano tier plan")
     for b, gpu, host, disk in zip(banks.target, tiers.vram, tiers.arena, tiers.ssd, strict=True):
         if not all(type(n) is int and n >= 0 for n in (gpu, host, disk)) or gpu + host + disk != b.experts:
@@ -77,7 +77,7 @@ def routing_profile(mp: MemoryPlan, table: TensorTable | None = None) -> bytes:
     Calibration comes from the cache, the shipped profile, or ID order when neither is usable.
     """
     banks = mp.banks
-    if banks is None or (table and bank_layout(table, mtp=bool(banks.draft)) != banks):
+    if table and bank_layout(table, mtp=bool(banks.draft)) != banks:
         raise PlanError("Nano placement does not match the target banks")
     layers = banks.legacy_layers()
     capacities = tuple(_capacities(mp))

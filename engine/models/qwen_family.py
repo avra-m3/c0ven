@@ -328,7 +328,6 @@ def model_memory(
     # Three unaligned O_DIRECT spans, one promotion slot and two banks of swap pieces.
     disk_slot = -(-max(host_sizes) // 4096) * 4096 + 6 * 4096
     disk_ring = (max(16 * used, cards) + 1 + 2 * 64) * disk_slot
-    experts = banks.offsets[-1]
     kinds = table.layer_kinds()
     attention = kinds.count(LayerKind.ATTENTION)
     first = kinds.index(LayerKind.ATTENTION)
@@ -446,12 +445,9 @@ def model_memory(
         weights_per_card=max(weights),
         draft_per_card=draft_bytes,
         working_per_card=max(fixed),
-        layers=layers,
         banks=banks,
-        experts=experts,
-        expert_bytes=expert_total // experts,
+        expert_bytes=expert_total // banks.offsets[-1],
         layer_expert_bytes=host_sizes,
-        routes_per_row=used,
         uniform_cache=True,
         ssd_tier=True,
         ssd_headroom=SSD_HOST_FLOOR,

@@ -60,13 +60,11 @@ def test_bounds():
 def test_qwen_target_and_nextn_products():
     memory = model_memory(from_tsv())
     flash = memory.banks
-    assert flash is not None
     assert len(flash.target) == 48
     assert len(flash.draft) == 1
     assert flash.target == tuple(ExpertBank(i, i, 512, 10, 2560, 640, 2560) for i in range(48))
     assert flash.offsets[-1] == memory.experts
     _, plan = qwen4.open_config(None, PlanOptions(usable_vram=24 * GIB, cards=2, context=4096))
-    assert plan.banks is not None
     assert not plan.banks.draft
     assert plan.banks.target == tuple(ExpertBank(i, i, 256, 8, 2048, 512, 2048) for i in range(40))
 

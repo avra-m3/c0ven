@@ -258,6 +258,11 @@ def test_qwen4exps_fit_report_is_what_it_was():
     assert fit.info(rows) == GOLDEN_FIT
 
 
+def _banks(count: int) -> BankLayout:
+    target = tuple(ExpertBank(i, i, 100, 6, 8, 32, 8) for i in range(count))
+    return BankLayout(target, tuple(range(count + 1)))
+
+
 def three_tiers(**more: object) -> ModelMemory:
     """Four layers of 100 experts, 8 MiB each in the first two layers and 12 MiB in the last two; 3 GiB of weights and
     working memory leave each 4 GiB card 1 GiB for experts. The host's other figures are 1 GiB of rings and caches."""
@@ -266,8 +271,8 @@ def three_tiers(**more: object) -> ModelMemory:
         "weights_per_card": 2 * GIB,
         "draft_per_card": 0,
         "working_per_card": GIB,
-        "layers": 4,
-        "experts": 400,
+        "banks": _banks(4),
+        "packed_cache": True,
         "expert_bytes": 10 * MIB,
         "kv_cell_per_card": 0,
         "indexer_cell_per_card": 0,
@@ -285,7 +290,6 @@ def three_tiers(**more: object) -> ModelMemory:
         "engram_cache": 256 * MIB,
         "ssd_staging_ring": 256 * MIB,
         "prompt_host_ring": 512 * MIB,
-        "routes_per_row": 6,
     }
     return ModelMemory(**{**sizes, **more})  # pyright: ignore[reportArgumentType]
 
@@ -406,7 +410,7 @@ def test_unequal_cards_get_exact_weights(fuller: int):
 @pytest.mark.parametrize("free", [(28 * MIB, 27 * MIB), (27 * MIB, 28 * MIB), (27 * MIB, 27 * MIB)])
 def test_a_roomier_card_never_costs_vram_experts(free: tuple[int, int]):
     """The fill runs on the smallest budget: 1 MiB more on one card does not lose an expert that both cards can hold."""
-    sizes = {"layers": 2, "experts": 200, "layer_expert_bytes": (14 * MIB, 16 * MIB)}
+    sizes = {"banks": _banks(2), "layer_expert_bytes": (14 * MIB, 16 * MIB)}
     p = plan(three_tiers(card_weights=(3 * GIB - free[0], 3 * GIB - free[1]), **sizes), options(None))
     assert p.card_free == free
     t = p.tiers
@@ -417,8 +421,15 @@ def test_a_roomier_card_never_costs_vram_experts(free: tuple[int, int]):
 
 @pytest.mark.parametrize("weights", [(2 * GIB, GIB), (GIB, 2 * GIB)])
 def test_unequal_cards_with_one_count(weights: tuple[int, int]):
-    """A model without per-layer sizes keeps the one count, from the fuller card."""
-    m = three_tiers(card_weights=weights, layer_expert_bytes=(), ssd_tier=False, engram_cache=0, ssd_staging_ring=0)
+    """A uniform cache uses the count from the fuller card."""
+    m = three_tiers(
+        card_weights=weights,
+        layer_expert_bytes=(),
+        uniform_cache=True,
+        ssd_tier=False,
+        engram_cache=0,
+        ssd_staging_ring=0,
+    )
     p = plan(m, options(None))
     assert p.card_layer_experts == ()
     assert p.experts_cached == GIB // (5 * MIB)
@@ -440,10 +451,9 @@ def test_figures_of_the_wrong_length_are_an_error(more: dict[str, object]):
         three_tiers(**more)
 
 
-@pytest.mark.parametrize("experts", [2, 0])
-def test_a_layer_with_no_expert_is_an_error(experts: int):
-    with pytest.raises(ValueError, match="at least one"):
-        three_tiers(experts=experts)
+def test_memory_requires_a_bank_layout():
+    with pytest.raises(ValueError, match="expert bank layout"):
+        three_tiers(banks=None)
 
 
 def test_the_report_at_uniform_routing():
@@ -476,11 +486,6 @@ def test_the_report_from_a_hit_curve():
     assert "uniform" not in rows["ssd_token"].plan
     reads, _ = t.ssd_per_token()
     assert reads == pytest.approx(6 * 4 * shares[2])
-
-
-def test_no_routes_given_leaves_the_reads_unknown():
-    rows = {r.key: r for r in fit.tier_rows(plan(three_tiers(routes_per_row=0), options(27)))}
-    assert rows["ssd_token"].plan == ""
 
 
 def test_the_cores_mean_does_not_determine_any_tier_size():
@@ -539,11 +544,10 @@ def test_the_report_after_a_load_holds_the_tiers(monkeypatch: pytest.MonkeyPatch
     assert rows["process_huge"].host == "3.00GiB"
 
 
-def test_prompt_staging_is_priced_in_experts():
-    """10 MiB mean expert, 5 MiB a card: 400 MiB a card over 4 layers is 20; 512 MiB of ring over 4 layers is 12."""
+def test_prompt_staging_reports_device_and_host_bytes():
     m = three_tiers(prompt_staging_per_card=400 * MIB)
     rows = {r.key: r for r in fit.tier_rows(plan(m, options(27)))}
-    assert rows["prompt_staging"].plan == "20_VRAM,12_arena"
+    assert rows["prompt_staging"].plan == "0.39GiB_VRAM,0.50GiB_arena"
     assert plan(m, options(27)).free_per_card == GIB - 400 * MIB
 
 
@@ -559,7 +563,7 @@ def test_flash_next_only_allocates_the_ring_when_experts_spill():
     assert m.ssd_tier
     assert len(set(m.layer_expert_bytes)) > 1
     assert sum(m.layer_expert_bytes) * (m.experts // m.layers) == m.expert_bytes * m.experts
-    assert m.routes_per_row == TABLE.field(f"{TABLE.architecture}.expert_used_count")
+    assert {b.used for b in m.banks.target} == {TABLE.field(f"{TABLE.architecture}.expert_used_count")}
     full = plan(m, plan_options(host_memory=64 * GIB))
     assert not full.ssd_staging_bytes
     assert full.tiers is None
@@ -590,8 +594,7 @@ def bank_ledger(counts: tuple[int, int]) -> ModelMemory:
     draft = (ExpertBank(20, 0, 16, 2, 4, 16, 4),)
     return three_tiers(
         cards=1,
-        layers=2,
-        experts=sum(counts),
+        packed_cache=False,
         banks=BankLayout(target, (0, 3, 6), draft),
         weights_per_card=0,
         working_per_card=0,
@@ -600,7 +603,6 @@ def bank_ledger(counts: tuple[int, int]) -> ModelMemory:
         engram_cache=0,
         ssd_staging_ring=0,
         prompt_host_ring=0,
-        routes_per_row=0,
     )
 
 

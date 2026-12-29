@@ -159,8 +159,6 @@ def _tiers_text(t: Tiers) -> list[str]:
     """The VRAM, arena and SSD figures, then the SSD reads a token: each as one report cell."""
     shares = t.routing_shares() or (None, None, None)
     cells = [_tier_text(t, n, s) for n, s in zip((t.vram, t.arena, t.ssd), shares, strict=True)]
-    if not t.routes_per_row and not t.bank_routes:
-        return [*cells, ""]
     reads, size = t.ssd_per_token()
     basis = "" if t.hit_curve else ",uniform_routing"
     return [*cells, f"{reads:.1f}_reads,{gib(round(size))}{basis}"]
@@ -194,16 +192,8 @@ def tier_rows(
     ]
     rows.append(Row("process_huge", "process memory in huge pages", gib(huge_core) if huge_core is not None else ""))
     if plan.prompt_staging_per_card or plan.prompt_host_ring_bytes:
-        mean = t.bytes_of((1,) * len(t.vram)) // len(t.vram)
-        in_vram = plan.prompt_staging_per_card // plan.layers // max(1, -(-mean // plan.cards))
-        in_arena = plan.prompt_host_ring_bytes // plan.layers // max(1, mean)
-        if plan.banks or (not in_vram and not in_arena):
-            size = f"{gib(plan.prompt_staging_per_card)}_VRAM,{gib(plan.prompt_host_ring_bytes)}_arena"
-            rows.append(Row("prompt_staging", "shared prompt staging", "", size))
-        else:
-            rows.append(
-                Row("prompt_staging", "experts a layer prompt staging costs", "", f"{in_vram}_VRAM,{in_arena}_arena")
-            )
+        size = f"{gib(plan.prompt_staging_per_card)}_VRAM,{gib(plan.prompt_host_ring_bytes)}_arena"
+        rows.append(Row("prompt_staging", "shared prompt staging", "", size))
     return rows
 
 

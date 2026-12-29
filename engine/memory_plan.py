@@ -70,8 +70,8 @@ class ModelMemory:
     working_per_card: int
     """*Estimate*: each card's memory outside the weights, the draft layer, the sequences' reserve and the expert
     cache that no option changes. PlanOptions.working_per_card, the core's figure, replaces this and `working_of`."""
-    layers: int
-    experts: int
+    banks: BankLayout
+    """Per-layer vectors and group ranges index target banks in this layout."""
     expert_bytes: int
     """The mean size of one expert, whole."""
     kv_cell_per_card: int
@@ -119,8 +119,6 @@ class ModelMemory:
     """Shared host bytes for draft weights and scratch, independent of slot count."""
     prompt_host_ring: int = 0
     """The ring prompts stage SSD-tier experts through, host bytes, taken before the arena."""
-    routes_per_row: int = 0
-    """The experts one row routes to in each layer, for the SSD reads a token; 0: not given."""
     hit_curve: tuple[tuple[float, float], ...] = ()
     """A routing profile's hit curve: (share of a layer's experts, hottest first; share of routings they serve), both
     rising, from 0 to 1 between the points given; empty: no profile."""
@@ -168,14 +166,14 @@ class ModelMemory:
     """Pinned bytes per context token for a one-layer bridge to a host KV slab, across active ranks."""
     card_state: tuple[int, ...] = ()
     """Recurrent bytes per slot by physical card, for nonuniform device pools."""
-    banks: BankLayout | None = None
-    """Checked routed products. With a layout, per-layer vectors and group ranges index target banks."""
     rank_slot_bytes: tuple[tuple[int, ...], ...] = ()
     """Bytes per expert by target bank then group rank, for nonuniform splits. Replaces cache_slot_bytes."""
     packed_cache: bool = False
     """Budget the initial placement in packed bytes. The loader accounts for VM padding when it lends KV."""
 
     def __post_init__(self) -> None:
+        if not self.banks:
+            raise ValueError("expected an expert bank layout")
         if not 0 < self.arena_piece_payload <= ARENA_PIECE:
             raise ValueError("invalid arena piece payload")
         if self.ssd_headroom is not None and (not self.ssd_tier or self.ssd_headroom < 0):
@@ -184,54 +182,53 @@ class ModelMemory:
             raise ValueError(f"{len(self.card_weights)} card weights for {self.cards} cards")
         if self.layer_expert_bytes and len(self.layer_expert_bytes) != self.layers:
             raise ValueError(f"{len(self.layer_expert_bytes)} expert sizes for {self.layers} layers")
-        if (self.layer_expert_bytes or self.ssd_tier) and not 0 < self.layers <= self.experts:
-            raise ValueError(f"{self.experts} experts for {self.layers} layers: each layer needs at least one")
         if self.groups and len(self.groups) != len(self.group_layers):
             raise ValueError(f"{len(self.groups)} groups for {len(self.group_layers)} layer ranges")
 
-        if self.layer_expert_bytes and min(self.layer_expert_bytes) <= 0:
+        if min(self.expert_sizes) <= 0:
             raise ValueError("expected positive expert sizes")
         if self.cache_slot_bytes and (len(self.cache_slot_bytes) != self.layers or min(self.cache_slot_bytes) <= 0):
             raise ValueError("expected one positive slot size per bank")
-        if self.rank_slot_bytes and (
-            self.cache_slot_bytes or not self.banks or len(self.rank_slot_bytes) != self.layers
-        ):
+        if self.rank_slot_bytes and (self.cache_slot_bytes or len(self.rank_slot_bytes) != self.layers):
             raise ValueError("expected one rank-slot vector per bank instead of cache_slot_bytes")
-        if self.banks is not None:
-            if not self.layer_expert_bytes and self.expert_bytes <= 0:
-                raise ValueError("expected positive expert sizes")
-            if len(self.banks.target) != self.layers or self.banks.offsets[-1] != self.experts:
-                raise ValueError("target banks disagree with the expert budget")
-            if (self.uniform_cache or self.staging_per_uncached) and (
-                self.rank_slot_bytes or len(set(self.expert_counts)) != 1
+        if (self.uniform_cache or self.staging_per_uncached) and (
+            self.rank_slot_bytes or len(set(self.expert_counts)) != 1
+        ):
+            raise ValueError("coupled prompt staging requires uniform bank counts and symmetric ranks")
+        if self.groups:
+            start = 0
+            for lo, hi in self.group_layers:
+                self.banks.blocks(lo, hi)
+                if start != lo:
+                    raise ValueError("non-contiguous bank groups")
+                start = hi
+            if (
+                not all(self.groups)
+                or start != self.layers
+                or sorted(d for g in self.groups for d in g) != list(range(self.cards))
             ):
-                raise ValueError("coupled prompt staging requires uniform bank counts and symmetric ranks")
-            if self.groups:
-                start = 0
-                for lo, hi in self.group_layers:
-                    self.banks.blocks(lo, hi)
-                    if start != lo:
-                        raise ValueError("non-contiguous bank groups")
-                    start = hi
-                if (
-                    not all(self.groups)
-                    or start != self.layers
-                    or sorted(d for g in self.groups for d in g) != list(range(self.cards))
-                ):
-                    raise ValueError("incomplete bank or rank coverage")
+                raise ValueError("incomplete bank or rank coverage")
 
-            if self.rank_slot_bytes:
-                for devices, (lo, hi) in _groups(self):
-                    for row in self.rank_slot_bytes[lo:hi]:
-                        if len(row) != len(devices) or min(row) <= 0:
-                            raise ValueError("expected a positive bank slot size on each rank")
+        if self.rank_slot_bytes:
+            for devices, (lo, hi) in _groups(self):
+                for row in self.rank_slot_bytes[lo:hi]:
+                    if len(row) != len(devices) or min(row) <= 0:
+                        raise ValueError("expected a positive bank slot size on each rank")
+
+    @property
+    def layers(self) -> int:
+        """Number of target banks in placement order."""
+        return len(self.banks.target)
+
+    @property
+    def experts(self) -> int:
+        """Total local IDs across all target banks."""
+        return self.banks.offsets[-1]
 
     @property
     def expert_counts(self) -> tuple[int, ...]:
-        """Number of local IDs in each target bank, or the uniform count of a legacy model."""
-        if self.banks:
-            return tuple(b.experts for b in self.banks.target)
-        return (self.experts // self.layers,) * self.layers
+        """Number of local IDs in each target bank."""
+        return tuple(b.experts for b in self.banks.target)
 
     @property
     def expert_sizes(self) -> tuple[int, ...]:
@@ -348,12 +345,10 @@ class Tiers:
     """Experts each layer holds in the host arena."""
     ssd: tuple[int, ...]
     """Experts each layer leaves on the SSD."""
-    routes_per_row: int = 0
-    """As ModelMemory.routes_per_row."""
+    bank_routes: tuple[int, ...]
+    """Selections per token by target bank."""
     hit_curve: tuple[tuple[float, float], ...] = ()
     """As ModelMemory.hit_curve."""
-    bank_routes: tuple[int, ...] = ()
-    """Selections per token by bank. Empty uses the uniform routes_per_row."""
 
     def bytes_of(self, experts: tuple[int, ...]) -> int:
         """The bytes of one tier's experts, whole."""
@@ -372,20 +367,20 @@ class Tiers:
         if not self.hit_curve:
             return None
         vram = arena = 0.0
-        weights = self.bank_routes or (1,) * len(self.vram)
-        for v, a, s, k in zip(self.vram, self.arena, self.ssd, weights, strict=True):
+        for v, a, s, k in zip(self.vram, self.arena, self.ssd, self.bank_routes, strict=True):
             total = v + a + s
             hot = self._served(v / total)
             vram += k * hot
             arena += k * (self._served((v + a) / total) - hot)
-        routes = sum(weights)
+        routes = sum(self.bank_routes)
         return vram / routes, arena / routes, 1.0 - (vram + arena) / routes
 
     def ssd_per_token(self) -> tuple[float, float]:
         """Expected SSD reads and bytes for one token, using uniform routing without a hit curve."""
         reads = size = 0.0
-        weights = self.bank_routes or (self.routes_per_row,) * len(self.vram)
-        for v, a, s, b, k in zip(self.vram, self.arena, self.ssd, self.layer_expert_bytes, weights, strict=True):
+        for v, a, s, b, k in zip(
+            self.vram, self.arena, self.ssd, self.layer_expert_bytes, self.bank_routes, strict=True
+        ):
             total = v + a + s
             share = 1.0 - self._served((v + a) / total) if self.hit_curve else s / total
             reads += k * share
@@ -410,6 +405,8 @@ class MemoryPlan:
     cards: int
     usable_vram: int
     layers: int
+    banks: BankLayout
+    """Layout of the target banks and any drafter used for this plan."""
     weights_per_card: int
     draft_per_card: int
     working_per_card: int
@@ -463,8 +460,6 @@ class MemoryPlan:
     """Number of physical KV page classes in the plan."""
     grouped: bool = False
     """Cards own different layer ranges, so one working-memory figure cannot describe the load."""
-    banks: BankLayout | None = None
-    """The layout used to budget the target banks and their drafter, when known."""
 
     @property
     def ordinary_host_limit(self) -> int | None:
@@ -906,7 +901,7 @@ def _layer_experts(
     """Fill each rank independently, then choose a placement that fits every slice of each logical expert."""
     counts = m.expert_counts
     caps = counts if o.experts_per_layer is None else tuple(min(n, o.experts_per_layer) for n in counts)
-    blocks = _vm_blocks(m, o) if m.banks and not m.packed_cache else (1,) * m.cards
+    blocks = _vm_blocks(m, o) if not m.packed_cache else (1,) * m.cards
     per_card = [[0] * m.layers for _ in range(m.cards)]
     placed = [0] * m.layers
     for devs, (lo, hi) in _groups(m):
@@ -928,8 +923,8 @@ def _residency(m: ModelMemory, o: PlanOptions, vram: tuple[int, ...], pinned: in
     left = tuple(e - n for e, n in zip(m.expert_counts, vram, strict=True))
     arena = _fill(_arena_budget(m, o, pinned), sizes, left) if m.ssd_tier else left
     ssd = tuple(n - a for n, a in zip(left, arena, strict=True))
-    routes = tuple(b.used for b in m.banks.target) if m.banks else ()
-    return Tiers(sizes, vram, arena, ssd, m.routes_per_row, m.hit_curve, routes)
+    routes = tuple(b.used for b in m.banks.target)
+    return Tiers(sizes, vram, arena, ssd, routes, m.hit_curve)
 
 
 def _groups(m: ModelMemory) -> tuple[tuple[tuple[int, ...], tuple[int, int]], ...]:
@@ -1094,7 +1089,7 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         pinned -= streamed - draft_kv_bytes
     if o.checkpoint_hugetlb:
         pinned -= checkpoints
-    if (m.banks or m.layer_expert_bytes or m.ssd_tier) and not uniform:
+    if not uniform:
         on_cards, tiers = _layer_experts(m, o, card_free, pinned)
         cached = sum(tiers.vram)
         arena = tiers.bytes_of(tiers.arena)

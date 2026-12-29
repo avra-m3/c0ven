@@ -131,6 +131,8 @@ def test_reserved_admission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sav
     assert result.resources.huge == 0
     assert result.resources.free == (48 * GIB - MIB,)
     assert result.a.options.card_vram == (48 * GIB,)
+    assert result.a.banks == result.b.banks
+    assert result.a.banks.offsets[-1] == result.a.experts_total
     assert result.b.working_per_card - result.a.working_per_card == MIB
 
 
