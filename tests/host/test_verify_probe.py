@@ -16,7 +16,7 @@ from unittest.mock import MagicMock, patch
 import gguf
 import pytest
 
-from engine.memory_plan import GIB, MIB
+from engine.memory_plan import GIB, MIB, PlanOptions
 from tools import check, fixtures, verify, verify_probe
 from tools.verify_files import digest, encode, parse
 
@@ -89,6 +89,29 @@ def _probe(mask: str, free: int | None) -> check.Rec:
         if str(i) in mask.split(",")
     ]
     return dict(mask=mask, driver="123", runtime="runtime", rows=rows)
+
+
+@pytest.mark.parametrize(("sizes", "asymmetric"), [((24, 16), True), ((64, 48), False)])
+def test_mixed_card_plan_round_trip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sizes: tuple[int, int], asymmetric: bool
+):
+    _plan(tmp_path, monkeypatch)
+    monkeypatch.delenv("ENGINE_EQUAL_SPLIT", raising=False)
+    tree = tmp_path / "a"
+    _arm(tree, 0)
+    checkout = verify_probe._Checkout(tree, "2,7", lambda: 0)  # pyright: ignore[reportPrivateUsage]
+    setup = verify_probe._Setup(checkout, "flash-next", ["--no-draft"])  # pyright: ignore[reportPrivateUsage]
+    limits = tuple(gib * GIB for gib in sizes)
+    options = PlanOptions(cards=2, card_vram=limits, usable_vram=min(limits), context=8192, draft=False)
+    _, result = setup.open_config(tmp_path / "test.gguf", options, deterministic=True, draft=None)
+    assert result.options == options
+    assert bool(result.ranks) == asymmetric
+    if asymmetric:
+        assert result.ranks[0].ff > result.ranks[1].ff > 0
+        forced = options.placed(devices=((0, 1),), equal=True)
+        _, balanced = setup.open_config(tmp_path / "test.gguf", forced, deterministic=True, draft=None)
+        assert balanced.options == forced
+        assert not balanced.ranks
 
 
 @pytest.mark.parametrize("saved", [True, False])
