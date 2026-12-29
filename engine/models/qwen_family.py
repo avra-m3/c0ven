@@ -232,9 +232,9 @@ FP16 = 2
 BF16 = 2
 F32 = 4
 STAGED_LAYERS = 2
-"""The layers of experts not cached that the prompt path stages on each card (model.cpp, `staging`)."""
+"""The layers of experts not cached that the prompt path stages on each card (kv_share.cpp, `staging`)."""
 STAGE_ALIGN = 256
-"""The alignment of each matrix in staging (model.cpp, `align256`)."""
+"""The alignment of each matrix in staging (align.h, `align256`)."""
 
 
 def _stage_bytes(table: TensorTable, layer: int, cards: int) -> int:
@@ -361,11 +361,11 @@ def model_memory(
     attention = kinds.count(LayerKind.ATTENTION)
     kv_values, key_values = _widths(table)
     kv_cell = attention * _q8(kv_values)
-    # kvs_row_claims in model_impl.h: 512 indexed pages and 32 ahead, for up to 8 rows of a slot.
+    # kvs_row_claims in qwen-family/card.h: 512 indexed pages and 32 ahead, for up to 8 rows of a slot.
     min_stream_pages = 8 * (512 + kv_tail_claims + 32) + 1
     indexer_cell = attention * _q8(key_values)
     # The prompt path's fp16 K and V for each context token (prompt.cpp, `P.kh`, `P.vh`). Per pool token: each
-    # attention layer's pooled indexer key in f32, one for each page (model.cpp, `L.pooled`), and one fp16 copy of
+    # attention layer's pooled indexer key in f32, one for each page (weights.cpp, `L.pooled`), and one fp16 copy of
     # those keys split in two halves (prompt.cpp, `P.ikh`, `P.ikl`).
     fp16_kv = FP16 * kv_values
     pooled_key = F32 * key_values // PAGE_CELLS

@@ -1,25 +1,19 @@
-// Qwen decode services the PLE table, staged KV and routed misses in layer order.
+// Each model supplies its own fixed MissJob layout. The polling and response loop needs no runtime stride.
+#pragma once
+
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
 #include <immintrin.h>
 
-#include "model_impl.h"
+#include "models/shared/qwen-family/card.h"
 
-namespace engine::QWEN_MODEL {
+namespace engine::qwen_family {
 
-using namespace detail;
-
-void Model::init_decode_events() {
-  decode_ = {};
-  miss_events_.reset();
-  if (host_poll_) return;
-  for (uint32_t l = 0; l < shape_.layers; ++l)
-    decode_.add(l, kv_staged_ && shape_.attn(l), share_ || !host_layers_[l]->uncached.empty());
-  if (decode_.size()) miss_events_ = std::make_unique<ze::EventPool>(*rt_, decode_.size());
-}
-
-void Model::run_decode(uint32_t key, bool kvs, const StepIn *rows, uint32_t n, StepInput input) {
+template <class Job>
+void Runtime::run_decode(uint32_t key, bool kvs, const StepIn *rows, uint32_t n, StepInput input) {
+  using namespace detail;
   const uint32_t E = shape_.embd, step = plan_->step;
   for (uint32_t i = 0; i < events_->size(); i++) ZE_CHECK(zeEventHostReset((*events_)[i]));
   stats_ = {};
@@ -50,7 +44,7 @@ void Model::run_decode(uint32_t key, bool kvs, const StepIn *rows, uint32_t n, S
     leases.retire();
     HostLayer &hl = *host_layers_[l];
     for (uint32_t r = 0; r < n; r++) {
-      MissJob &J = jobs_[size_t(l) * STEP_MAX_ROWS + r];
+      Job &J = miss_jobs<Job>(l)[r];
       if (host_poll_) await_step(J.seq, l, "experts");
       if (opt_.adapt_swaps) note_routing(l, J.all, shape_.used, input == StepInput::decode ? 1.0f : kPromptRouting);
       if (!J.nmiss) continue;
@@ -144,4 +138,87 @@ void Model::run_decode(uint32_t key, bool kvs, const StepIn *rows, uint32_t n, S
           flush_dec_kv(card->dev, l, rows, n);
 }
 
-}  // namespace engine::QWEN_MODEL
+template <class Job, bool Tiled>
+std::vector<std::vector<Candidate>> Runtime::step_rows(const StepIn *rows, uint32_t n, bool window, StepInput input) {
+  using namespace detail;
+  movement_.require_valid();
+  if (n == 0 || n > STEP_MAX_ROWS) throw std::runtime_error("a step takes 1 to STEP_MAX_ROWS rows");
+  const bool head = input != StepInput::prompt_prefix;
+  if (!head && n != STEP_MAX_RUN) throw std::logic_error("a prompt prefix must fill its window");
+  if (window)
+    for (uint32_t r = 1; r < n; r++) {
+      bool same = rows[r].slot == rows[r - 1].slot;
+      for (uint32_t q = 0; q + 1 < r && !same; q++)
+        if (rows[q].slot == rows[r].slot) throw std::runtime_error("a window has one run of rows a sequence");
+      if (same && rows[r].pos != rows[r - 1].pos + 1)
+        throw std::runtime_error("a window's run is consecutive positions of one sequence");
+    }
+  for (uint32_t r = 0; r < n; r++) {
+    if (rows[r].slot >= opt_.slots) throw std::runtime_error("slot out of range");
+    if (rows[r].pos >= opt_.max_ctx) throw std::runtime_error("position past the context");
+  }
+  if (!step_fits(rows, n)) throw std::logic_error("the ring cannot hold the step's claims");
+  wait_commit();
+  const uint32_t W = step_width(n);
+  // Streamed: the claim runs unless every row's pages are claimed already (kvs_to_), which only the rows that read
+  // every cell (a context within the indexer's width) can be.
+  bool kvs = false;
+  const uint32_t idx_cells = shape_.idx_cells();
+  for (uint32_t r = 0; kv_res_ && r < n && !kvs; r++)
+    kvs = rows[r].pos + 1 > idx_cells || kvs_to_[rows[r].slot] <= rows[r].pos;
+  bool apart = Tiled;
+  if constexpr (Tiled)
+    for (uint32_t r = 0; r < n && apart; r++)
+      for (uint32_t q = 0; q < r && apart; q++) apart = rows[q].slot != rows[r].slot;
+  const bool tiled_gdn = !window && head && apart && W >= 4 && opt_.slots >= 4;
+  const uint32_t key = step_list_key(W, !kv_res_ || kvs, head, tiled_gdn);
+  last_width_ = key;
+  plan_->nrows = n;
+  plan_->nhead = input == StepInput::decode ? n : head ? 1 : 0;
+  plan_->window = window ? 1 : 0;
+  plan_->apart = apart ? 1u : 0u;
+  plan_->step++;
+  const GgufTensor &te = token_embedding_;
+  auto to_float = ggml_get_type_traits((ggml_type)te.type)->to_float;
+  const uint32_t E = shape_.embd;  // a local: the plan's writes below may alias a member
+  for (uint32_t r = 0; r < n; r++) {
+    const uint32_t flags = r + plan_->nhead >= n ? STEP_ROW_LOGITS : 0;
+    plan_->rows[r] = {rows[r].slot, rows[r].pos, (uint32_t)rows[r].token, flags};
+    to_float(te.data + (uint64_t)rows[r].token * te.row_bytes(), embed_ + (size_t)r * E, E);
+    bool first = true;  // the slot's first row of the step sets its rotation
+    for (uint32_t q = 0; q < r; q++) first = first && rows[q].slot != rows[r].slot;
+    if (first) set_rope(rows[r].slot, rows[r].pos, true);
+  }
+  run_decode<Job>(key, kvs, rows, n, input);
+  if (*stuck_)
+    throw std::runtime_error(kv_staged_ ? "a card gave up waiting for the host (experts or staged KV)"
+                                        : "card 0 gave up waiting for the CPU's experts");
+  if (kvs) {
+    // The claim may have taken any other slot's pages; a step's slot that read every cell is claimed through its
+    // position and kKvsAhead pages past it (one past the indexer's width claimed only the cells it chose).
+    std::fill(kvs_to_.begin(), kvs_to_.end(), 0);
+    for (uint32_t r = 0; r < n; r++) {
+      uint32_t &to = kvs_to_[rows[r].slot];
+      if (rows[r].pos + 1 <= idx_cells)
+        to = std::max(to, std::min(npp_ * KV_PAGE_CELLS, (rows[r].pos / KV_PAGE_CELLS + 1 + kKvsAhead) * KV_PAGE_CELLS));
+    }
+  }
+
+  std::vector<std::vector<Candidate>> out(n);
+  const uint32_t h0 = n - plan_->nhead, last_w = last_width();  // the head's first row
+  for (uint32_t r = h0; r < n; r++) {
+    auto &o = out[r];
+    for (uint32_t c = 0; c < last_w; c++) {
+      size_t base = ((size_t)c * STEP_MAX_ROWS + r - h0) * opt_.candidates;
+      for (uint32_t i = 0; i < top_n_[c * STEP_MAX_ROWS + r - h0]; i++)
+        o.push_back({(int32_t)top_idx_[base + i], top_val_[base + i]});
+    }
+    std::sort(o.begin(), o.end(), [](const Candidate &a, const Candidate &b) {
+      return a.logit != b.logit ? a.logit > b.logit : a.token < b.token;
+    });
+    if (o.size() > opt_.candidates) o.resize(opt_.candidates);
+  }
+  return out;
+}
+
+}  // namespace engine::qwen_family

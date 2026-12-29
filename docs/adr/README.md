@@ -136,3 +136,4 @@ make it worth deciding again.
 | [0135](0135-streamed-pixtral.md) | Stream Pixtral layers into spare card memory | draft | an encoder needs more than two simultaneous stages |
 | [0136](0136-expert-banks.md) | Address routed experts by bank | draft | placement needs an expert spanning several products |
 | [0137](0137-expert-lifetimes.md) | Publish complete expert maps between steps | draft | a consumer needs to read a slot during replacement |
+| [0138](0138-qwen-runtime.md) | Qwen decoders share the host runtime | draft | a Qwen decoder needs a different card or checkpoint layout |

@@ -11,10 +11,10 @@
 
 #include "ggml.h"
 #include "load/runs.h"
-#include "model_impl.h"
+#include "models/shared/qwen-family/card.h"
 #include "util/cache_dir.h"
 
-namespace engine::QWEN_MODEL {
+namespace engine::qwen_family {
 
 using namespace detail;
 
@@ -136,7 +136,7 @@ static std::vector<uint16_t> mtp_tensor(const std::string &dir, const std::strin
   return v;
 }
 
-void Model::load_mtp(Card &card) {
+void Runtime::load_mtp(Card &card) {
   const std::string dir = opt_.draft_dir;
   const auto &s = *mtp_shape_;
   const auto &split = mtp_split_;
@@ -421,4 +421,4 @@ void Model::load_mtp(Card &card) {
   }
 }
 
-}  // namespace engine::QWEN_MODEL
+}  // namespace engine::qwen_family

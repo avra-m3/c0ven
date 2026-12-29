@@ -1,5 +1,5 @@
 // Level 1 (docs/TESTING.md): the JSON reader (util/json.h) and DFlash 2's config.json as read_df_config takes it
-// (models/qwen4exp/dflash.cpp), from written files. No card.
+// (models/shared/qwen-family/dflash.cpp), from written files. No card.
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -96,20 +96,20 @@ int main() {
     using engine::shared::DraftDirKind;
     using engine::shared::classify_draft_dir;
     EXPECT(classify_draft_dir(dir.string()) == DraftDirKind::none, "empty dir kind");
-    EXPECT(!engine::qwen4exp::is_dflash_dir(dir.string()), "an empty directory");
+    EXPECT(!engine::shared::is_dflash_dir(dir.string()), "an empty directory");
     write("mtp-manifest.json", "{}");
     EXPECT(classify_draft_dir(dir.string()) == DraftDirKind::mtp, "mtp-only kind");
-    EXPECT(!engine::qwen4exp::is_dflash_dir(dir.string()), "mtp-only directory");
+    EXPECT(!engine::shared::is_dflash_dir(dir.string()), "mtp-only directory");
     write("config.json", config("2560"));
     EXPECT(classify_draft_dir(dir.string()) == DraftDirKind::dflash_partial, "config-only kind");
-    expect_throws([&] { engine::qwen4exp::is_dflash_dir(dir.string()); }, "config.json without the weights");
+    expect_throws([&] { engine::shared::is_dflash_dir(dir.string()); }, "config.json without the weights");
     std::filesystem::remove(dir / "config.json");
     write("model.safetensors", "");
     EXPECT(classify_draft_dir(dir.string()) == DraftDirKind::dflash_partial, "weights-only with mtp manifest");
-    expect_throws([&] { engine::qwen4exp::is_dflash_dir(dir.string()); }, "weights without config.json");
+    expect_throws([&] { engine::shared::is_dflash_dir(dir.string()); }, "weights without config.json");
     write("config.json", config("2560"));
     EXPECT(classify_draft_dir(dir.string()) == DraftDirKind::dflash, "both files kind");
-    EXPECT(engine::qwen4exp::is_dflash_dir(dir.string()), "both files");
+    EXPECT(engine::shared::is_dflash_dir(dir.string()), "both files");
     std::filesystem::remove(dir / "mtp-manifest.json");
     const auto c = engine::qwen4exp::read_df_config(dir.string());
     EXPECT(c.mask_token == 248077, "the mask token");
@@ -197,7 +197,7 @@ int main() {
     const int fds_before = open_fds();
     write("model.safetensors", "");
     for (int i = 0; i < 5; i++)
-      expect_throws([&] { engine::qwen4exp::read_df_tensor(dir.string(), "fc.weight", 4); }, "empty safetensors");
+      expect_throws([&] { engine::qwen_family::read_df_tensor(dir.string(), "fc.weight", 4); }, "empty safetensors");
     EXPECT(open_fds() == fds_before, "FD leaked on empty safetensors header");
 
     // Transposed q_proj with exact matching byte count (4096 * 2560 * 2).
@@ -211,20 +211,20 @@ int main() {
       f.seekp(20971520 - 1, std::ios::cur).put('\0');
     }
     for (int i = 0; i < 5; i++)
-      expect_throws([&] { engine::qwen4exp::read_df_tensor(dir.string(), qkey, 4096 * 2560); },
+      expect_throws([&] { engine::qwen_family::read_df_tensor(dir.string(), qkey, 4096 * 2560); },
                     "transposed qwen4exp q_proj");
     EXPECT(open_fds() == fds_before, "FD leaked on transposed projection");
 
     // Malformed safetensors headers: duplicate key, reversed offsets, out-of-bounds offset, shape/byte mismatch.
     write_st(R"({"w":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]},"w":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}})",
              std::vector<char>(4, 0));
-    expect_throws([&] { engine::qwen4exp::read_df_tensor(dir.string(), "w", 2); }, "duplicate tensor key");
+    expect_throws([&] { engine::qwen_family::read_df_tensor(dir.string(), "w", 2); }, "duplicate tensor key");
     write_st(R"({"w":{"dtype":"BF16","shape":[2],"data_offsets":[4,0]}})", std::vector<char>(8, 0));
-    expect_throws([&] { engine::qwen4exp::read_df_tensor(dir.string(), "w", 2); }, "reversed offsets");
+    expect_throws([&] { engine::qwen_family::read_df_tensor(dir.string(), "w", 2); }, "reversed offsets");
     write_st(R"({"w":{"dtype":"BF16","shape":[2],"data_offsets":[0,16]}})", std::vector<char>(4, 0));
-    expect_throws([&] { engine::qwen4exp::read_df_tensor(dir.string(), "w", 2); }, "out-of-bounds offset");
+    expect_throws([&] { engine::qwen_family::read_df_tensor(dir.string(), "w", 2); }, "out-of-bounds offset");
     write_st(R"({"w":{"dtype":"BF16","shape":[3],"data_offsets":[0,4]}})", std::vector<char>(4, 0));
-    expect_throws([&] { engine::qwen4exp::read_df_tensor(dir.string(), "w", 2); }, "shape byte mismatch");
+    expect_throws([&] { engine::qwen_family::read_df_tensor(dir.string(), "w", 2); }, "shape byte mismatch");
     EXPECT(open_fds() == fds_before, "FD leaked on malformed safetensors headers");
   }
   {
@@ -233,7 +233,7 @@ int main() {
     write("dflash-manifest.json", "{}");
     EXPECT(engine::shared::classify_draft_dir(dir.string()) == engine::shared::DraftDirKind::dflash_legacy,
            "legacy manifest takes precedence over mtp");
-    expect_throws([&] { engine::qwen4exp::is_dflash_dir(dir.string()); }, "the split layout");
+    expect_throws([&] { engine::shared::is_dflash_dir(dir.string()); }, "the split layout");
   }
   {
     const auto st_dir = dir / "st";

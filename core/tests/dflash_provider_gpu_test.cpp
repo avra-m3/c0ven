@@ -13,7 +13,7 @@ namespace tested = engine::qwen4exp;
 #include "test_util.h"
 
 using namespace engine;
-using tested::DfBlock;
+using shared::DfBlock;
 
 namespace {
 
@@ -43,7 +43,7 @@ int main() {
   const char *dir = std::getenv("FLASH_DFLASH_DIR");
   opt.draft_dir = dir ? dir : "/models/dflash";
 #endif
-  if (!tested::is_dflash_dir(opt.draft_dir)) return test::skip("no DFlash weights in " + opt.draft_dir);
+  if (!shared::is_dflash_dir(opt.draft_dir)) return test::skip("no DFlash weights in " + opt.draft_dir);
   opt.max_ctx = 256;
   opt.slots = 2;
   opt.prompt_chunk = 64;
@@ -58,7 +58,7 @@ int main() {
   EXPECT(!inputs.final_residual_f32 && inputs.token_embedding && inputs.output_projection, "wrong target products");
 #ifdef TEST_QWEN4
   EXPECT(provider->prompt_window() == config.shape.sliding_window, "wrong DFlash prompt window");
-  EXPECT(inputs.layer_mean_bf16.empty() && std::ranges::equal(inputs.layer_attention_input_bf16, config.attention_inputs),
+  EXPECT(inputs.layer_mean_bf16.empty() && std::ranges::equal(inputs.layer_attention_input_bf16, config.targets),
          "wrong mixed attention inputs or layer order");
 #else
   EXPECT(inputs.layer_attention_input_bf16.empty() && std::ranges::equal(inputs.layer_mean_bf16, config.targets),

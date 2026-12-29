@@ -6,46 +6,53 @@
 #include <vector>
 
 #include "ggml-cpu.h"
-#include "models/qwen4exp/model_impl.h"
+#include "models/shared/qwen-family/card.h"
 #include "models/shared/dflash_loader.h"
 #include "models/shared/dflash_record.h"
 
-namespace engine::qwen4exp {
+namespace engine::qwen_family {
 
 using namespace detail;
 
 std::vector<uint16_t> read_df_tensor(const std::string &dir, const std::string &name, size_t elements) {
-  return shared::read_dflash_tensor(dir, name, elements, read_df_config(dir).shape);
+  return shared::read_dflash_tensor(dir, name, elements, shared::read_dflash_config(dir).shape);
 }
 
-DfConfig read_df_config(const std::string &dir) {
-  const shared::DflashConfig parsed = shared::read_dflash_config(dir);
-  DfConfig c{};
-  c.shape = parsed.shape;
-  c.mask_token = parsed.mask_token;
-  c.is_causal = parsed.is_causal;
-  c.targets = parsed.target_layer_ids;
-  return c;
+DfConfig read_df_config(const std::string &dir, shared::DfFeature feature) {
+  auto parsed = shared::read_dflash_config(dir);
+  if (feature == shared::DfFeature::attention_input)
+    for (auto &id : parsed.target_layer_ids) ++id;
+  return {parsed.shape, parsed.mask_token, parsed.is_causal, feature, std::move(parsed.target_layer_ids)};
 }
 
-bool is_dflash_dir(const std::string &dir) { return shared::is_dflash_dir(dir); }
+void DfConfig::check_target_layers(uint32_t layers) const {
+  for (auto id : targets) {
+    if (id < layers) continue;
+    const auto why = feature == shared::DfFeature::attention_input
+                         ? "needs the mixer after target layer " + std::to_string(id - 1)
+                         : "reads layer " + std::to_string(id);
+    throw std::runtime_error("DFlash 2 " + why + "; the model has " + std::to_string(layers) + " layers");
+  }
+}
 
-void Model::init_dflash() {
-  dfc_ = read_df_config(opt_.draft_dir);
-  dfc_.shape.validate_cards(last_width());
+void Runtime::init_dflash(shared::DfFeature feature) {
+  dfc_ = read_df_config(opt_.draft_dir, feature);
+  df_vocab_ = shared::DraftVocab::read(opt_.draft_dir, shape_.vocab);
   if (shape_.embd != dfc_.shape.embd)
     throw std::runtime_error("DFlash 2 reads hidden states of " + std::to_string(dfc_.shape.embd) +
                              " values; the model's are " + std::to_string(shape_.embd));
-  df_vocab_ = shared::DraftVocab::read(opt_.draft_dir, shape_.vocab);
-  for (uint32_t k = 0; k < dfc_.shape.layers; k++)
-    if (dfc_.targets[k] >= shape_.layers)
-      throw std::runtime_error("DFlash 2 reads layer " + std::to_string(dfc_.targets[k]) + "; the model has " +
-                               std::to_string(shape_.layers));
+  const uint32_t C = last_width();
+  dfc_.shape.validate_cards(C);
+  dfc_.check_target_layers(shape_.layers);
   if ((uint32_t)dfc_.mask_token >= shape_.vocab)
     throw std::runtime_error("DFlash 2's mask token is outside the model's vocabulary");
   selector = shared::df_load_selector(opt_.draft_dir, dfc_.shape, shape_.vocab, *rt_);
   df_on_ = true;
-  const uint32_t C = last_width();
+  if (ngroups() > 1) {
+    df_feat_host_ = static_cast<uint16_t *>(rt_->alloc_host((size_t)STEP_MAX_ROWS * dfc_.shape.feat_dim() * 2));
+    std::memset(df_feat_host_, 0, size_t(STEP_MAX_ROWS) * dfc_.shape.feat_dim() * 2);
+    if (tmax_) pdf_feat_host_ = static_cast<uint16_t *>(rt_->alloc_host((size_t)tmax_ * dfc_.shape.feat_dim() * 2));
+  }
   dfcplan_ = static_cast<DraftPlan *>(rt_->alloc_host(sizeof(DraftPlan)));
   dfbplan_ = static_cast<DraftPlan *>(rt_->alloc_host(sizeof(DraftPlan)));
   std::memset(dfcplan_, 0, sizeof(DraftPlan));
@@ -57,19 +64,13 @@ void Model::init_dflash() {
   dtop_idx_ = static_cast<uint32_t *>(rt_->alloc_host((size_t)C * STEP_MAX_ROWS * k * 4));
   dtop_val_ = static_cast<float *>(rt_->alloc_host((size_t)C * STEP_MAX_ROWS * k * 4));
   dtop_n_ = static_cast<uint32_t *>(rt_->alloc_host(C * STEP_MAX_ROWS * 4));
-  // The exchanges' events, then one a card in the last group: its context pass is done.
+  // The exchanges' events, then one a card: its context pass is done (each list runs on a queue of its own).
   devents_ = std::make_unique<ze::EventPool>(*rt_, (2 * dfc_.shape.layers + 1) * C);
   dfprompt_ = static_cast<PromptPlan *>(rt_->alloc_host((1 + PROMPT_MAX_RUNS) * sizeof(PromptPlan)));
-  if (ngroups() > 1) {
-    if (tmax_) pdf_feat_host_ = static_cast<uint16_t *>(rt_->alloc_host(size_t(tmax_) * dfc_.shape.feat_dim() * 2));
-    const size_t hf = (size_t)STEP_MAX_ROWS * dfc_.shape.feat_dim() * 2;
-    df_feat_host_ = static_cast<uint16_t *>(rt_->alloc_host(hf));
-    std::memset(df_feat_host_, 0, hf);
-  }
   dffirst_.assign(opt_.slots, 0);
 }
 
-void Model::load_dflash(Card &card) {
+void Runtime::load_dflash(Card &card) {
   card.df = std::make_unique<DfCard>();
   DfCard &D = *card.df;
   D.projected = selector.projected;
@@ -83,12 +84,12 @@ void Model::load_dflash(Card &card) {
 
 // A context pass of W rows (the last decode step's features into each slot's ring) or, with block, a block pass of W
 // rows whose head reads Wh of them (each block's rows after its first; the first's logits are the decode step's).
-void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
+void Runtime::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
   DfCard &D = *card.df;
   auto list = std::make_unique<ze::List>(*rt_, card.dev, ze::List::regular);
   ze::List &L = *list;
   const uint32_t c = card.c, C = card.C, E = dfc_.shape.embd;
-  const shared::DflashRecorder recorder{*lib_, dfc_.shape, "qwen4exp_dflash", card.dev, c, C, opt_.trace};
+  const shared::DflashRecorder recorder{*lib_, dfc_.shape, df_module_, card.dev, c, C, opt_.trace};
   DraftPlan *pl = block ? D.bplan : D.cplan;
   L.copy(pl, block ? dfbplan_ : dfcplan_, sizeof(DraftPlan));
   if (!block) {
@@ -116,11 +117,10 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
     matvec(L, card, card.head, card.xa8, card.logits, Wh, nhead);
   } else if (D.vocab.count) {
     const auto &m = card.head;
-    const uint32_t lanes = model_ops::lanes_for(m.type, m.K), group = 4 * (lib_->arch(card.dev).vector_sg / lanes);
+    const uint32_t lanes = lanes_for(m.type, m.K), group = 4 * (lib_->arch(card.dev).vector_sg / lanes);
     L.launch(kernel(card.dev, mv_module(m.type, lanes, Wh), "matvec_indexed"),
              {m.p, m.rows, m.bpr, card.xa8, m.K, (uint32_t)a8_bytes(m.K), nhead, card.logits, card.vocab_n,
-              card.grids, D.token_ids, card.vocab0, D.vocab.count},
-             (D.vocab.count + group - 1) / group, 1, 1, 64);
+              card.grids, D.token_ids, card.vocab0, D.vocab.count}, (D.vocab.count + group - 1) / group, 1, 1, 64);
   }
   const uint32_t k = std::max(opt_.candidates, selector.top_k);
   uint32_t *ti = dtop_idx_ + (size_t)c * STEP_MAX_ROWS * k;
@@ -132,20 +132,20 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
   D.block_lists[key] = std::move(list);
 }
 
-DfCandidates Model::df_pass(const StepIn *ctx, uint32_t nctx, const DfBlock *blocks, uint32_t nblocks) {
+DfCandidates Runtime::df_pass(const StepIn *ctx, uint32_t nctx, const DfBlock *blocks, uint32_t nblocks) {
   if (!df_on_) throw std::runtime_error("DFlash 2 is not loaded");
   shared::df_fill_context_plan(*dfcplan_, ctx, nctx, opt_.slots);
   return df_submit(blocks, nblocks);
 }
 
-DfCandidates Model::df_pass_rows(TargetRows view, std::span<const ConfirmedRun> runs,
+DfCandidates Runtime::df_pass_rows(TargetRows view, std::span<const ConfirmedRun> runs,
                                  std::span<const DfBlock> blocks) {
   shared::df_context_plan(*dfcplan_, view, runs, *plan_, pplan_, dfprompt_);
   if (!dfcplan_->nrows && blocks.empty()) return {};
   return df_submit(blocks.data(), (uint32_t)blocks.size());
 }
 
-DfCandidates Model::df_submit(const DfBlock *blocks, uint32_t nblocks) {
+DfCandidates Runtime::df_submit(const DfBlock *blocks, uint32_t nblocks) {
   const uint32_t lg = ngroups() - 1, C = last_width();
   const auto span = std::span(blocks, nblocks);
   const GgufTensor &te = token_embedding_;
@@ -169,25 +169,23 @@ DfCandidates Model::df_submit(const DfBlock *blocks, uint32_t nblocks) {
           for (uint32_t c = 0; c < C; c++) ZE_CHECK(zeEventHostSignal((*devents_)[2 * dfc_.shape.layers * C + c]));
       },
       [&](uint32_t c, uint32_t ctx_width) -> ze::List & { return *group_card(lg, c).df->ctx_lists.at(ctx_width); },
-      [&](uint32_t c, shared::DflashBlockKey key) -> ze::List & {
-        return *group_card(lg, c).df->block_lists.at(key);
-      });
+      [&](uint32_t c, shared::DflashBlockKey key) -> ze::List & { return *group_card(lg, c).df->block_lists.at(key); });
 }
 
-void Model::df_start(uint32_t slot, uint32_t first) {
+void Runtime::df_start(uint32_t slot, uint32_t first) {
   if (!df_on_ || slot >= opt_.slots) throw std::runtime_error("no such DFlash 2 slot");
   dffirst_[slot] = first;
 }
 
-bool Model::df_on_card(uint32_t c) const { return df_on_ && cards_.at(c)->df; }
+bool Runtime::df_on_card(uint32_t c) const { return df_on_ && cards_.at(c)->df; }
 
-std::vector<TraceRow> Model::df_trace(uint32_t c) const {
+std::vector<TraceRow> Runtime::df_trace(uint32_t c) const {
   const DfCard *D = df_on_ ? cards_.at(c)->df.get() : nullptr;
   if (!D || !D->last.width || !D->trace.count(D->last)) return {};
   return trace_rows(*D->block_lists.at(D->last), D->trace.at(D->last), rt_->cards()[c]);
 }
 
-std::vector<uint16_t> Model::df_features(uint32_t row) {
+std::vector<uint16_t> Runtime::df_features(uint32_t row) {
   if (!df_on_ || row >= STEP_MAX_ROWS) throw std::runtime_error("no such DFlash 2 features");
   std::vector<uint16_t> v(dfc_.shape.feat_dim());
   Card &card = group_card(ngroups() - 1, 0);
@@ -196,7 +194,7 @@ std::vector<uint16_t> Model::df_features(uint32_t row) {
   return v;
 }
 
-std::vector<float> Model::df_hidden() {
+std::vector<float> Runtime::df_hidden() {
   if (!df_on_) throw std::runtime_error("DFlash 2 is not loaded");
   std::vector<float> v((size_t)STEP_MAX_ROWS * dfc_.shape.embd);
   Card &card = group_card(ngroups() - 1, 0);
@@ -205,4 +203,4 @@ std::vector<float> Model::df_hidden() {
   return v;
 }
 
-}  // namespace engine::qwen4exp
+}  // namespace engine::qwen_family
