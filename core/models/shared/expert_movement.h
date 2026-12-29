@@ -24,10 +24,7 @@ namespace engine::shared {
 class ExpertMovement {
  public:
   ~ExpertMovement() { drain(); }
-  void start_swap(auto job) {
-    require_valid();
-    start(swap_, std::move(job));
-  }
+  void start_swap(auto job) { start(swap_, std::move(job)); }
   void start_move(auto job) { start(move_, std::move(job)); }
   void join_swap(auto discard) {
     require_valid();
@@ -39,7 +36,9 @@ class ExpertMovement {
     }
   }
   void join_swap() { join_swap([] {}); }
-  void join_move() { if (move_.valid()) move_.get(); }
+  void join_move() {
+    if (move_.valid()) critical([&] { move_.get(); });
+  }
 
   // A submission may fail after an earlier rank started reading its source. Keep that source
   // alive through every wait. The wait hook owns the driver's stuck-queue policy.
@@ -63,14 +62,10 @@ class ExpertMovement {
   // Only between steps. A failed write can leave a live slot half overwritten: keep the
   // previous map for teardown but never let a new step address it.
   void publish(size_t ranks, auto submit, auto wait, auto commit) {
-    require_valid();
-    try {
+    critical([&] {
       transfer(ranks, std::move(submit), std::move(wait));
       commit();
-    } catch (...) {
-      failed_ = true;
-      throw;
-    }
+    });
   }
   void require_valid() const {
     if (failed_) throw std::runtime_error("expert transfer failed; reopen the model");
@@ -82,9 +77,20 @@ class ExpertMovement {
  private:
   bool failed_ = false;
   std::future<void> swap_, move_;
-  static void start(std::future<void> &lane, auto job) {
+  // A published host view still points into staging until the move completes.
+  // A failed launch or move must never look like an empty, successful lane.
+  void critical(auto action) {
+    require_valid();
+    try {
+      action();
+    } catch (...) {
+      failed_ = true;
+      throw;
+    }
+  }
+  void start(std::future<void> &lane, auto &&job) {
     if (lane.valid()) throw std::logic_error("expert movement job not joined");
-    lane = std::async(std::launch::async, std::move(job));
+    critical([&] { lane = std::async(std::launch::async, std::move(job)); });
   }
 };
 
