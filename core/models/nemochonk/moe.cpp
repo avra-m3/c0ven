@@ -284,7 +284,7 @@ struct Moe::Impl {
       second.emplace(rt, r, rows, 1, true);
       second->scratch.ntok = ffn_counts;
       pair.emplace(rt, r.hc.lib, 1);
-      if (w.experts.size() == layers * N) {
+      if (w.banks.size() == layers && w.experts.size() == w.banks.experts()) {
         if (!rt.cards()[0].host_flag_polling || !rt.cards()[1].host_flag_polling)
           miss_events.emplace(rt, layers);
         packets = b.alloc<Packet>(layers, true);
@@ -292,7 +292,7 @@ struct Moe::Impl {
         for (uint32_t i = 0; i < layers; ++i) {
           if (!w.owns(i)) continue;
           auto &p = plan[i];
-          p.entries = std::span(w.experts).subspan(i * N, N);
+          p.entries = w.row(i);
           uint32_t hcount = 0, dcount = 0;
           for (const auto &e : p.entries) {
             packets[i].slots[e.id] = e.slot;
@@ -361,10 +361,8 @@ struct Moe::Impl {
     if (prefetched.copy_done.valid()) prefetched.copy_done.get();
     prefetched.active = false;
     if (!pair || !n || n > cap || !full_stage_slots) return;
-    auto entries = std::span(weights.experts);
-    while (entries.size() >= N && entries.front().layer != layer) entries = entries.subspan(N);
-    if (entries.size() < N) return;
-    entries = entries.first(N);
+    auto entries = weights.checkpoint_row(layer).row(std::span(weights.experts));
+    if (entries.empty()) return;
     prefetched.hits.clear();
     prefetched.staged.clear();
     prefetched.to_copy.clear();
@@ -416,16 +414,15 @@ struct Moe::Impl {
     prefetched.active = true;
   }
 
-  void note_routes(std::span<const ResidentExpert> entries, uint32_t n, bool prompt) {
-    if (prompt && profile_) {
-      const size_t base = size_t(entries.front().layer) * N;
-      for (uint32_t j = 0; j < n * K; ++j) ++profile_->at(base + ids[j]);
-    }
+  void note_routes(uint32_t layer, uint32_t n, bool prompt) {
     auto *counts = prompt ? prompt_use_ : use_;
-    if (!counts) return;
-    // Routing scores follow placement order, not the model's layer numbers.
-    const auto i = uint32_t((entries.data() - weights.experts.data()) / N);
-    shared::note_routing_ids(*counts, i, N, ids, n * K, 1.0f);
+    if (!counts && !(prompt && profile_)) return;
+    const auto range = weights.checkpoint_row(layer);
+    if (prompt && profile_) {
+      auto row = range.row(std::span(*profile_));
+      for (uint32_t j = 0; j < n * K; ++j) ++row[ids[j]];
+    }
+    if (counts) shared::note_routing_ids(*counts, range, ids, n * K, 1.0f);
   }
 
   MoeTimes run_prefetched(uint32_t layer, uint32_t n, std::span<const IO> io) {
@@ -433,9 +430,7 @@ struct Moe::Impl {
     prefetched.active = false;
     auto lane = [&](uint32_t c) -> Lane & { return c ? *second : first; };
     const auto prefix = layer_prefix(layer);
-    auto entries = std::span(weights.experts);
-    while (entries.size() >= N && entries.front().layer != layer) entries = entries.subspan(N);
-    entries = entries.first(N);
+    auto entries = weights.checkpoint_row(layer).row(std::span(weights.experts));
     std::array<const uint8_t *, 2> cache{};
     for (const auto &e : entries)
       if (e.slot == 0) cache = {e.data, e.data1};
@@ -531,7 +526,7 @@ struct Moe::Impl {
       t.staged_gpu_ms = std::max(t.staged_gpu_ms, staged);
       t.gpu_ms = std::max(t.gpu_ms, (t.gpu ? elapsed(lane(c).ts) : 0) + staged);
     }
-    note_routes(entries, n, true);
+    note_routes(layer, n, true);
     if (routes) {
       auto &rows = routes->layers[layer];
       for (uint32_t j = 0; j < n * K; ++j) ++rows.prompt[ids[j]];
@@ -560,10 +555,9 @@ struct Moe::Impl {
     const auto start = Clock::now();
     const bool draft = layer == draft_layer;
     const auto prefix = layer_prefix(layer);
-    auto entries = std::span(draft ? weights.draft_experts : weights.experts);
-    while (!draft && entries.size() >= N && entries.front().layer != layer) entries = entries.subspan(N);
-    if (entries.size() < N || !n || n > cap) throw std::invalid_argument("invalid MoE layer or rows");
-    entries = entries.first(N);
+    auto entries = draft ? std::span(weights.draft_experts)
+                         : weights.checkpoint_row(layer).row(std::span(weights.experts));
+    if (entries.size() != N || !n || n > cap) throw std::invalid_argument("invalid MoE layer or rows");
     for (uint32_t row = 0; row < n; row += 8) counts[row / 8] = std::min(8u, n - row);
     *ntok = n;
     for (uint32_t row = 0; row < n; row += ffn_tile) ffn_counts[row / ffn_tile] = std::min(ffn_tile, n - row);
@@ -734,7 +728,7 @@ struct Moe::Impl {
       t.wait_ms += 1000 * stats.disk_wait_seconds;
       t.disk_bytes += stats.disk_bytes;
     }
-    if (!draft) note_routes(work.entries, n, work.prompt);
+    if (!draft) note_routes(layer, n, work.prompt);
     if (routes) {
       auto &rows = routes->layers[layer];
       auto &selected = work.prompt ? rows.prompt : rows.decode;
@@ -895,9 +889,9 @@ double Moe::service(Pair &chain) {
       } else {
         ++t.gpu;
       }
-      if (m.use_) shared::note_routing_ids(*m.use_, i, N, &p.ids[j], 1, 1.0f);
       if (m.routes) ++m.routes->layers[e.layer].decode[id];
     }
+    if (m.use_) shared::note_routing_ids(*m.use_, m.weights.banks.range(i), p.ids, rows * K, 1.0f);
     if (n) {
       m.misses.submit(plan.entries, std::span(jobs).first(n), rows);
       const auto stats = m.misses.compute(p.input, p.output);
@@ -1032,14 +1026,19 @@ void Moe::prefetch_stage(uint32_t layer, uint32_t rows) {
 
 void Moe::enable_routing(std::vector<float> *use, std::vector<float> *prompt_use, std::vector<uint32_t> *profile) {
   auto &m = *impl_;
+  const auto size = m.weights.banks.experts();
+  if ((use && use->size() != size) || (prompt_use && prompt_use->size() != size) ||
+      (profile && profile->size() != size))
+    throw std::invalid_argument("Nano routing counters do not match the target banks");
+  m.selectable = false;
   m.use_ = use;
   m.prompt_use_ = prompt_use;
   m.profile_ = profile;
-  if (!use || m.weights.experts.size() != layers * N) return;
+  if (!use || m.weights.banks.size() != layers || m.weights.experts.size() != size) return;
   for (uint32_t i = 0; i < layers; ++i) {
     if (!m.weights.owns(i)) continue;
     bool host = false, disk = false, gpu = m.weights.vm_backed();
-    for (const auto &e : std::span(m.weights.experts).subspan(i * N, N)) {
+    for (const auto &e : m.weights.row(i)) {
       host |= e.tier == Tier::host;
       disk |= e.tier == Tier::disk;
       gpu |= e.tier == Tier::gpu;
@@ -1060,12 +1059,12 @@ void Moe::prepare_swaps(uint32_t limit) {
   auto &stage = m.scratch(limit);
   m.movement.start_swap([&m, &stage, limit, use = *m.use_] {
     const auto tables = m.weights.swap_tables();
-    m.choices = shared::choose_swaps(layers, N, use, tables.state, limit, {}, {}, tables.tiers);
+    m.choices = shared::choose_swaps(m.weights.banks, use, tables.state, limit, {}, {}, tables.tiers);
     if (m.choices.empty()) return;
     m.read_slots([&](auto download) {
       for (size_t j = 0; j < m.choices.size(); ++j) {
         const auto &w = m.choices[j];
-        auto *layer = m.weights.experts.data() + w.layer * N;
+        auto layer = m.weights.row(w.layer);
         if (w.from == Tier::disk)
           m.weights.promote(layer[w.in], stage[j]);
         else
@@ -1117,8 +1116,8 @@ uint32_t Moe::finish_swaps(uint32_t limit) {
     for (size_t j = 0; j < limit; ++j) {
       const auto &w = choices[j];
       if (w.to != Tier::gpu) continue;
-      const auto &in = m.weights.experts[w.layer * N + w.in];
-      const auto &out = m.weights.experts[w.layer * N + w.out];
+      const auto &in = m.weights.row(w.layer)[w.in];
+      const auto &out = m.weights.row(w.layer)[w.out];
       const auto *src = w.from == Tier::disk ? stage[j] : in.data;
       copy(0).copy(out.data, src, bytes);
       if (cards == 2) copy(1).copy(out.data1, src + bytes, bytes);
@@ -1131,8 +1130,8 @@ uint32_t Moe::finish_swaps(uint32_t limit) {
   // The GPU and the CPU see the new maps together, after all ranks have their weights.
   for (size_t j = 0; j < limit; ++j) {
     const auto &w = choices[j];
-    auto &in = m.weights.experts[w.layer * N + w.in];
-    auto &out = m.weights.experts[w.layer * N + w.out];
+    auto &in = m.weights.row(w.layer)[w.in];
+    auto &out = m.weights.row(w.layer)[w.out];
     std::swap(in.tier, out.tier);
     std::swap(in.slot, out.slot);
     std::swap(in.data, out.data);
@@ -1168,7 +1167,7 @@ void Moe::prepare_refills(std::span<const shared::RefillChoice> choices) {
   for (const auto &[layer, id, slot] : choices) {
     if (layer >= layers || !m.weights.owns(layer) || id >= N || uint32_t(slot) >= N)
       throw std::invalid_argument("invalid Nano refill indices");
-    auto &e = m.weights.experts[layer * N + id];
+    auto &e = m.weights.row(layer)[id];
     if (e.tier == Tier::gpu || (e.tier == Tier::host) != bool(e.data))
       throw std::invalid_argument("invalid Nano refill tier");
     auto dst = [&](uint32_t c) { return m.weights.vm_cache_regions(c).at(layer).va + size_t(slot) * bytes; };
@@ -1211,7 +1210,7 @@ void Moe::prepare_evictions(std::span<const shared::LayerEvict> plan) {
     const auto &spare = m.borrowed.at(ev.layer);
     size_t left = spare.size();
     for (uint32_t id : ev.victims) {
-      if (!left || id >= N || m.weights.experts[ev.layer * N + id].tier != Tier::gpu)
+      if (!left || id >= N || m.weights.row(ev.layer)[id].tier != Tier::gpu)
         throw std::logic_error("invalid Nano eviction plan");
       m.evictions.push_back({ev.layer, id, spare[--left]});
     }
@@ -1219,7 +1218,7 @@ void Moe::prepare_evictions(std::span<const shared::LayerEvict> plan) {
   m.movement.start_swap([&m] {
     m.read_slots([&](auto download) {
       for (const auto &v : m.evictions)
-        if (v.dest) download(m.weights.experts[v.layer * N + v.id], v.dest);
+        if (v.dest) download(m.weights.row(v.layer)[v.id], v.dest);
     });
   });
 }
@@ -1228,7 +1227,7 @@ void Moe::finish_evictions() {
   auto &m = *impl_;
   m.movement.join_swap();
   for (const auto &v : m.evictions) {
-    auto &e = m.weights.experts[v.layer * N + v.id];
+    auto &e = m.weights.row(v.layer)[v.id];
     m.borrowed[v.layer].pop_back();
     e.tier = v.dest ? Tier::host : Tier::disk;
     e.slot = UINT32_MAX;
@@ -1250,10 +1249,8 @@ void Moe::move_expert_slot(uint32_t layer_idx, uint32_t from_slot, uint32_t to_s
   if (layer_idx >= layers || from_slot >= N || to_slot >= N)
     throw std::invalid_argument("invalid Nano slot move indices");
   if (from_slot == to_slot) return;
-  const size_t off = size_t(layer_idx) * N;
   ResidentExpert *mover = nullptr;
-  for (uint32_t id = 0; id < N; ++id) {
-    auto &e = m.weights.experts[off + id];
+  for (auto &e : m.weights.row(layer_idx)) {
     if (e.tier == Tier::gpu && e.slot == from_slot) {
       mover = &e;
       break;

@@ -105,7 +105,7 @@ class Moe {
   Products products() const;
 
   // At most eight sparse candidate exchanges in addition to the 73 mandatory rounds.
-  static constexpr uint32_t rounds = 81, layers = 28;
+  static constexpr uint32_t rounds = 81, layers = routed_layers;
   struct IO {
     const uint16_t *pre, *post;
     uint16_t *sum, *output;
@@ -123,7 +123,7 @@ class Moe {
   // and drains the split lists and releases both cards with one event per layer.
   double service(Pair &chain);
   MoeTimes result(uint32_t index) const;
-  // Borrow optional [plan row][expert] swap counters and [checkpoint layer][expert] prompt profile.
+  // Borrow optional swap counters and prompt profile. All three use the target bank rows.
   void enable_routing(std::vector<float> *use, std::vector<float> *prompt_use, std::vector<uint32_t> *profile = nullptr);
   // Choose replacements and read outgoing slots in the background. Keep placement fixed
   // until finish_swaps publishes up to limit choices between steps (zero discards them).
