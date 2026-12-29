@@ -13,11 +13,15 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from itertools import pairwise
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from engine.api.abi import MAX_CARDS
 from engine.api.interface import PAGE_CELLS
 from engine.gguf_files import shard_identity, shard_paths
 from engine.safetensors import checkpoint_files, is_safetensors
+
+if TYPE_CHECKING:
+    from engine.models.shared.banks import BankLayout
 
 GIB = 2**30
 MIB = 2**20
@@ -164,6 +168,8 @@ class ModelMemory:
     """Pinned bytes per context token for a one-layer bridge to a host KV slab, across active ranks."""
     card_state: tuple[int, ...] = ()
     """Recurrent bytes per slot by physical card, for nonuniform device pools."""
+    banks: BankLayout | None = None
+    """Checked routed products. With a layout, per-layer vectors and group ranges index target banks."""
 
     def __post_init__(self) -> None:
         if not 0 < self.arena_piece_payload <= ARENA_PIECE:
@@ -178,6 +184,23 @@ class ModelMemory:
             raise ValueError(f"{self.experts} experts for {self.layers} layers: each layer needs at least one")
         if self.groups and len(self.groups) != len(self.group_layers):
             raise ValueError(f"{len(self.groups)} groups for {len(self.group_layers)} layer ranges")
+
+        if self.banks is not None:
+            if len(self.banks.target) != self.layers or self.banks.offsets[-1] != self.experts:
+                raise ValueError("target banks disagree with the expert budget")
+            if self.groups:
+                start = 0
+                for lo, hi in self.group_layers:
+                    self.banks.blocks(lo, hi)
+                    if start != lo:
+                        raise ValueError("non-contiguous bank groups")
+                    start = hi
+                if (
+                    not all(self.groups)
+                    or start != self.layers
+                    or sorted(d for g in self.groups for d in g) != list(range(self.cards))
+                ):
+                    raise ValueError("incomplete bank or rank coverage")
 
     @property
     def weights(self) -> tuple[int, ...]:
@@ -412,6 +435,8 @@ class MemoryPlan:
     """Number of physical KV page classes in the plan."""
     grouped: bool = False
     """Cards own different layer ranges, so one working-memory figure cannot describe the load."""
+    banks: BankLayout | None = None
+    """The layout used to budget the target banks and their drafter, when known."""
 
     @property
     def ordinary_host_limit(self) -> int | None:
@@ -1096,6 +1121,7 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         cards=m.cards,
         usable_vram=vram,
         layers=m.layers,
+        banks=m.banks,
         weights_per_card=max(weights),
         draft_per_card=draft,
         draft_host_bytes=m.draft_host if o.draft else 0,

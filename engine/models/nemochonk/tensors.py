@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from engine.models.nemochonk.gguf import gguf_draft, gguf_planes
+from engine.models.shared.banks import BankLayout, ExpertBank
 from engine.safetensors import Index, Tensor, index_path, is_safetensors, read_headers, read_index, read_json
 
 LAYER_PATTERN = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
@@ -124,6 +125,25 @@ class TensorTable:
     shard_paths: tuple[Path, ...]
     tensors: tuple[FileTensor, ...]
     params: dict[str, Any]
+
+
+def bank_layout(table: TensorTable, *, mtp: bool = False) -> BankLayout:
+    """Return the checked table's target schedule, with a separate NextN bank if mtp.
+    The mixer preceding each E supplies the checkpoint layer. Raise ValueError for an invalid schedule.
+    """
+    pattern = table.params["hybrid_layer_pattern"]
+    moe = table.params["moe"]
+    latent = moe["expert_latent_dim"]
+
+    def bank(key: int, layer: int) -> ExpertBank:
+        return ExpertBank(
+            key, layer, moe["num_experts"], moe["num_experts_per_tok"], latent, moe["expert_hidden_dim"], latent
+        )
+
+    positions = tuple(i for i, tag in enumerate(pattern) if tag == "E")
+    target = tuple(bank(i - 1, i - 1) for i in positions)
+    cuts = (0, *(i + 1 for i in positions[:-1]), len(pattern))
+    return BankLayout(target, cuts, (bank(len(pattern), 0),) if mtp else ())
 
 
 def _check(actual: dict[str, Any], expected: dict[str, Any], prefix: str = "") -> None:

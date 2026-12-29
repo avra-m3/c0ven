@@ -5,6 +5,11 @@ from pathlib import Path
 
 import pytest
 
+from engine.memory_plan import GIB, PlanOptions
+from engine.models.nemochonk.tensors import LAYER_PATTERN, TensorTable, bank_layout
+from engine.models.qwen4 import setup as qwen4
+from engine.models.qwen4exp.memory import model_memory
+from engine.models.qwen4exp.tensors import from_tsv
 from engine.models.shared.banks import BankLayout, ExpertBank
 
 
@@ -49,3 +54,45 @@ def test_bounds():
     for cuts in ((0, 3, 4, 8), (0, 0, 2, 8), (0, 0, 4), (0, 0, 4, 0)):
         with pytest.raises(ValueError, match=r"boundaries|group cut"):
             replace(layout, cuts=cuts)
+
+
+def test_qwen_target_and_nextn_products():
+    memory = model_memory(from_tsv())
+    flash = memory.banks
+    assert flash is not None
+    assert len(flash.target) == 48
+    assert len(flash.draft) == 1
+    assert flash.target == tuple(ExpertBank(i, i, 512, 10, 2560, 640, 2560) for i in range(48))
+    assert flash.offsets[-1] == memory.experts
+    _, plan = qwen4.open_config(None, PlanOptions(usable_vram=24 * GIB, cards=2, context=4096))
+    assert plan.banks is not None
+    assert not plan.banks.draft
+    assert plan.banks.target == tuple(ExpertBank(i, i, 256, 8, 2048, 512, 2048) for i in range(40))
+
+
+def test_qwen_product_must_match_router():
+    table = from_tsv()
+    down = table.by_name()["blk.2.ffn_down_exps.weight"]
+    for shape in [(640, 2561, 512), (640, 2560, 511), (320, 2560, 512)]:
+        changed = tuple(replace(t, shape=shape) if t is down else t for t in table.tensors)
+        with pytest.raises(ValueError, match="ffn_down_exps"):
+            model_memory(replace(table, tensors=changed))
+
+
+@pytest.mark.parametrize("pattern", [LAYER_PATTERN, LAYER_PATTERN.replace("M-M*E", "MEM*-", 1)])
+def test_nano_cuts_follow_the_mixer_and_its_routed_bank(pattern: str):
+    moe = {"num_experts": 512, "num_experts_per_tok": 10, "expert_latent_dim": 768, "expert_hidden_dim": 4096}
+    table = TensorTable((), (), {"hybrid_layer_pattern": pattern, "moe": moe})
+    layout = bank_layout(table, mtp=True)
+    assert len(layout.target) == 28
+    assert len(layout.draft) == 1
+    assert layout.offsets[-1] == 28 * 512
+    assert layout.legacy_layers() == tuple(i - 1 for i, tag in enumerate(pattern) if tag == "E")
+    for i, b in enumerate(layout.target):
+        assert b == ExpertBank(b.layer, b.layer, 512, 10, 768, 4096, 768)
+        lo, hi = layout.blocks(i, i + 1)
+        assert lo <= b.layer
+        assert b.layer + 1 < hi
+        assert pattern[b.layer] in "M*"
+        assert pattern[b.layer + 1] == "E"
+    assert layout.blocks(0, 28) == (0, len(pattern))

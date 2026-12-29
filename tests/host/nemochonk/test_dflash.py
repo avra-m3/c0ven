@@ -172,7 +172,7 @@ def test_plan(directory: Path, cards: int, weights: int) -> None:
         params={
             "vocab_size": 262144,
             "hybrid_layer_pattern": LAYER_PATTERN,
-            "moe": {"num_experts": 512, "num_experts_per_tok": 10},
+            "moe": {"num_experts": 512, "num_experts_per_tok": 10, "expert_latent_dim": 768, "expert_hidden_dim": 4096},
             "max_position_embeddings": 1048576,
             "head_dim": 256,
             "dsa": {"head_dim": 128},
