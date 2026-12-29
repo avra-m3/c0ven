@@ -65,10 +65,15 @@ double Runtime::Transition::copy_rate(uint32_t dev) const {
 void Runtime::Transition::embedding() {
   // A file mapping (demand-paged by the ordinary token lookup) or a full copy in KV slab padding.
   auto &t = target.token_embedding_ = source.token_embedding_;
-  target.embedding_storage_ = source.embedding_storage_;
-  if (t.data == target.gguf_.tensor("token_embd.weight").data || target.embedding_storage_) return;
+  if (t.data == target.gguf_.tensor("token_embd.weight").data) return;
+  // A temporary layout without slab padding may have displaced the embedding
+  // into ordinary RAM. Retire that copy as soon as a later slab has space.
   auto *dst = target.host_pool_->claim_padding(HostPoolTag::kv, t.bytes);
   if (!dst) {
+    if (source.embedding_storage_) {
+      target.embedding_storage_ = source.embedding_storage_;
+      return;
+    }
     move.drain.host(t.bytes);
     target.embedding_storage_ = std::make_shared_for_overwrite<uint8_t[]>(t.bytes);
     dst = target.embedding_storage_.get();
@@ -501,7 +506,7 @@ void Runtime::Transition::scratch() {
     for (auto &c : m.cards_) {
       m.load_exchanges(*c);
       if (!c->pc) continue;
-      m.load_prompt(*c);
+      m.load_prompt(*c, m.vision_);
       if (c->vc) m.vision_.bind_regions({c->dev, *c->vc, *c->up, c->pc->reg, c->pc->reg_bytes});
     }
     m.record_passes();

@@ -20,6 +20,11 @@ int main() {
   EXPECT(sizing.fit(sizing.experts * sizing.per_set, -1) == sizing.experts, "full cache needs no staging pad");
   const engine::qwen_family::ExpertBudget decode{sizing.experts, sizing.per_set, 0};
   EXPECT(decode.fit(0, -1) == 0, "decode without a cache needs no staging");
+  const engine::qwen_family::ExpertBudget images{4, 1024, 64, 128};
+  EXPECT(images.required(4) == 4 * 1024 + 256, "full cache omitted the projector");
+  EXPECT(images.fit(4 * 1024, -1) < 4, "projector overcommitted a full cache");
+  EXPECT(images.required(3) == 3 * 1024 + 256 + QUANT_FILE_PAD, "short expert slots must fit the projector");
+  EXPECT(images.required(1) == 1024 + 384 + QUANT_FILE_PAD, "double-counted shared staging");
   const engine::qwen_family::ExpertBudget capped{2, 64, 64};
   try {
     capped.fit(128, 0);

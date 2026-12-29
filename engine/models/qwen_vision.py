@@ -101,7 +101,7 @@ class VisionShape:
 
     def working(self, windows: int, cards: int) -> tuple[int, int]:
         """Estimate host bytes and bytes per encoder card for up to `windows` rows on `cards` cards.
-        Allow for ordinary pages, no peer access and separate device slots if the prompt slots are too small.
+        Allow for ordinary pages, no peer access and full staging slots even with all experts cached.
         """
         d, ff, m = self.width, self.ff, self.merged
         layer = 2 * d * (4 * d + ff + 32 * -(-ff // 32))

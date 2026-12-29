@@ -70,9 +70,13 @@ class Vision {
     invalidate();
   }
   void bind_regions(const VisionBinding &binding) const;
-  void bind_slots(ze::Runtime &rt, VisionCard &card, uint8_t *stage, uint64_t slot_bytes) const;
+  uint64_t stage_slot() const;
+  void bind_slots(VisionCard &card, uint8_t *stage, uint64_t slot_bytes) const;
   void encode(const Image &im, float *out, ze::Library &lib, Pool &pool);
   uint32_t limit() const { return vmax_tokens_; }
+  uint64_t second_region_bytes(uint32_t cards, uint64_t first) const {
+    return detail::second_region(detail::act_bytes(shape_, limit(), cards), first);
+  }
   void set_images(uint32_t slot, std::span<const Image> images, uint32_t context,
                   std::vector<Image> &out, std::vector<ImageBlock> &positions);
   void place(uint32_t slot, uint32_t pos0, uint32_t n, float *dest, const std::vector<Image> &images,

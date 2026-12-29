@@ -44,6 +44,12 @@ Before discarding a recovery image it budgets the inverse move in reverse bank o
 Whole pieces of the expert arena can pass to the new layout. A write to a borrowed piece
 first protects any unread source slot it overlaps. Ownership passes only at commit.
 
+An image can be queued or still being rendered when a change starts. Qwen keeps the image
+limit it advertised at open, even when fewer ranks now encode the same image. Its prompt
+buffers must hold those windows. The expert cache leaves room for two staging slots large
+enough for either the projector or the uncached experts. The encoder finishes before the prompt
+uses the slots.
+
 A failed replacement undoes completed moves while their destinations are still available,
 then restores the original mappings and lists. A successful one keeps the engine's slots,
 sampler, requests and events. It replaces their model and page bindings, and destroys the

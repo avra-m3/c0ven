@@ -265,7 +265,6 @@ void Runtime::record_passes() {
   }
   if (tmax_) {
     for (auto &card : cards_) record_prompt_copy(*card);
-    vision_slots();
     // Every chunk size's lists now, so no request waits for one to be recorded. The engine reads a short prompt piece
     // as decode windows, so a chunk of several runs is seldom under 256 rows; a smaller one's lists are recorded when
     // first used.
@@ -317,7 +316,7 @@ void Runtime::load_cards(bool first, Transition *tx) {
   rt_->begin_binding();
   for (auto &card : cards_) load_card(*card, tx);
   if (tmax_)
-    for (auto &card : cards_) load_prompt(*card);
+    for (auto &card : cards_) load_prompt(*card, tx ? tx->source.vision_ : vision_);
   if (tx)
     for (auto &card : cards_) {
       if (card->pc) tx->transfer.exchange(*card->up, card->pc->reg[1]);
