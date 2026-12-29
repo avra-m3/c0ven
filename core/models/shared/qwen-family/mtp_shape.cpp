@@ -15,7 +15,7 @@ namespace engine::qwen_family {
 
 namespace {
 
-void check_borrowed_tensors(const MtpTarget &target, const std::map<std::string, GgufTensor> &tensors) {
+void check_borrowed_tensors(const Shape &target, const Tensors &tensors) {
   for (const char *name : {"token_embd.weight", "output.weight"}) {
     const auto it = tensors.find(name);
     if (it == tensors.end() || it->second.shape != std::vector<uint64_t>{target.embd, target.vocab})
@@ -23,16 +23,16 @@ void check_borrowed_tensors(const MtpTarget &target, const std::map<std::string,
   }
 }
 
-void finish_mtp_shape(MtpShape &s, const MtpTarget &target) {
+void finish_mtp_shape(MtpShape &s, const Shape &target, Module module) {
   if (auto error = router_mismatch(s.experts, target.used, 1); !error.empty())
     throw std::runtime_error("MTP router: " + error);
-  s.module = target.module(s.experts);
+  s.module = module("", s.experts);
   if (s.hc_lr != target.hc_lr || s.head_dim != target.att_key || s.heads != target.att_h || s.kv_heads != target.att_kv)
     throw std::runtime_error("the MTP attention or hyper-connection shape differs from the target's decode kernels");
   if (s.ff != target.ff)
     throw std::runtime_error("the MTP expert width differs from the target's decode scratch");
   s.used = target.used;
-  s.att_splits = target.att_splits;
+  s.att_splits = target.att_splits();
 }
 
 bool is_raw_type(uint32_t type) { return type == QT_F32 || type == QT_F16 || type == QT_BF16; }
@@ -63,8 +63,7 @@ MtpSplit MtpShape::split(uint32_t cards) const {
           (uint64_t)(kv_heads / cards) * (head_dim / 32) * quant_block_bytes(QT_Q8_0)};
 }
 
-MtpShape read_mtp_shape(const std::string &dir, const MtpTarget &target,
-                        const std::map<std::string, GgufTensor> &tensors) {
+MtpShape read_mtp_shape(const std::string &dir, const Shape &target, const Tensors &tensors, Module module) {
   namespace fs = std::filesystem;
   const fs::path root(dir);
   check_borrowed_tensors(target, tensors);
@@ -91,7 +90,7 @@ MtpShape read_mtp_shape(const std::string &dir, const MtpTarget &target,
   s.kv_heads = rows(attn + "k_proj.weight", E * s.head_dim);
   s.experts = rows(mlp + "gate.weight", E);
   s.ff = rows(mlp + "shared_expert.gate_proj.weight", E);
-  finish_mtp_shape(s, target);
+  finish_mtp_shape(s, target, module);
 
   std::optional<Json> manifest;
   if (const auto file = root / "mtp-manifest.json"; fs::exists(file)) {
@@ -147,7 +146,7 @@ MtpShape read_mtp_shape(const std::string &dir, const MtpTarget &target,
   return s;
 }
 
-static MtpShape bind_block(const MtpTarget &target, uint32_t L, const std::map<std::string, GgufTensor> &tensors) {
+static MtpShape bind_block(const Shape &target, uint32_t L, const Tensors &tensors, Module module) {
   const std::string p = "blk." + std::to_string(L) + ".";
   auto find = [&](const std::string &suffix) -> const GgufTensor * {
     auto it = tensors.find(p + suffix);
@@ -208,7 +207,7 @@ static MtpShape bind_block(const MtpTarget &target, uint32_t L, const std::map<s
   s.kv_heads = k_rows / s.head_dim;
   s.experts = rows_of("ffn_gate_inp.weight", E);
   s.ff = rows_of("ffn_gate_shexp.weight", E);
-  finish_mtp_shape(s, target);
+  finish_mtp_shape(s, target, module);
 
   for (const char *n : {"nextn.hnorm.weight", "nextn.hc_head_norm.weight", "hc_attn_norm.weight", "hc_ffn_norm.weight"})
     check_norm(n, H, hc_shape);
@@ -260,13 +259,12 @@ static MtpShape bind_block(const MtpTarget &target, uint32_t L, const std::map<s
   return s;
 }
 
-MtpShape read_gguf_mtp_shape(const MtpTarget &target, const std::map<std::string, GgufValue> &meta,
-                             const std::map<std::string, GgufTensor> &tensors) {
+MtpShape read_gguf_mtp_shape(const Shape &target, const Metadata &meta, const Tensors &tensors, Module module) {
   check_borrowed_tensors(target, tensors);
   const auto it = meta.find("qwen4exp.nextn_predict_layers");
   const int64_t *n = it == meta.end() ? nullptr : std::get_if<int64_t>(&it->second);
   if (!n || *n < 1) throw std::runtime_error("the GGUF lacks a positive qwen4exp.nextn_predict_layers");
-  return bind_block(target, target.layers, tensors);
+  return bind_block(target, target.layers, tensors, module);
 }
 
 std::vector<std::string> weight_files(const GgufModel &gguf, const std::optional<MtpShape> &mtp) {
@@ -275,12 +273,13 @@ std::vector<std::string> weight_files(const GgufModel &gguf, const std::optional
   return files;
 }
 
-MtpShape open_mtp_shape(const std::string &path, const MtpTarget &target, const GgufModel &gguf) {
+MtpShape open_mtp_shape(const std::string &path, const Shape &target, const GgufModel &gguf, Module module) {
   namespace fs = std::filesystem;
   std::error_code ec;
-  if (!fs::is_regular_file(path, ec)) return read_mtp_shape(path, target, gguf.tensors());
+  if (!fs::is_regular_file(path, ec)) return read_mtp_shape(path, target, gguf.tensors(), module);
   for (const std::string &f : gguf.files())
-    if (fs::equivalent(path, f, ec) && !ec) return read_gguf_mtp_shape(target, gguf.metadata(), gguf.tensors());
+    if (fs::equivalent(path, f, ec) && !ec)
+      return read_gguf_mtp_shape(target, gguf.metadata(), gguf.tensors(), module);
 
   check_borrowed_tensors(target, gguf.tensors());
   const GgufModel head(path);
@@ -301,7 +300,7 @@ MtpShape open_mtp_shape(const std::string &path, const MtpTarget &target, const 
     if ((name == "token_embd.weight" || name == "output.weight") && t.shape != gguf.tensor(name).shape)
       throw std::runtime_error(path + ": MTP vocabulary differs from the target in " + name);
   }
-  auto s = bind_block(target, layer, head.tensors());
+  auto s = bind_block(target, layer, head.tensors(), module);
   s.companion_files = head.files();
   for (const auto &[name, t] : head.tensors()) {
     if (!name.starts_with(prefix)) continue;

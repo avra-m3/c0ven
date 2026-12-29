@@ -9,12 +9,12 @@
 
 #include "gguf.h"
 #include "models/qwen4exp/kernel_sizes.h"
-#include "models/qwen4exp/mtp_shape.h"
+#include "models/qwen4exp/shape.h"
+#include "models/shared/qwen-family/mtp_shape.h"
 #include "test_util.h"
 #include "util/json.h"
 
 namespace fs = std::filesystem;
-using engine::qwen4exp::read_mtp_shape;
 using engine::qwen4exp::Shape;
 
 namespace {
@@ -82,7 +82,7 @@ int main(int argc, char **argv) {
   target.vocab = 1000;
   std::map<std::string, engine::GgufTensor> tensors;
   for (const char *name : {"token_embd.weight", "output.weight"}) tensors[name].shape = {target.embd, target.vocab};
-  auto bind = [&] { return read_mtp_shape(tmp, target, tensors); };
+  auto bind = [&] { return read_mtp_shape(tmp, target, tensors, engine::qwen4exp::module); };
   const auto full = bind();
   EXPECT(full.experts == 512 && full.module == "qwen4exp", "the target does not select the MTP router");
   EXPECT(full.elements.size() == 28, "the three indexer weights are unused");
@@ -184,7 +184,7 @@ int main(int argc, char **argv) {
   add("ffn_up_exps.weight", {e, ff, exp}, QT_IQ3_S);
   add("ffn_down_exps.weight", {ff, e, exp}, QT_IQ4_NL);
 
-  const auto gfull = engine::qwen4exp::read_gguf_mtp_shape(target, meta, tensors);
+  const auto gfull = read_gguf_mtp_shape(target, meta, tensors, engine::qwen4exp::module);
   EXPECT(gfull.gguf_layer == 48u && gfull.gu_type == QT_IQ3_S && gfull.down_type == QT_IQ4_NL, "GGUF MTP types");
   EXPECT(gfull.module == "qwen4exp" && gfull.experts == exp, "GGUF MTP module");
   for (const uint32_t cards : {1u, 2u}) {
@@ -198,7 +198,7 @@ int main(int argc, char **argv) {
   sparse_gguf(dir / "decoder.gguf", borrowed);
   const engine::GgufModel model((dir / "decoder.gguf").string());
   const auto path = dir / "mtp.gguf";
-  auto open_head = [&] { return read_mtp_shape(path.string(), target, model); };
+  auto open_head = [&] { return open_mtp_shape(path.string(), target, model, engine::qwen4exp::module); };
   for (bool shared : {false, true}) {
     if (shared)
       for (const auto &[name, _] : borrowed) tensors.erase(name);

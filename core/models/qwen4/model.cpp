@@ -13,7 +13,7 @@ std::unique_ptr<engine::Model> open(const std::string &path, const Options &opt)
 }
 
 Model::Model(const std::string &path, const Options &opt) : Runtime(path, opt) {
-  initialize(path, {read_shape, shape_mismatches, read_mtp_shape, module(""), nullptr, nullptr, kTap, packet<MissJob>});
+  initialize(path, {read_shape, shape_mismatches, module, nullptr, kTap, packet<MissJob>});
 }
 
 std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, bool window, StepInput input) {

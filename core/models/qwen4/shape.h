@@ -7,8 +7,6 @@ namespace engine::qwen4 {
 
 using qwen_family::Shape;
 
-std::string module(const std::string &op);
-
 // The file's sizes, from GgufModel::metadata() and tensors(). Throws when a key or output.weight is missing, a value
 // has the wrong kind, or a size does not fit in 32 bits.
 Shape read_shape(const qwen_family::Metadata &meta, const qwen_family::Tensors &tensors);
@@ -18,8 +16,7 @@ Shape read_shape(const qwen_family::Metadata &meta, const qwen_family::Tensors &
 // attn_layers(), idx_blocks() and what is made from it need this to be empty: they divide by a size it checks.
 std::vector<std::string> shape_mismatches(const Shape &s, const qwen_family::Tensors &tensors);
 
-// The same for sharing the model between one or two cards: each card takes an equal share of the heads, the expert
-// width and the vocabulary, and a share of a layer's down experts is a whole number of blocks.
-std::vector<std::string> split_mismatches(const Shape &s, const qwen_family::Tensors &tensors, uint32_t n);
+// Pass the expert count for a routed module, zero otherwise.
+std::string module(const std::string &op, uint32_t experts = 0);
 
 }  // namespace engine::qwen4

@@ -2,7 +2,7 @@
 #pragma once
 
 #include "models/qwen4exp/layout.h"
-#include "models/qwen4exp/mtp_shape.h"
+#include "models/qwen4exp/shape.h"
 #include "models/shared/qwen-family/runtime.h"
 
 namespace engine::qwen4exp {
