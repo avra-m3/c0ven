@@ -7,8 +7,7 @@ from pathlib import Path
 
 from engine.api.interface import SplitKind
 from engine.models.qwen4exp.tensors import TABLES, TensorTable, from_tsv
-from engine.models.qwen_family import backbone_split, decoder_table, file_table
-from engine.models.select import family
+from engine.models.qwen_family import backbone_split, decoder_table, family, file_table
 
 TSV = TABLES / "tensors-Qwen4-35B-A3B-UD-Q4_K_XL.tsv"
 

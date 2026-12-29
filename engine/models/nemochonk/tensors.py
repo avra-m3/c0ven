@@ -184,6 +184,13 @@ def recognize(model: Path) -> bool:
     return True
 
 
+def indexed_family(model: Path) -> str:
+    """Return the setup key for an indexed Nano directory, index or shard. Reject other parameters."""
+    if not recognize(model):
+        raise ValueError(f"unsupported safetensors checkpoint: {model}")
+    return "nemochonk"
+
+
 def _classify(
     params: dict[str, Any], headers: tuple[Tensor, ...], draft: bool = False, *, gguf: bool = False
 ) -> tuple[FileTensor, ...]:

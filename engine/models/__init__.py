@@ -31,15 +31,9 @@ def effective_cpu_workers(default: int) -> int:
 
 def safetensors_architecture(model: Path) -> str:
     """Identify an indexed checkpoint by its parameters. Reject unknown directories, indexes and shards."""
-    from engine.models.nemochonk.tensors import recognize  # noqa: PLC0415
-    from engine.models.qwen_checkpoint import recognize as transformers  # noqa: PLC0415
-    from engine.safetensors import index_path  # noqa: PLC0415
+    from engine.models.select import indexed_source  # noqa: PLC0415
 
-    if index_path(model).name == "model.safetensors.index.json":
-        return transformers(model)
-    if recognize(model):
-        return "nemochonk"
-    raise ValueError(f"unsupported safetensors checkpoint: {model}")
+    return indexed_source(model).key
 
 
 class ModelSetup(Protocol):
