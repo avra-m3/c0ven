@@ -5,123 +5,109 @@
 
 <p align="center"><a href="https://github.com/avra-m3/c0ven/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://github.com/avra-m3/c0ven/actions/workflows/ci.yml/badge.svg?branch=main" alt="ci"></a> <a href="VERSION"><img src="https://img.shields.io/badge/dynamic/regex?url=https%3A%2F%2Fraw.githubusercontent.com%2Favra-m3%2Fc0ven%2Fmain%2FVERSION&search=%5B0-9.%5D%2B&label=version&color=8b5cf6" alt="version"></a></p>
 
-An inference engine for [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next),
-[Qwen4-35B-A3B](docs/MODEL_FILES.md#qwen4-35b-a3b) and [NemoChonk Nano](docs/MODEL_FILES.md#nemochonk-nano).
-It targets Intel Battlemage and Alchemist cards and runs on
-[one to eight cards](docs/OPTIONS.md#card-groups). It is built for one user running a few threads on one
-machine, and it is fast for that case.
+C0ven is a fast local AI engine built for Intel Arc cards on Linux. It runs
+[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next),
+[Qwen4-35B-A3B](docs/MODEL_FILES.md#qwen4-35b-a3b) and
+[NemoChonk Nano](docs/MODEL_FILES.md#nemochonk-nano) across
+[one to eight cards](docs/OPTIONS.md#card-groups), designed for personal use and small setups on a single machine.
 
-Just like witches, GPUs work better together in a coven. C0ven splits inference between the CPU and one or more Intel
-Arc GPUs through Intel's Level Zero API. It slots into your existing setup through its OpenAI and Anthropic APIs.
+Just like witches, GPUs work better together in a coven. C0ven combines your Intel Arc cards with your machine's memory
+and processor so large models run at high speed. It connects directly to your chat apps and coding tools through the
+OpenAI and Anthropic APIs.
 
-## Is this for you?
+## Highlights
 
-Use C0ven if you have:
-
-- one (or more) Intel Battlemage or Alchemist cards with at least 10 GB of VRAM between them, in one Linux machine,
-  with the `xe` kernel driver. The engine is tested on Arc Pro B60 cards (24 GB each) and runs on one Arc Pro B65
-  (32 GB), where it reads [prompts at about 917 tokens/s and decodes about 33
-  tokens/s](docs/measurements/MEASUREMENTS.md#2026-11-12-arc-pro-b65). That machine runs the card on a PCIe 3.0 x8
-  link with a 6-core CPU from 2017, so a newer CPU or a full x16 link may be faster. Other Battlemage and Alchemist
-  cards build ahead of time (`acm-g10`, `acm-g11`, `acm-g12`)
-  ([help test them](https://github.com/avra-m3/c0ven/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22)),
-- an x86-64 CPU, which computes the experts the cards do not hold; the engine loads the build of its CPU code that
-  uses the most of the CPU's features (AVX-512 down to plain x86-64),
-- RAM for the working set and a fast local drive. With less RAM, the engine
-  [reads cold experts from disk](docs/OPTIONS.md). See [Choosing a model](docs/CHOOSING_A_MODEL.md),
-- one person, or a few requests at once, using the model.
-
-C0ven is the wrong tool if you want to run other models, use other GPUs, or serve many users. Use llama.cpp or vLLM
-for those.
-
-C0ven owes a great deal to [Strata](https://github.com/mach10x/strata), which runs the same model on consumer
-hardware and whose design C0ven borrows from ([docs/spec/](docs/spec/)). C0ven does not support NVIDIA or AMD cards;
-if you have one, try Strata.
+- Scales across one to eight Intel Arc Battlemage or Alchemist cards ([card groups](docs/OPTIONS.md#card-groups)).
+- Runs models larger than your cards' memory. The busiest parts stay on the cards while the rest wait in RAM or on a
+  fast drive, and C0ven shifts them automatically as your work changes ([Choosing a model](docs/CHOOSING_A_MODEL.md)).
+- Predicts up to seven tokens ahead and checks them in one step, which makes replies much faster
+  ([Model files](docs/MODEL_FILES.md)).
+- Handles conversations up to 1,048,576 tokens and reuses earlier parts of long chats so follow-up turns start quickly
+  ([Caching](docs/CACHING.md)).
+- Understands still images and video alongside text ([API](docs/API.md#images-and-video)).
+- Works out of the box with tools that speak OpenAI Chat Completions, OpenAI Responses or Anthropic Messages, with
+  streaming ([API](docs/API.md)).
+- Frees your cards on request in [under a second](docs/measurements/MEASUREMENTS.md#2026-10-17-sleep-and-wake) so other
+  apps can use them, and wakes back up in
+  [about 15 seconds](docs/measurements/MEASUREMENTS.md#2026-10-17-sleep-and-wake)
+  ([Share the cards](docs/guides/share-the-cards.md)).
+- Checks output quality against the original full-precision models
+  ([Measurements](docs/measurements/MEASUREMENTS.md#agreement-with-references)).
 
 ## Benchmarks
 
-The [optional benchmark](docs/BENCHMARKS.md) times 20 prompts from MT-Bench, GSM8K, HumanEval and BillSum
-on your own server. It reports how long you wait for the first token and the whole reply, plus prompt and
-decode rates.
+![C0ven speed on Intel Arc Pro B60: medians from fresh server runs, tokens per second. Writing replies: Qwen4-35B-A3B on 2x B60 144; Qwen3.8-Flash-Next on 2x B60 102 (4k prompt), 99 (32k prompt), 76 (255k prompt); NemoChonk Nano on 2x B60 74; Qwen3.8-Flash-Next on 1x B60 49 (4k prompt). Reading prompts: Qwen3.8-Flash-Next on 2x B60 2,379 (4k), 2,635 (32k), 2,135 (255k); NemoChonk Nano on 2x B60 1,248 (2.5k); Qwen3.8-Flash-Next on 1x B60 1,447 (4k).](docs/images/benchmarks.svg)
 
-Start the server with `--engine-arg=--checkpoints=0`. From a checkout on the same machine, run:
+Medians from fresh server runs on Intel Arc Pro B60 cards (24 GB each):
+[Qwen3.8-Flash-Next](docs/measurements/MEASUREMENTS.md#2026-11-01-against-strata-and-llama-cpp),
+[Qwen4-35B-A3B](docs/measurements/MEASUREMENTS.md#2026-12-16-qwen4-q8-decode) and
+[NemoChonk Nano](docs/measurements/MEASUREMENTS.md#2026-12-28-nano-fp8).
+More results, including single-card Arc Pro B65 numbers and concurrent requests, are in
+[MEASUREMENTS.md](docs/measurements/MEASUREMENTS.md). To time C0ven on your own machine, see
+[BENCHMARKS.md](docs/BENCHMARKS.md).
 
-```bash
-uv run --locked python -m tools.benchmark -r 1
-```
+## What you need
 
-Omit `-r 1` for five passes with confidence intervals.
-
-## Features
-
-- Splits the work between both cards. The experts used most stay in VRAM, and the rest wait in RAM.
-- Drafts up to 7 tokens a step with DFlash 2 (or 3 with the model's own MTP layer) and checks them in one step.
-- Moves cached experts between RAM and VRAM as the routing of your requests changes.
-- Contexts up to 1,048,576 tokens. Past the 262,144 the model was trained on, positions are scaled by YaRN.
-- Gives the cards back on request and takes them again in about 15 s, so llama-swap can run other models on them
-  ([Sharing the cards](#sharing-the-cards-with-other-models)).
-- OpenAI Chat Completions, OpenAI Responses and Anthropic Messages APIs, with streaming.
-- Output checked against llama.cpp's CPU backend: teacher-forced greedy tokens agree on 98% of positions
-  (1,044 of 1,063) for the reference prompts of up to 512 tokens ([record](docs/measurements/MEASUREMENTS.md#2026-10-14-decode-expert-kernels)).
+You need a Linux machine with Docker, a 64-bit Intel or AMD processor, a fast local drive, and one to eight Intel Arc
+cards (Battlemage or Alchemist) with at least 10 GB of GPU memory in total. C0ven is tested on Arc Pro B60 and B65
+cards, and builds for other Battlemage and Alchemist cards as well
+([help test them](https://github.com/avra-m3/c0ven/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22)). Memory needs
+depend on the model file you choose; see [Choosing a model](docs/CHOOSING_A_MODEL.md).
 
 ## Quick start
 
-You need a Linux machine with Docker, the `xe` kernel driver and a model. Run each command below in a terminal.
+Run each command below in a terminal on your Linux machine.
 
 ### 1. Check your machine
 
-Check that Docker works. This prints `Hello from Docker!`:
+Make sure Docker works. This prints `Hello from Docker!`:
 
 ```bash
 docker run --rm hello-world
 ```
 
-If the command is not found, [install Docker](https://docs.docker.com/engine/install/). If it says permission denied,
-[let your user run Docker](https://docs.docker.com/engine/install/linux-postinstall/), then log out and back in.
+If Docker is not installed, [install Docker](https://docs.docker.com/engine/install/). If you see a permission error,
+[allow your user to run Docker](https://docs.docker.com/engine/install/linux-postinstall/), then log out and back in.
 
-Check the kernel driver. One of the lines this prints should end in `/xe`:
+Check that Intel's Linux GPU driver is active. At least one line should end in `/xe`:
 
 ```bash
 ls -l /sys/class/drm/renderD*/device/driver
 ```
 
-If none does, see [Intel's GPU setup guides](https://dgpu-docs.intel.com/).
+If none does, follow [Intel's GPU setup guides](https://dgpu-docs.intel.com/).
 
 ### 2. Pick a model
 
-[Choosing a model](docs/CHOOSING_A_MODEL.md) compares the files, with the RAM each needs on a B60. If you are not
-sure, use IQ3_S, an 83.6 GB download.
+[Choosing a model](docs/CHOOSING_A_MODEL.md) compares the Qwen3.8-Flash-Next files and how much memory each needs. If
+you are not sure where to start, pick `IQ3_S` (an 83.6 GB download). For Qwen4-35B-A3B and NemoChonk Nano, see
+[MODEL_FILES.md](docs/MODEL_FILES.md).
 
 ### 3. Download it
 
-Make a folder for the model:
+Create a folder for your models and download `IQ3_S` (replace `IQ3_S` with another name if you chose a different file):
 
 ```bash
 mkdir -p ~/c0ven-models
-```
-
-Download the model into it. If you picked another file, replace `IQ3_S` at the end with its name:
-
-```bash
 docker run --rm --user "$(id -u):$(id -g)" -v ~/c0ven-models:/models --entrypoint python ghcr.io/avra-m3/c0ven/serve:main -m tools.model_fetch IQ3_S
 ```
 
-The download is large, so expect it to take a while. It checks each file when it finishes. If it stops, run the same
-command again and it carries on from where it was. At the end it prints the command to start the server.
+The download is large, checks every file when it finishes, and picks up where it left off if interrupted. At the end it
+prints the command to start the server.
 
 ### 4. Start the server
 
-Run the command the download printed. For IQ3_S it is this one:
+Run the command printed by the download. For `IQ3_S`:
 
 ```bash
 docker run --rm --device /dev/dri --group-add "$(stat -c %g /dev/dri/renderD128)" --ulimit memlock=-1:-1 --read-only -p 127.0.0.1:8080:8080 -v ~/c0ven-models:/models:ro -v c0ven-cache:/cache -e ENGINE_CACHE_DIR=/cache ghcr.io/avra-m3/c0ven/serve:main --model /models/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf --slots 1 --context 262144 --host 0.0.0.0 --port 8080
 ```
 
-Leave this terminal open: the server runs until you press Ctrl+C. If your machine cannot fit the model, the server
-says so and stops, and suggests options that fit.
+Leave this terminal open while the server runs (or replace `--rm` with `-d --name c0ven` to run in the background). If
+your machine cannot fit the chosen settings, C0ven says so and suggests options that fit. If you set a Docker
+`--memory` limit, allow at least the [memory your model needs](docs/CHOOSING_A_MODEL.md).
 
-Open a second terminal and check whether the model has loaded. This prints `200` when it is ready, and anything else
-means it is still loading:
+In a second terminal, wait for the server to finish loading. This prints `200` when it is ready:
 
 ```bash
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/health
@@ -133,160 +119,50 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/health
 curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{"messages":[{"role":"user","content":"Hello"}],"stream":true}'
 ```
 
-Your tools can now use the server through its [OpenAI and Anthropic APIs](docs/API.md), at `http://127.0.0.1:8080`.
-
-### What the start command does
-
-| Flag | Why |
-| --- | --- |
-| `--device /dev/dri`, `--group-add "$(stat ...)"` | the cards, and the render group that may open them |
-| `--ulimit memlock=-1:-1` | lets the engine lock its experts in RAM; a load stops without it |
-| `--read-only` | the image writes nothing to its root filesystem; it may be left out |
-| `-p 127.0.0.1:8080:8080` | the API, on this machine only. The server inside listens on `--host 0.0.0.0 --port 8080` |
-| `-v ~/c0ven-models:/models:ro` | the model files, read-only |
-| `-v c0ven-cache:/cache`, `-e ENGINE_CACHE_DIR=/cache` | keeps what a load works out, so the next start can reuse it |
-
-The arguments after the image name are the server's [options](docs/OPTIONS.md). To run it in the background, replace
-`--rm` with `-d --name c0ven`. `docker logs -f c0ven` follows it, and `docker stop c0ven` stops it.
-
-## Sharing the cards with other models
-
-C0ven can run as a service of its own that [llama-swap](https://github.com/mostlygeek/llama-swap) wakes and puts to
-sleep, so that other models can have the cards in between.
-Asleep, the engine gives back the cards' memory and keeps its RAM, so a wake loads only the cards. A sleep took
-0.38-0.72 s and a wake 14.2-20.7 s ([the record](docs/measurements/MEASUREMENTS.md#2026-10-17-sleep-and-wake)).
-[The guide](docs/guides/share-the-cards.md) gives the steps.
-
-## Known limits
-
-The RAM that holds the experts counts towards a container's memory limit. If you set `docker run --memory`, allow
-at least the [RAM your model needs](docs/CHOOSING_A_MODEL.md).
-
-## How it works
-
-```mermaid
-%%{init: {"theme": "base", "themeVariables": {"fontSize": "14px", "lineColor": "#8b5cf6", "textColor": "#ffffff", "titleColor": "#8b5cf6", "clusterBkg": "transparent", "clusterBorder": "#8b5cf6", "edgeLabelBackground": "#6d28d9"}, "flowchart": {"curve": "basis", "nodeSpacing": 40, "rankSpacing": 44, "padding": 16}}}%%
-flowchart TB
-    client(["CLIENTS"])
-
-    subgraph fe["FRONT END"]
-        direction LR
-        http["OpenAI + Anthropic APIs"] --- text["chat template · tokenizer"]
-    end
-
-    subgraph eng["ENGINE"]
-        direction TB
-        cp["control plane · Python<br/>scheduler · drafts · memory plan"]
-        abi[/"engine_api.h · C ABI"\]
-        dp["data plane · C++<br/>Level Zero · recorded command lists"]
-        cp --> abi --> dp
-    end
-
-    subgraph gpus["ARC PRO B60 × 2"]
-        direction LR
-        card0["CARD 0<br/>half of every layer"]
-        card1["CARD 1<br/>half of every layer"]
-        card0 <-. " windows · prompt sums " .-> card1
-    end
-
-    subgraph host["HOST"]
-        direction LR
-        cold[("RAM<br/>experts not on a card")]
-        cpu{{"CPU workers<br/>expert misses"}}
-        flags[("pinned RAM<br/>flags · rings · step inputs")]
-        cold --> cpu
-        cpu <--> flags
-    end
-
-    client <-- " HTTP · streaming " --> fe
-    fe <-- " token ids · pipe " --> eng
-    eng == " submit " ==> gpus
-    gpus <-- " exchanges · misses · swaps " --> host
-
-    classDef ext fill:#1a1530,stroke:#a78bfa,stroke-width:2px,color:#ede9fe
-    classDef py fill:#2e1065,stroke:#8b5cf6,stroke-width:1.5px,color:#ede9fe
-    classDef abi fill:#0b1020,stroke:#22d3ee,stroke-width:2px,stroke-dasharray:4 3,color:#a5f3fc
-    classDef cpp fill:#062a4d,stroke:#38bdf8,stroke-width:1.5px,color:#e0f2fe
-    classDef gpu fill:#0071c5,stroke:#7dd3fc,stroke-width:2.5px,color:#ffffff
-    classDef ram fill:#1f2433,stroke:#64748b,stroke-width:1.5px,color:#e2e8f0
-    classDef cpu fill:#3b1d0b,stroke:#f59e0b,stroke-width:1.5px,color:#fde68a
-
-    class client ext
-    class http,text,cp py
-    class abi abi
-    class dp cpp
-    class card0,card1 gpu
-    class flags,cold ram
-    class cpu cpu
-
-    style fe fill:transparent,stroke:#8b5cf6,stroke-width:1px,stroke-dasharray:6 4
-    style eng fill:transparent,stroke:#8b5cf6,stroke-width:1px,stroke-dasharray:6 4
-    style gpus fill:transparent,stroke:#0071c5,stroke-width:2px
-    style host fill:transparent,stroke:#64748b,stroke-width:1px,stroke-dasharray:6 4
-
-    linkStyle default stroke-width:1.5px,color:#ffffff
-    linkStyle 8 stroke:#38bdf8,stroke-width:3px,color:#ffffff
-    linkStyle 9 stroke:#94a3b8,stroke-width:2.5px,color:#ffffff
-```
-
-The two cards share no link. A one-row decode step exchanges its partial sums through pinned host RAM; decode windows
-and the prompt path write theirs straight into the other card's memory. The CPU's expert misses go through flags in host RAM
-that a kernel on the card spins on. The command lists are recorded in advance.
-
-The front end handles text and starts the engine as its child process. Inside the engine, Python decides what to run
-each step, and the C++ core runs it on both cards. The kernels are written for Battlemage and Alchemist XMX units.
-[DESIGN.md](docs/DESIGN.md) has the details.
+Point any OpenAI- or Anthropic-compatible app at `http://127.0.0.1:8080`. See [API.md](docs/API.md) for endpoints,
+images and video, and [OPTIONS.md](docs/OPTIONS.md) for server options.
 
 ## Building from source
 
-<a id="the-image"></a>The engine is built, tested and run in one Docker image, defined by the
-[`Dockerfile`](Dockerfile), with pinned versions.
+Build the serving image locally with Docker:
 
 ```bash
 docker build --target serve -t c0ven/serve .
 ```
 
-Run it as in the [Quick start](#quick-start), with `c0ven/serve` in place of
-`ghcr.io/avra-m3/c0ven/serve:main`.
-
-CI publishes only the serving image from `main`, as `ghcr.io/avra-m3/c0ven/serve:main` and under the version in
-[`VERSION`](VERSION), such as `ghcr.io/avra-m3/c0ven/serve:0.0.1`. The development image, `--target engine`, is built
-locally.
-
-[DEVELOPING.md](docs/DEVELOPING.md) covers the development image, the build and the tests.
+Use `c0ven/serve` in place of `ghcr.io/avra-m3/c0ven/serve:main` in the [Quick start](#quick-start). See
+[DEVELOPING.md](docs/DEVELOPING.md) for the development image, builds and tests.
 
 ## Documentation
 
-Each page is the one source of truth for its subject. Plans and work in progress are
-[GitHub issues](https://github.com/avra-m3/c0ven/issues). The pages are also published as a site, with search:
-<https://avra-m3.github.io/c0ven/>.
+The full docs are also published as a searchable site at <https://avra-m3.github.io/c0ven/>. Plans and ongoing work live
+in [GitHub issues](https://github.com/avra-m3/c0ven/issues).
 
 For users:
 
-- [OPTIONS.md](docs/OPTIONS.md): the server's options.
-- [API.md](docs/API.md): the server's endpoints, and how requests carry images and video.
-- [Guides](docs/guides/index.md): how to do one thing, step by step.
-- [Showcase](docs/showcase/index.md): things coding agents have made, and how to make them.
-- [MODEL_FILES.md](docs/MODEL_FILES.md): the model files: where to get them and how to lay them out for the engine.
-- [CHOOSING_A_MODEL.md](docs/CHOOSING_A_MODEL.md): the model files you can run and what each needs.
-- [CACHING.md](docs/CACHING.md): how the server reuses the start of a prompt, and what load does to that.
+- [CHOOSING_A_MODEL.md](docs/CHOOSING_A_MODEL.md): model files and how much memory each needs.
+- [MODEL_FILES.md](docs/MODEL_FILES.md): where to get model files and how to lay them out.
+- [OPTIONS.md](docs/OPTIONS.md): server options and multi-card configuration.
+- [API.md](docs/API.md): endpoints, streaming, images and video.
+- [CACHING.md](docs/CACHING.md): how C0ven reuses earlier parts of a prompt.
+- [Guides](docs/guides/index.md): step-by-step guides, including [sharing your cards](docs/guides/share-the-cards.md).
 - [BENCHMARKS.md](docs/BENCHMARKS.md): running and reading the single-user benchmark.
+- [Showcase](docs/showcase/index.md): things built with C0ven and how to make them.
 
 For developers:
 
-- [DEVELOPING.md](docs/DEVELOPING.md): building, running and the tests.
-- [TESTING.md](docs/TESTING.md): the test levels, their references and tolerances.
-- [DESIGN.md](docs/DESIGN.md): the architecture.
-- [MEMORY_BUDGET.md](docs/measurements/MEMORY_BUDGET.md): what the model and its state take on each card and in RAM.
-- [docs/spec/](docs/spec/): what the model computes, its quant formats, and Strata's design.
-- [LEVEL_ZERO.md](docs/measurements/LEVEL_ZERO.md): Level Zero on the B60s, need by need.
-- [REFERENCE_OUTPUTS.md](docs/measurements/REFERENCE_OUTPUTS.md): the llama.cpp outputs the engine is checked against.
-- [MEASUREMENTS.md](docs/measurements/MEASUREMENTS.md): how fast the engine runs, how closely its output matches
-  the references, and the measurements behind its design.
-- [The ADRs](docs/adr/README.md): the decisions, and why they were made.
-- [AGENTS.md](AGENTS.md): the working rules for contributors, people and agents.
+- [DESIGN.md](docs/DESIGN.md): system architecture and how inference runs across cards and CPU.
+- [DEVELOPING.md](docs/DEVELOPING.md): building, running and testing locally.
+- [TESTING.md](docs/TESTING.md): test levels, references and tolerances.
+- [MEASUREMENTS.md](docs/measurements/MEASUREMENTS.md): speed measurements, accuracy checks and engineering data.
+- [MEMORY_BUDGET.md](docs/measurements/MEMORY_BUDGET.md): memory usage on each card and in RAM.
+- [LEVEL_ZERO.md](docs/measurements/LEVEL_ZERO.md): Intel Level Zero behaviour on Arc cards.
+- [REFERENCE_OUTPUTS.md](docs/measurements/REFERENCE_OUTPUTS.md): reference outputs used for correctness checks.
+- [docs/spec/](docs/spec/): model math and weight formats.
+- [The ADRs](docs/adr/README.md): architecture decisions and why they were made.
+- [AGENTS.md](AGENTS.md): working rules for contributors.
 
 ## License
 
-C0ven is under the [MIT License](LICENSE). The model files are not part of it: each comes under its
-publisher's own license, on its Hugging Face page ([MODEL_FILES.md](docs/MODEL_FILES.md)).
+C0ven is under the [MIT License](LICENSE). Model files are distributed separately under each publisher's own license;
+see [MODEL_FILES.md](docs/MODEL_FILES.md).
