@@ -490,6 +490,7 @@ LoadInfo check_model(Model &model, const Options &opt) {
   const auto info = model.info();
   require(info.cards == opt.max_cards && info.vocab == 262144 && model.prompt_chunk() == opt.prompt_chunk,
           "unexpected Nano configuration");
+  require(!opt.hugetlb_arena || info.arena_huge_bytes >= info.arena_bytes, "incomplete arena backing");
   for (uint32_t i = 0; i < info.cards; ++i) require(info.device_bytes[i] != 0, "empty card");
   return info;
 }
@@ -1163,6 +1164,12 @@ void histories(Model &m, Trace &trace, const char *path) {
 int main(int argc, char **argv) try {
   require(argc >= 3 && argc <= 6, "usage: nemochonk_slots MODEL_DIR PROFILE [cards [mtp|share|dflash DIR|long-tokens.bin [window-slots]]]");
   engine::Options opt;
+  if (const char *pieces = std::getenv("NANO_TEST_ARENA_PIECES")) {
+    const auto n = std::stoul(pieces);
+    require(n <= UINT32_MAX, "invalid arena piece count");
+    opt.arena_huge_pieces = uint32_t(n);
+    opt.hugetlb_arena = n != 0;
+  }
   if (std::getenv("NANO_TEST_CHECKPOINT_HUGE")) {
     opt.checkpoint_huge_bytes = 1ull << 30;
     opt.huge_fallback_bytes = 0;
