@@ -643,25 +643,21 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     arch = args.arch if args.model is None else architecture(args.model, args.arch, args.table_cache)
     model = model_module(arch)
-    if args.kv_disk is not None and not model.SUPPORTS_KV_DISK:
-        print(protocol.Error(None, f"{arch} does not support --kv-disk").encode(), flush=True)
-        return 1
-    used = cards[: model.planning_cards(len(cards))]
-    card_size = card_memory([c.memory for c in used], args.card_memory)
+    card_size = card_memory([c.memory for c in cards], args.card_memory)
     if card_size is None and not native:
         from engine.api.mock import CARD_MEMORY  # noqa: PLC0415
 
         card_size = CARD_MEMORY
     limit_bytes = round(args.card_memory * GIB) if args.card_memory is not None else None
-    per_card_vram = tuple(min(c.memory, limit_bytes) if limit_bytes is not None else c.memory for c in used)
+    per_card_vram = tuple(min(c.memory, limit_bytes) if limit_bytes is not None else c.memory for c in cards)
     options = PlanOptions(
-        cards=len(used) if used else 2,
+        cards=len(cards) or 2,
         usable_vram=card_size,
         card_vram=per_card_vram,
         experts_per_layer=args.experts,
         prompt_chunk=args.prompt_chunk,
         kv_resident=args.kv_resident,
-        vm_blocks=tuple(c.vm_block_bytes or 2 * 2**20 for c in used),
+        vm_blocks=tuple(c.vm_block_bytes or 2 * 2**20 for c in cards),
         slots=args.slots,
         context=args.context,
         checkpoints=args.checkpoints,
@@ -826,7 +822,7 @@ def main(argv: list[str] | None = None) -> int:
         stdout=sys.stdout,
         info=lambda: {"backend": args.backend, "arch": arch, "experts_planned": str(plan.experts_per_layer)},
         swapout_limit_mib=args.swapout_limit_mib,
-        fit_report=(lambda facts: report(the_host, used, plan, config.cpu_workers, facts, working=working))
+        fit_report=(lambda facts: report(the_host, cards, plan, config.cpu_workers, facts, working=working))
         if the_host is not None
         else None,
         cost_file=cost,

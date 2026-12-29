@@ -19,10 +19,9 @@ def test_checkpoint_layers_and_experts(tmp_path: Path, monkeypatch: pytest.Monke
     assert split_of("layers.7.attention.wv.weight", "M-M-MME*E") == SplitKind.WHOLE
 
 
-def test_planning_cards():
+def test_nano_setup_is_registered():
     found: ModelSetup = setup
     assert model_module("nemochonk") is found
-    assert [found.planning_cards(n) for n in (0, 1, 2, 8)] == [0, 1, 2, 8]
 
 
 def test_profile_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

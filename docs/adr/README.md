@@ -137,3 +137,4 @@ make it worth deciding again.
 | [0136](0136-expert-banks.md) | Address routed experts by bank | draft | placement needs an expert spanning several products |
 | [0137](0137-expert-lifetimes.md) | Publish complete expert maps between steps | draft | a consumer needs to read a slot during replacement |
 | [0138](0138-qwen-runtime.md) | Qwen decoders share the host runtime | draft | a Qwen decoder needs a different card or checkpoint layout |
+| [0139](0139-common-card-and-disk-contract.md) | Plan on all visible cards and support disk checkpoints | draft | a model cannot use every card or save its KV pages |

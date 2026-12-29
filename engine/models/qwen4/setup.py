@@ -14,7 +14,6 @@ from engine.models.qwen_family import (
     draft_dir,
     model_memory,
     open_from_plan,
-    planning_cards,
     read_draft_shapes,
     vision_file,
 )
@@ -22,9 +21,7 @@ from engine.models.qwen_vision import plan_with_vision
 from engine.models.shared.dflash import DraftKind, dflash_hidden_size, require_dflash_or_mtp
 from engine.scheduler import CheckpointRule
 
-__all__ = ["SUPPORTS_KV_DISK", "checkpoint_rule", "draft_dir", "open_config", "planning_cards", "vision_file"]
-
-SUPPORTS_KV_DISK: bool = True
+__all__ = ["checkpoint_rule", "draft_dir", "open_config", "vision_file"]
 
 # Fixed working bytes past the reserve and native weights.
 # See docs/measurements/MEASUREMENTS.md#2026-12-06-qwen-weight-fit.

@@ -779,7 +779,7 @@ def test_disk_identity_includes_external_mtp_shards(tmp_path: Path):
 
 
 def test_disk_identity_depends_on_context_and_all_shards(tmp_path: Path):
-    from engine.process import disk_identity, parse_args  # noqa: PLC0415
+    from engine.process import disk_identity  # noqa: PLC0415
 
     f_a = MockEngine().open(open_config(context=8192))
     f_b = MockEngine().open(open_config(context=16384))
@@ -803,15 +803,22 @@ def test_disk_identity_depends_on_context_and_all_shards(tmp_path: Path):
     replacement.replace(s2)
     assert original != disk_identity(s1, f_a) == disk_identity(s2, f_a)
 
-    with pytest.raises(SystemExit):
-        parse_args(["--arch", "qwen4exp", "--kv-disk-gib", "0"])
-    for bad in ("-2", "nan", "inf"):
+
+@pytest.mark.parametrize("arch", ["qwen4", "qwen4exp", "nemochonk"])
+def test_common_disk_options(arch: str, tmp_path: Path) -> None:
+    from engine.process import parse_args  # noqa: PLC0415
+
+    args = ["--backend", "mock", "--arch", arch, "--kv-disk", str(tmp_path), "--kv-disk-gib"]
+    options = parse_args([*args, "16"])
+    assert options.kv_disk == tmp_path
+    assert options.kv_disk_gib == 16
+    for bad in ("0", "-2", "nan", "inf"):
         with pytest.raises(SystemExit):
-            parse_args(["--arch", "qwen4exp", "--kv-disk-gib", bad])
+            parse_args([*args, bad])
 
 
 def test_more_than_max_cards_is_refused_with_a_helpful_nudge(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
     from engine import host, process  # noqa: PLC0415
     from engine.api import abi, native  # noqa: PLC0415
@@ -827,6 +834,8 @@ def test_more_than_max_cards_is_refused_with_a_helpful_nudge(
     def same_card(card: host.Card) -> host.Card:
         return card
 
+    machine = host.read(tmp_path, affinity={0})
+    monkeypatch.setattr(host, "read", lambda: machine)
     monkeypatch.setattr(native, "cards", read_cards)
     monkeypatch.setattr(host, "slot_link", same_card)
     assert process.main(["--backend", "native", "--model", "fake.gguf", "--arch", "qwen4exp"]) == 1
@@ -849,7 +858,6 @@ def test_worker_override(arch: str, monkeypatch: pytest.MonkeyPatch):
 @pytest.mark.parametrize("arch", ["qwen4", "qwen4exp"])
 def test_planning_cards(arch: str):
     setup = model_module(arch)
-    assert setup.planning_cards(4) == 4
     config, mp = setup.open_config(None, plan_options(cards=4, context=4096))
     assert config.max_cards == mp.cards == 4
 

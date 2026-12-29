@@ -32,13 +32,6 @@ def effective_cpu_workers(default: int) -> int:
 class ModelSetup(Protocol):
     """What the engine process and `tools/plan.py` take from a model's setup module."""
 
-    SUPPORTS_KV_DISK: bool
-    """Whether the core can save and restore the model's KV pages and checkpoints."""
-
-    def planning_cards(self, available: int) -> int:
-        """How many of the first `available` cards to pass to planning. Zero means no cards were read."""
-        ...
-
     def open_config(
         self,
         model: Path | None,
