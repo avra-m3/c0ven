@@ -159,9 +159,10 @@ void MQA::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
     auto *wo = (card ? weights.trunk1 : weights.trunk).at(prefix + "wo.weight");
     for (uint32_t r = 0; r < rows; r += 8) {
       uint32_t n = std::min(8u, rows - r);
+      const auto bf = kernel_layout::select_matvec_bf16(lib.arch(card), 16u);
       list.launch(lib.get(card, "common_r8", "matvec_bf16"),
-                  {wo, E, q, s.prompt_context + r * q, q, n, dual ? s.out + r * E : s.projection, E, 0u, 1.f, 16u},
-                  E / 4, 1, 1, 64);
+                  {wo, E, q, s.prompt_context + r * q, q, n, dual ? s.out + r * E : s.projection, E, 0u, 1.f, bf.lpr},
+                  bf.groups_n(E), 1, 1, bf.local_x);
       if (dual) continue;
       list.launch(lib.get(card, "common_r8", "to_bf16_rows"),
                   {s.projection, E, E, counts + r / 8, output + r * E}, E / 64, n, 1, 64);

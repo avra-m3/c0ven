@@ -74,14 +74,21 @@ engine_add_kernel_module(qgemm_iq2_s_file_wide FAMILIES xe2 SOURCE kernels/quant
                                  -I${CMAKE_SOURCE_DIR}/kernels/quant)
 
 # The decode step's expert products for the experts' types, one module per type and largest group: moe_<type>_g<a>.
+# Gate/up modules with groups larger than 1 spill under 128 GRFs on Xe-HPG, so request 256 GRFs there only.
+set(ENGINE_MOE_GU_TYPES IQ2_S IQ3_XXS IQ3_S IQ4_XS IQ2_XXS IQ2_XS IQ1_S IQ1_M Q2_K)
 foreach(type IQ2_S IQ3_XXS IQ3_S IQ4_XS IQ4_NL Q2_0 Q8_0 Q5_1 IQ2_XXS IQ2_XS IQ1_S IQ1_M Q2_K MXFP4)
   string(TOLOWER ${type} lower)
   foreach(a 1 2 3 4 6 8)
     if(type STREQUAL "MXFP4" AND a GREATER 4)
       continue()
     endif()
+    set(hpg_opts "")
+    if(type IN_LIST ENGINE_MOE_GU_TYPES AND a GREATER 1)
+      set(hpg_opts OPTIONS_XE_HPG -cl-intel-256-GRF-per-thread)
+    endif()
     engine_add_kernel_module(moe_${lower}_g${a} SOURCE kernels/quant/moe.cl
-                             OPTIONS -DQTYPE=QT_${type} -DGROUP=${a} -I${CMAKE_SOURCE_DIR}/kernels/quant)
+                             OPTIONS -DQTYPE=QT_${type} -DGROUP=${a} -I${CMAKE_SOURCE_DIR}/kernels/quant
+                             ${hpg_opts})
   endforeach()
 endforeach()
 
@@ -91,7 +98,8 @@ engine_add_kernel_module(common_limit10 SOURCE kernels/common.cl OPTIONS -DSWIGL
 engine_add_kernel_module(matvec_iq4_xs_l16_limit10 SOURCE kernels/quant/matvec.cl
                          OPTIONS -DQTYPE=QT_IQ4_XS -DLANES=16 -DSWIGLU_LIMIT=10.0f -I${CMAKE_SOURCE_DIR}/kernels/quant)
 engine_add_kernel_module(moe_iq4_xs_g2_limit10 SOURCE kernels/quant/moe.cl
-                         OPTIONS -DQTYPE=QT_IQ4_XS -DGROUP=2 -DSWIGLU_LIMIT=10.0f -I${CMAKE_SOURCE_DIR}/kernels/quant)
+                         OPTIONS -DQTYPE=QT_IQ4_XS -DGROUP=2 -DSWIGLU_LIMIT=10.0f -I${CMAKE_SOURCE_DIR}/kernels/quant
+                         OPTIONS_XE_HPG -cl-intel-256-GRF-per-thread)
 engine_add_kernel_module(qgemm_iq4_xs_file_limit10 SOURCE kernels/quant/qgemm.cl
                          OPTIONS -DQTYPE=QT_IQ4_XS -DLAYOUT_FILE -DSWIGLU_LIMIT=10.0f -cl-intel-256-GRF-per-thread
                          -I${CMAKE_SOURCE_DIR}/kernels/quant)

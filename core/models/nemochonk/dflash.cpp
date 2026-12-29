@@ -10,6 +10,7 @@
 #include "models/nemochonk/residency.h"
 #include "models/shared/dflash_record.h"
 #include "models/shared/draft_vocab.h"
+#include "models/shared/kernel_layout.h"
 #include "models/shared/trace.h"
 
 namespace engine::nemochonk {
@@ -153,10 +154,11 @@ struct Dflash::Impl {
     };
     q.launch(lib.get(c, "nano_dflash", "df_pack_head"), {d.hn, d.bplan, d.xb}, E / 64, rows, 1, 64);
     const uint32_t width = V / C, *n = &d.bplan->nhead;
-    if (vocab_map.ids.empty())
-      q.launch(common("mv_xmx_bf16"), {output, width, E, E, d.xb, n, d.logits, width, 0u, 1.f, width, 4u, nullptr},
-               width / 16, 1, 1, 64);
-    else if (d.vocab.count)
+    if (vocab_map.ids.empty()) {
+      const auto mv = kernel_layout::select_mv_xmx(lib.arch(c), width, E, 4u);
+      q.launch(common(mv.entry), {output, width, E, E, d.xb, n, d.logits, width, 0u, 1.f, width, mv.ksplit, nullptr},
+               mv.groups_n(width), 1, 1, mv.local_x);
+    } else if (d.vocab.count)
       q.launch(lib.get(c, "nano_dflash", "df_indexed_head"),
                {output, d.token_ids, c * width, E, d.xb, n, d.logits, width}, d.vocab.count, rows, 1, 128);
     const size_t base = size_t(c) * STEP_MAX_ROWS;
