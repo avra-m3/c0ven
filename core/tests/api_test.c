@@ -24,14 +24,19 @@ uint32_t api_test_expert_count(const char *path);
   } while (0)
 
 #ifdef TEST_QWEN4
-/* Qwen4 UD-Q4_K_XL: code-intervals and chat-arith, rendered by its own template, with llama.cpp's greedy output. */
+int api_test_qwen4_quant(const char *path);
+
+/* llama.cpp b13597, greedy on the pinned Qwen4 files. Both quants give the same chat-arith sequence. */
 static const int32_t prompt[] = {
     248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 974, 13, 248046, 198, 248045, 846, 198, 7734, 264, 12654,
     709, 10562, 87682, 1494, 40798, 8, 421, 78161, 48142, 7629, 26126, 2574, 430, 264, 1103, 314, 498, 2388, 11,
     809, 60, 13139, 321, 4523, 279, 25170, 1103, 10300, 539, 1151, 13, 28763, 264, 2716, 4479, 889, 321, 1330, 9989,
     13, 248046, 198, 248045, 74455, 198, 248068, 248069};
-static const int32_t expect[] = {
+static const int32_t expect_q4[] = {
     71093, 12305, 198, 727, 10562, 87682, 1494, 40798, 1590, 198, 262, 4071, 50346, 48142, 7629, 26126, 321, 460,
+    264, 10300, 1103, 314, 25170, 26126, 13, 271, 262, 17167, 25, 198, 285, 26126};
+static const int32_t expect_q6[] = {
+    71093, 12305, 198, 727, 10562, 87682, 1494, 40798, 1590, 198, 262, 4071, 50346, 660, 48142, 26126, 321, 460,
     264, 10300, 1103, 314, 25170, 26126, 13, 271, 262, 17167, 25, 198, 285, 26126};
 static const int32_t prompt_long[] = {
     248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198, 248045, 846, 198, 32, 5257, 10583,
@@ -40,8 +45,7 @@ static const int32_t prompt_long[] = {
     12754, 7294, 13, 2332, 1092, 854, 1503, 424, 16821, 30, 248046, 198, 248045, 74455, 198, 248068};
 static const int32_t expect_long[] = {
     5170, 2392, 25, 220, 16, 20, 21, 12754, 506, 220, 22, 17, 12754, 7294, 283, 220};
-/* Rounding across card counts can flip token 13 of the short prompt, so only the tokens before it are checked
- * against llama.cpp. This run's 32 tokens are the reference for the cases that check that the paths agree. */
+/* At token 13 the two independent greedy paths split. Test the suffix with its own branch in the prompt. */
 enum { reference_prefix = 13, short_reference_prefix = reference_prefix, long_piece = 65 };
 #else
 /* Flash-Next IQ3_S: token 19 of chat-hashmap is a near tie. */
@@ -200,6 +204,15 @@ int main(int argc, char **argv) {
     return 77;
   }
   fclose(f);
+#ifdef TEST_QWEN4
+  const int quant = api_test_qwen4_quant(model);
+  CHECK(quant == 4 || quant == 6, "no greedy reference for this Qwen4 file");
+  const int32_t *expect = quant == 6 ? expect_q6 : expect_q4;
+  const char *expected_quant = getenv("QWEN4_API_QUANT");
+  CHECK(!expected_quant || !strcmp(expected_quant, quant == 6 ? "UD-Q6_K_XL" : "UD-Q4_K_XL"),
+        "the requested Qwen4 reference disagrees with the weights");
+  printf("Qwen4 UD-Q%d_K_XL greedy reference\n", quant);
+#endif
   engine_config cfg;
   memset(&cfg, 0, sizeof cfg);
   cfg.flags = ENGINE_CONFIG_HUGETLB;
@@ -252,6 +265,25 @@ int main(int argc, char **argv) {
     CHECK(out[i] == expect[i], "windows, token %d: %d, expected %d", i, out[i], expect[i]);
   printf("the prompt in pieces of 16, read as decode windows: the first %d greedy tokens equal llama.cpp's\n",
          short_reference_prefix);
+
+#ifdef TEST_QWEN4
+  enum { forced = reference_prefix + 1, remaining = 32 - forced };
+  int32_t continued[np + forced];
+  memcpy(continued, prompt, sizeof prompt);
+  memcpy(continued + np, expect, forced * sizeof *expect);
+  s.max_tokens = remaining;
+  for (int chunk = 0; chunk <= 16; chunk += 16) {
+    CHECK(engine_release(e, 0) == ENGINE_OK, "release");
+    CHECK(admit(e, 0, &s, continued, np + forced) == ENGINE_OK, "admit reference continuation");
+    n = run_with(e, 0, (uint32_t)chunk, out, 64);
+    CHECK(n == remaining, "reference continuation: %d tokens", n);
+    for (int i = 0; i < n; ++i)
+      CHECK(out[i] == expect[forced + i], "continuation, token %d: %d, expected %d", forced + i, out[i],
+            expect[forced + i]);
+  }
+  printf("reference continuation: %d greedy tokens, unchunked and in windows\n", remaining);
+  s.max_tokens = 16;
+#endif
 
   /* A longer prompt, in one piece by the prompt path and the rest as windows. The prompt path's numbers differ a
    * little from one token per step (fp16 products), so the first 16 tokens are checked. */

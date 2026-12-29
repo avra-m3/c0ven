@@ -93,6 +93,19 @@ says otherwise.
 
 ## Test data
 
+`qwen4_api_test` selects its greedy tokens from GGUF metadata and the first routed gate's encoding.
+The check runner verifies the shards and passes the expected quant as `QWEN4_API_QUANT`.
+A mismatch fails before the first device load.
+
+The token IDs in `core/tests/api_test.c` use llama.cpp
+[b13597](https://github.com/ggml-org/llama.cpp/commit/cbaade73f34790b5c1df0127cb878bc1bc81e974),
+CPU greedy sampling on each pinned UD-Q4_K_XL and UD-Q6_K_XL file. Use the rendered prompt IDs
+there, a fresh 512-token context for each prompt, no extra BOS, and no eager mmap prefetch.
+The code prompt checks the common 13-token prefix. At the next token the reference branches
+differ. Feed each quant's first 14 tokens to check its remaining 18, both whole and in windows.
+The arithmetic prompt checks all 16 reference tokens. Replays compare all 32 code tokens from
+the same placement.
+
 From a clean checkout, choose a model directory on a filesystem that supports direct reads
 ([MODEL_FILES.md](MODEL_FILES.md)). These commands need no GPU. The download includes both Qwen4
 quants, the Flash-Next IQ3_S shards, both projectors and both sets of DFlash and MTP weights.

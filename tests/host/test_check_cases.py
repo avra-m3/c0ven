@@ -84,12 +84,9 @@ def test_full_pair_keeps_every_trusted_test_and_served_edge(model: tuple[str, st
     for case in cases:
         resources = replace(full, cards=(FIRST,)) if case.name == "one-card" else full
         result = applicability(case, PAIR, resources)
-        if model == Q6 and case.name == "qwen4_api_test":
-            assert case.model == Q6
-            assert result.status == "blocked"
-            assert result.reasons == ("api_test.c has no greedy reference for UD-Q6_K_XL",)
-        else:
-            assert result.status == "required", (case.name, result.reasons)
+        assert result.status == "required", (case.name, result.reasons)
+        if case.name == "qwen4_api_test":
+            assert case.model == model
         assert applicability(case, PAIR, resources, skipped=True).status == "blocked"
 
 
