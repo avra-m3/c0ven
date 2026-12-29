@@ -39,6 +39,52 @@ int main() {
     check(result == 8, "safe teardown");
   }
 
+  {
+    const BankLayout banks({{18, 1, 64, 4, 768, 4096, 768}, {5, 4, 256, 8, 2048, 512, 2048}},
+                           {0, 2, 6}, {{9, 0, 16, 4, 128, 256, 128}});
+    auto t = build_swap_tables(banks, [](uint32_t i, uint32_t id) {
+      if (!id) return std::pair{ExpertTier::gpu, 0};
+      return std::pair{i && id == 255 ? ExpertTier::disk : ExpertTier::host, -1};
+    });
+    check(t.spans[1].size() == 256 && t.spans[1].data() == t.slot_of.data() + 64, "bank slot offsets");
+    std::vector<float> use(banks.experts());
+    const int32_t ids[] = {63, 64, 255, -1};
+    note_routing_ids(use, banks.range(0), ids, 4, 3);
+    note_routing_ids(use, banks.range(1), ids + 2, 1, 5);
+    check(use[63] == 3 && !use[64] && use.back() == 5, "no cross-bank routing");
+    auto swaps = choose_swaps(banks, use, t.state, 2, {}, {}, t.tiers);
+    check(swaps.size() == 2 && swaps.front().layer == 1 && swaps.front().in == 255 &&
+              swaps.front().from == ExpertTier::disk && swaps.back().in == 63, "bank tier selection");
+    swaps = choose_swaps(banks, use, t.state, 2, {}, t.eligible_in);
+    check(swaps.size() == 1 && swaps.front().layer == 0, "bank eligibility");
+    const uint32_t cold0[] = {1, 63}, cold1[] = {2, 255};
+    t.state[0].uncached = cold0;
+    t.state[1].uncached = cold1;
+    t.state[0].blocks = t.state[1].blocks = 1;
+    const std::vector<size_t> blocks{1};
+    const auto slots = [](uint32_t, size_t n) { return uint32_t(n); };
+    const auto fill = plan_cache_refills(banks, blocks, use, t.state, slots, 2);
+    check(fill.size() == 1 && fill[0].layer == 1 && fill[0].expert == 255, "one spare across banks");
+    use[0] = 1;
+    const auto evict = plan_cache_eviction(banks, blocks, use, t.state, slots);
+    check(evict.size() == 1 && evict[0].layer == 1 && evict[0].victims == std::vector<uint32_t>{0},
+          "eviction uses local scores");
+    auto reject = [](auto work) {
+      try {
+        work();
+        throw std::runtime_error("accepted invalid bank state");
+      } catch (const std::invalid_argument &) {
+      }
+    };
+    reject([&] { note_routing_ids(use, UINT32_MAX, 64, ids, 4, 1); });
+    reject([&] { choose_swaps(banks, use, t.state, 3, {}, std::span(t.eligible_in).first(64)); });
+    reject([&] { plan_cache_eviction(banks, {}, use, t.state, slots); });
+    t.state[0].uncached = cold1;
+    reject([&] { plan_cache_refills(banks, blocks, use, t.state, slots, 1); });
+    t.state[0].slot_of = t.spans[1];
+    reject([&] { choose_swaps(banks, use, t.state, 1); });
+  }
+
   // 1. Routing accumulation, SwapPolicy::decay, and swap selection with hysteresis.
   {
     std::vector<float> use(2 * 4, 0.0f);
