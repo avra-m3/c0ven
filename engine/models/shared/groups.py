@@ -55,31 +55,26 @@ def _best_pairs(cards: int, need: int, mem: Sequence[int]) -> list[tuple[int, in
     best: list[tuple[int, int]] = []
     cur: list[tuple[int, int]] = []
 
-    def search(mask: int, start: int, cur_imb: int) -> None:
+    def search(free: tuple[int, ...], imbalance: int) -> None:
         nonlocal best_imb, best
-        if len(cur) == need:
-            if best_imb is None or cur_imb < best_imb:
-                best_imb = cur_imb
-                best = list(cur)
+        if best_imb is not None and imbalance >= best_imb:
             return
-        rem = need - len(cur)
-        free_cards = sum(1 for i in range(start, cards) if not (mask & (1 << i)))
-        if free_cards < 2 * rem:
+        remaining = need - len(cur)
+        if not remaining:
+            best_imb, best = imbalance, cur.copy()
             return
-        if best_imb is not None and cur_imb >= best_imb:
+        if len(free) < 2 * remaining:
             return
-        for a in range(start, cards):
-            if mask & (1 << a):
-                continue
-            for b in range(a + 1, cards):
-                if mask & (1 << b):
-                    continue
-                cur.append((a, b))
-                search(mask | (1 << a) | (1 << b), a + 1, cur_imb + abs(mem[a] - mem[b]))
-                cur.pop()
+        # Pair the lowest free card before leaving it single. The first tie wins.
+        a, rest = free[0], free[1:]
+        for i, b in enumerate(rest):
+            cur.append((a, b))
+            search(rest[:i] + rest[i + 1 :], imbalance + abs(mem[a] - mem[b]))
+            cur.pop()
+        if len(free) > 2 * remaining:
+            search(rest, imbalance)
 
-    search(0, 0, 0)
-    best.sort()
+    search(tuple(range(cards)), 0)
     return best
 
 
@@ -109,46 +104,34 @@ def plan_groups(
     have_mem = len(vram) >= cards and all(vram[i] > 0 for i in range(cards))
     mem = [vram[i] for i in range(cards)] if have_mem else [1] * cards
 
-    npairs = sum(1 for w in ws if w == 2)
-    pairs = _best_pairs(cards, npairs, mem)
+    pairs = _best_pairs(cards, ws.count(2), mem)
     used = {d for pair in pairs for d in pair}
-    singles = [i for i in range(cards) if i not in used]
-
-    devs_by_g: list[tuple[int, ...]] = []
-    pi = si = 0
-    for w in ws:
-        if w == 2:
-            devs_by_g.append(pairs[pi])
-            pi += 1
-        else:
-            devs_by_g.append((singles[si],))
-            si += 1
+    singles = ((i,) for i in range(cards) if i not in used)
+    paired = iter(pairs)
+    devs_by_g = [next(paired) if w == 2 else next(singles) for w in ws]
 
     ng = len(ws)
-    weights = [ws[g] * min(mem[d] for d in devs_by_g[g]) for g in range(ng)]
+    weights = [len(devs) * min(mem[d] for d in devs) for devs in devs_by_g]
     if have_mem and head_draft_bytes > 0 and ng > 1:
         last = weights[-1]
         weights[-1] = last - head_draft_bytes if last > head_draft_bytes else max(1, last // 4)
     total_w = sum(weights)
 
-    counts = [0] * ng
-    rems = [0] * ng
-    for g in range(ng):
-        num = nlayers * weights[g]
-        c, r = divmod(num, total_w)
-        if c == 0:
-            c, r = 1, 0
-        counts[g] = c
-        rems[g] = r
+    counts: list[int] = []
+    rems: list[int] = []
+    for weight in weights:
+        count, rem = divmod(nlayers * weight, total_w)
+        counts.append(max(count, 1))
+        rems.append(rem if count else 0)
     assigned = sum(counts)
     while assigned < nlayers:
-        pick = max(range(ng), key=lambda g: rems[g])
+        pick = max(range(ng), key=rems.__getitem__)
         counts[pick] += 1
         rems[pick] = 0
         assigned += 1
     while assigned > nlayers:
         candidates = [g for g in range(ng) if counts[g] > 1]
-        pick = min(candidates, key=lambda g: rems[g])
+        pick = min(candidates, key=rems.__getitem__)
         counts[pick] -= 1
         rems[pick] = total_w
         assigned -= 1

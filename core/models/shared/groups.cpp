@@ -2,6 +2,7 @@
 #include "models/shared/groups.h"
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <cstdlib>
 #include <limits>
@@ -25,9 +26,9 @@ struct Pairing {
   bool found = false;
 };
 
-// Exact search for npairs disjoint pairs out of ncards (<= 8, at most 105 matchings): maximizes
-// P2P pairs first, then minimizes within-pair VRAM difference, preserving card order on ties.
-void search_pairs(uint32_t ncards, uint32_t need, uint32_t mask, uint32_t start,
+// Maximize P2P pairs, then minimize VRAM imbalance. Pair the lowest free card before
+// leaving it single: this visits pairings in card order and keeps the first tie.
+void search_pairs(uint32_t free, uint32_t need,
                   const std::vector<uint64_t> &vram, const std::vector<std::vector<bool>> &p2p,
                   std::vector<std::pair<uint32_t, uint32_t>> &cur, uint32_t cur_p2p, uint64_t cur_imb,
                   Pairing &best) {
@@ -40,26 +41,20 @@ void search_pairs(uint32_t ncards, uint32_t need, uint32_t mask, uint32_t start,
     }
     return;
   }
-  const uint32_t rem_pairs = need - static_cast<uint32_t>(cur.size());
-  uint32_t free_cards = 0;
-  for (uint32_t i = start; i < ncards; i++)
-    if (!(mask & (1u << i))) free_cards++;
-  if (free_cards < 2 * rem_pairs) return;
-  // Branch-and-bound: even if all remaining pairs have P2P, can we match best.p2p_pairs?
-  if (best.found && cur_p2p + rem_pairs < best.p2p_pairs) return;
+  const uint32_t remaining = need - static_cast<uint32_t>(cur.size());
+  const auto available = static_cast<uint32_t>(std::popcount(free));
+  if (available < 2 * remaining || cur_p2p + remaining < best.p2p_pairs) return;
 
-  for (uint32_t a = start; a < ncards; a++) {
-    if (mask & (1u << a)) continue;
-    for (uint32_t b = a + 1; b < ncards; b++) {
-      if (mask & (1u << b)) continue;
-      const uint32_t add_p2p = has_p2p(p2p, a, b) ? 1u : 0u;
-      const uint64_t add_imb = abs_diff(vram[a], vram[b]);
-      cur.push_back({a, b});
-      search_pairs(ncards, need, mask | (1u << a) | (1u << b), a + 1, vram, p2p, cur, cur_p2p + add_p2p,
-                   cur_imb + add_imb, best);
-      cur.pop_back();
-    }
+  const auto a = static_cast<uint32_t>(std::countr_zero(free));
+  free &= ~(1u << a);
+  for (uint32_t b = a + 1; b < vram.size(); b++) {
+    if (!(free & (1u << b))) continue;
+    cur.emplace_back(a, b);
+    search_pairs(free & ~(1u << b), need, vram, p2p, cur, cur_p2p + has_p2p(p2p, a, b),
+                 cur_imb + abs_diff(vram[a], vram[b]), best);
+    cur.pop_back();
   }
+  if (available > 2 * remaining) search_pairs(free, need, vram, p2p, cur, cur_p2p, cur_imb, best);
 }
 
 }  // namespace
@@ -100,12 +95,8 @@ std::vector<uint32_t> configured_group_widths(uint32_t ncards) {
 }
 
 std::vector<uint32_t> default_group_widths(uint32_t ncards) {
-  std::vector<uint32_t> out;
-  for (uint32_t n = ncards; n > 0;) {
-    const uint32_t w = n >= 2 ? 2u : 1u;
-    out.push_back(w);
-    n -= w;
-  }
+  std::vector<uint32_t> out(ncards / 2, 2);
+  if (ncards % 2) out.push_back(1);
   return out;
 }
 
@@ -134,8 +125,7 @@ std::vector<Group> plan_groups(uint32_t ncards, const std::vector<uint64_t> &vra
 
   Pairing best;
   std::vector<std::pair<uint32_t, uint32_t>> cur;
-  search_pairs(ncards, npairs, 0, 0, mem, p2p, cur, 0, 0, best);
-  std::sort(best.pairs.begin(), best.pairs.end());
+  search_pairs((1u << ncards) - 1u, npairs, mem, p2p, cur, 0, 0, best);
 
   uint32_t used_mask = 0;
   for (const auto &[a, b] : best.pairs) used_mask |= (1u << a) | (1u << b);
@@ -145,28 +135,25 @@ std::vector<Group> plan_groups(uint32_t ncards, const std::vector<uint64_t> &vra
 
   const uint32_t ng = static_cast<uint32_t>(widths.size());
   std::vector<Group> groups(ng);
+  std::vector<uint64_t> weight(ng);
   size_t pi = 0, si = 0;
   for (uint32_t g = 0; g < ng; g++) {
-    groups[g].g = g;
-    groups[g].w = widths[g];
-    if (widths[g] == 2) {
+    Group &group = groups[g];
+    group.g = g;
+    group.w = widths[g];
+    if (group.w == 2) {
       const auto [a, b] = best.pairs[pi++];
-      groups[g].devs = {a, b};
-      groups[g].p2p = has_p2p(p2p, a, b);
+      group.devs = {a, b};
+      group.p2p = has_p2p(p2p, a, b);
+      weight[g] = 2 * std::min(mem[a], mem[b]);
     } else {
       const uint32_t a = singles[si++];
-      groups[g].devs = {a, a};
-      groups[g].p2p = false;
+      group.devs = {a, a};
+      weight[g] = mem[a];
     }
   }
 
-  // Hamilton apportionment weighted by each group's usable VRAM (limited by its smaller card).
-  std::vector<uint64_t> weight(ng, 1);
-  for (uint32_t g = 0; g < ng; g++) {
-    const uint64_t cap = groups[g].w == 2 ? std::min(mem[groups[g].devs[0]], mem[groups[g].devs[1]])
-                                          : mem[groups[g].devs[0]];
-    weight[g] = static_cast<uint64_t>(groups[g].w) * cap;
-  }
+  // Hamilton apportionment by usable VRAM, after the last group's head and draft.
   if (have_mem && head_draft_bytes > 0 && ng > 1) {
     uint64_t &last = weight[ng - 1];
     last = last > head_draft_bytes ? last - head_draft_bytes : std::max<uint64_t>(1, last / 4);
