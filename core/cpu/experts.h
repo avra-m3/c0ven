@@ -60,6 +60,11 @@ struct ExpertProduct {
 
 struct ExpertBytes {
   size_t gate, up, down, gate_scales, down_scales;
+  // Both matrices contain width * hidden values, with one scale per complete block of 32.
+  static constexpr ExpertBytes mxfp4(uint32_t width, uint32_t hidden) {
+    const size_t n = size_t(width) * hidden;
+    return {n / 2, 0, n / 2, n / 32, n / 32};
+  }
 };
 
 // Bind before submitting work. Unsupported combinations or incomplete blocks throw invalid_argument.
