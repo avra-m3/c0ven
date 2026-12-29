@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdint>
 #include <iterator>
+#include <numeric>
 #include <random>
 #include <vector>
 
@@ -456,11 +457,96 @@ static void check_mxfp4(ze::Runtime &rt, ze::Library &lib, ze::List &list, bool 
     rt.free(p);
 }
 
+static void check_routes(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
+  constexpr uint32_t rows = 3, experts = 512, used = 10, width = 768, jobs = rows * used;
+  constexpr float scale = 2.5f;
+  auto *logits = host<float>(rt, rows * experts), *bias = host<float>(rt, experts);
+  auto *ids = host<int32_t>(rt, jobs);
+  auto *weights = host<float>(rt, jobs);
+  std::fill_n(bias, experts, 0.f);
+  bias[experts - 1] = .375f;
+  for (uint32_t e = 0; e < experts; ++e) {
+    logits[e] = e < used ? 1.f : 0.f;
+    logits[experts + e] = -2.f;
+    logits[2 * experts + e] = float(e % 32) / 16;
+  }
+  list.launch(lib.get(0, "router_bf16", "route_sigmoid"), {logits, bias, scale, ids, weights}, rows, 1, 1, 16);
+  list.synchronize();
+  for (uint32_t r = 0; r < rows; ++r) {
+    auto p = [&](uint32_t e) { return 1. / (1. + std::exp(-double(logits[r * experts + e]))); };
+    std::vector<uint32_t> order(experts);
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return p(a) + bias[a] > p(b) + bias[b]; });
+    double total = 0;
+    for (uint32_t k = 0; k < used; ++k) total += p(order[k]);
+    for (uint32_t k = 0; k < used; ++k) {
+      const uint32_t j = r * used + k;
+      EXPECT(ids[j] == int32_t(order[k]), "biased membership at rank %u", j);
+      near("unbiased route", j, weights[j], scale * p(order[k]) / total, 1e-5);
+    }
+  }
+  EXPECT(ids[0] == 511 && weights[0] < weights[1], "bias must promote a less probable expert");
+
+  auto *products = host<float>(rt, jobs * width), *second = host<float>(rt, jobs * width);
+  auto *cpu = host<float>(rt, jobs * width);
+  auto *mask = host<uint8_t>(rt, jobs);
+  auto *sum = host<ggml_bf16_t>(rt, rows * width), *norm = host<ggml_bf16_t>(rt, rows * width);
+  auto *gamma = host<ggml_bf16_t>(rt, width);
+  for (uint32_t i = 0; i < width; ++i) gamma[i] = ggml_fp32_to_bf16(1.f + (i % 3) * .25f);
+  for (uint32_t j = 0; j < jobs; ++j) {
+    const auto k = j % used;
+    mask[j] = j / used == 2 || (j / used == 1 && k % 2);
+    weights[j] = float(k + 1) / 64;
+    for (uint32_t i = 0; i < width; ++i) {
+      const auto t = j * width + i;
+      products[t] = float(int((i + j) % 11) - 5);
+      second[t] = float(i % 5) * .5f;
+      cpu[t] = float(3 * k + i % 7);
+    }
+  }
+  // In rank order the small second contribution disappears before cancellation at the third.
+  for (uint32_t k = 0; k < used; ++k) products[k * width] = 0;
+  products[0] = 0x1p30f;
+  products[width] = 1;
+  products[2 * width] = -0x1p29f;
+  weights[2] = 2.f / 64;
+  for (auto *peer : {static_cast<float *>(nullptr), second}) {
+    list.launch(lib.get(0, "router_bf16", "route_sum"), {products, peer, cpu, mask, weights, sum},
+                rows * width / 128, 1, 1, 128);
+    list.barrier();
+    list.launch(lib.get(0, "router_bf16", "latent_norm"), {sum, gamma, width, 1e-6f, norm}, rows, 1, 1, 256);
+    list.synchronize();
+    for (uint32_t r = 0; r < rows; ++r) {
+      double ss = 0;
+      for (uint32_t i = 0; i < width; ++i) {
+        float v = 0;
+        for (uint32_t j = r * used; j < (r + 1) * used; ++j) {
+          const auto t = j * width + i;
+          const float product = mask[j] ? cpu[t] : products[t] + (peer ? peer[t] : 0.f);
+          v = std::fma(product, weights[j], v);
+        }
+        const auto b = ggml_fp32_to_bf16(v);
+        EXPECT(sum[r * width + i].bits == b.bits, "rank sum at row %u column %u", r, i);
+        ss += std::pow(double(ggml_bf16_to_fp32(b)), 2);
+      }
+      for (uint32_t i = 0; i < width; ++i) {
+        const auto t = r * width + i;
+        const double v = ggml_bf16_to_fp32(sum[t]) * ggml_bf16_to_fp32(gamma[i]) / std::sqrt(ss / width + 1e-6);
+        check_bf16("latent norm", t, norm[t], ggml_fp32_to_bf16(float(v)));
+      }
+    }
+  }
+  for (void *p : {(void *)logits, (void *)bias, (void *)ids, (void *)weights, (void *)products, (void *)second,
+                  (void *)cpu, (void *)mask, (void *)sum, (void *)norm, (void *)gamma})
+    rt.free(p);
+}
+
 int main() {
   if (!test::gpus()) return test::no_gpu();
   ze::Runtime rt;
   ze::Library lib(rt);
   ze::List list(rt, 0, ze::List::immediate);
+  check_routes(rt, lib, list);
   for (uint32_t heads : {8u, 16u}) check_attention(rt, lib, list, heads);
   check_pack(rt, lib, list);
   check_connection(rt, lib, list);
