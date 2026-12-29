@@ -23,7 +23,7 @@ extern "C" {
 #define ENGINE_API
 #endif
 
-#define ENGINE_API_VERSION 33
+#define ENGINE_API_VERSION 34
 #define ENGINE_MAX_CARDS 8
 
 typedef enum {
@@ -35,6 +35,18 @@ typedef enum {
 } engine_status;
 
 typedef struct engine_ctx engine_ctx;
+
+/* One active card. pci is a NUL-terminated PCI BDF, e.g. "0000:03:00.0". At open only,
+ * leave every address empty to use enumeration order. limit caps reported bytes before reserve
+ * (0: no additional cap). ff is the local expert hidden width, keys the number of recurrent
+ * key groups and vocab the number of output rows. Zero requests equal division on that axis.
+ * Within a pair both counts must be positive and cover the axis, or both must be zero. group_id
+ * is 1-based in layer order, with devices in input order within a group. All zero selects automatic grouping. */
+typedef struct {
+  char pci[16];
+  uint64_t limit;
+  uint32_t ff, keys, vocab, group_id;
+} engine_rank;
 
 /* What open loads and allocates. Zero means the default given here. */
 typedef struct {
@@ -79,6 +91,7 @@ typedef struct {
   const uint32_t *host_experts;
   uint32_t host_expert_layers;
   uint32_t arena_huge_pieces; /* 1 GiB pieces allowed for HUGETLB; 0 uses all available pieces when enabled */
+  const engine_rank *ranks; /* max_cards entries borrowed until open returns; null uses native defaults */
 } engine_config;
 
 #define ENGINE_CONFIG_EXPERTS_SET 1u  /* experts_per_layer is meaningful, 0 included */
@@ -100,6 +113,49 @@ typedef struct {
    Nano up to 4 GiB). Without the slab Qwen pins its stages; Nano uses ordinary host memory. */
 #define ENGINE_CONFIG_HUGETLB_VISION 128u
 #define ENGINE_CONFIG_FIXED_WORK 256u  /* single-request checks: fixed window costs and swap intervals, no idle swaps */
+
+/* One active rank. Layer and tensor ranges are half-open, in logical order. Layers are
+ * checkpoint blocks. keys counts recurrent key groups, q and kv attention heads (a
+ * replicated head has the same range on both ranks). Missing projections have empty ranges.
+ * peer is one for direct exchange. cached_experts counts IDs in the group. expert_bytes
+ * and host_expert_bytes count this rank's share of resident experts on the device and
+ * in RAM, excluding padding, vacant slots and scratch. These are placement-time values. */
+typedef struct {
+  uint32_t group, rank, layers_first, layers_end;
+  uint32_t ff_first, ff_end, keys_first, keys_end;
+  uint32_t q_first, q_end, kv_first, kv_end, vocab_first, vocab_end;
+  uint32_t peer, cached_experts;
+  uint64_t expert_bytes, host_expert_bytes;
+} engine_partition;
+
+/* High-water marks in bytes during a successful move. device_bytes is the overlapping device
+ * allocation on each target PCI address, in target order. host_bytes counts additional ordinary
+ * workspace (including recovery and staging); pinned_bytes is its driver and locked arena part.
+ * direct_bytes counts cross-context device copies; bounced_bytes counts copies via host staging. */
+typedef struct {
+  uint64_t device_bytes[ENGINE_MAX_CARDS];
+  uint64_t host_bytes, pinned_bytes, direct_bytes, bounced_bytes;
+} engine_migration;
+
+/* Arrays are borrowed until engine_reshard returns. ranks[cards] selects distinct PCI addresses.
+ * pages is the new pool size, classes the widest group, resident the streamed ring in cells per slot
+ * (zero for device KV). page_map[old_pages] maps each live physical page exactly once; ENGINE_NO_PAGE
+ * marks free pages. Keep references from checkpoints as well as admitted slots. gpu and host are
+ * optional arrays of banks expert counts in routed layer order. arena_huge_pieces caps the number
+ * of 1 GiB arena pieces on reserved pages. workspace bounds additional ordinary RAM in bytes.
+ * kv_huge_bytes, checkpoint_huge_bytes and huge_fallback_bytes have the same units and meaning
+ * as on open. If provided, stats is written on success only, and must outlive the call. */
+typedef struct {
+  const engine_rank *ranks;
+  uint32_t cards, pages, classes, resident;
+  const uint32_t *page_map;
+  uint32_t old_pages, banks;
+  const uint32_t *gpu, *host;
+  uint32_t arena_huge_pieces;
+  uint64_t workspace;
+  uint64_t kv_huge_bytes, checkpoint_huge_bytes, huge_fallback_bytes;
+  engine_migration *stats;
+} engine_target;
 
 /* What open reports. */
 typedef struct {
@@ -149,6 +205,8 @@ typedef struct {
   uint64_t huge_pages_mapped_bytes; /* total reserved huge page bytes currently mapped across the host pool */
   uint32_t image_patch_bytes;  /* bytes per RGB patch per frame; 0 without an encoder */
   uint32_t image_merge;        /* patches per side of one projected row; 0 without an encoder */
+  engine_partition placement[ENGINE_MAX_CARDS]; /* in active card order */
+  uint32_t release_confirmed; /* engine_reshard only: 1 when the old context and allocations are gone */
 } engine_info;
 
 /* A request's sampling and stopping, copied once by admit. The core samples in llama.cpp's order: penalties, top-k,
@@ -440,6 +498,14 @@ ENGINE_API engine_status engine_read_slot_stats(engine_ctx *e, uint32_t slot, en
  * are empty. Sleeping twice does nothing. */
 ENGINE_API engine_status engine_sleep(engine_ctx *e);
 
+/* Run between submissions on the control thread. Wait for queued work and keep admitted slots,
+ * events, logical sequence state and checkpoints. Serialize with other control calls and close.
+ * ENGINE_OK publishes info; only info->release_confirmed confirms release of omitted cards.
+ * A recoverable error retains the old layout. If teardown fails after publication, the new layout
+ * is active but the caller must not reuse omitted devices.
+ * Never physically disconnect a card while this call is running. */
+ENGINE_API engine_status engine_reshard(engine_ctx *e, const engine_target *target, engine_info *info);
+
 /* Loads the cards again, with the experts they cached when the engine slept, and pins the checkpoints. Blocks until
  * ready; info, if not null, receives what open reported, with this load's device bytes and seconds. On failure the
  * engine stays asleep. Waking an engine that is awake only fills info. */
@@ -471,6 +537,7 @@ typedef struct {
   uint32_t host_flag_polling;  /* nonzero if the card can wait for host flags during decode */
   int64_t pcie_bytes_per_s;    /* -1: unknown */
   uint64_t vm_block_bytes;     /* allocation granularity for cache blocks on this card, bytes */
+  uint32_t peer_mask;           /* bit i: driver reports bidirectional access to entry i, before the load's tests */
 } engine_card;
 
 /* Lists the cards without opening an engine: up to cap of them into cards (which may be null), and how many there are

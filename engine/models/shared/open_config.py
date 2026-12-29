@@ -72,6 +72,7 @@ def build_open_config(
         kv_hugetlb=opts.kv_hugetlb,
         checkpoint_hugetlb=opts.checkpoint_hugetlb,
         max_cards=mp.cards,
+        ranks=mp.ranks,
         prompt_chunk=prompt_chunk if opts.prompt_chunk is None else opts.prompt_chunk,
         serial_prompt=opts.prompt_chunk == 0,
         private_prefix_tail=private_prefix_tail,

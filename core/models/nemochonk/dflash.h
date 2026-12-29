@@ -5,6 +5,7 @@
 #include <string_view>
 
 #include "models/shared/dflash_drafter.h"
+#include "models/shared/reshard.h"
 
 namespace engine::ze {
 class Runtime;
@@ -19,7 +20,8 @@ class Residency;
 class Dflash final : public shared::DflashPasses {
  public:
   Dflash(ze::Runtime &rt, ze::Library &lib, const Residency &weights, const Options &options,
-         std::string_view pattern, uint32_t embd, uint32_t vocab);
+         std::string_view pattern, uint32_t embd, uint32_t vocab, Dflash *old = nullptr,
+         shared::Transfer *transfer = nullptr);
   ~Dflash() override;
   std::span<const uint32_t> taps() const;
   uint32_t window() const;

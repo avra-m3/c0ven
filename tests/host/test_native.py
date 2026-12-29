@@ -21,7 +21,7 @@ import pytest
 import protocol
 from engine import fit, host, process
 from engine.api import abi, native
-from engine.api.interface import EngineError, ErrorCode, EventKind, Image, OpenConfig, SlotSettings
+from engine.api.interface import EngineError, ErrorCode, EventKind, Image, OpenConfig, Rank, SlotSettings
 from engine.api.native import NativeEngine
 from engine.models.qwen4 import setup
 from engine.process import report
@@ -328,6 +328,29 @@ class FakeCore:
             raise EngineError(ErrorCode.INVALID_ARGUMENT, "slot_stats: the slot is not admitted")
         return abi.CSlotStats(steps=s.steps)
 
+    def reshard(self, target: abi.CTarget) -> abi.CInfo:
+        assert self.config is not None
+        assert not self.plans
+        assert target.old_pages == self.kv_pages
+        if target.workspace == 0:
+            raise EngineError(ErrorCode.INVALID_ARGUMENT, "insufficient workspace")
+        assert target.cards == target.classes
+        assert all(target.ranks[i].pci for i in range(target.cards))
+        ids = [target.page_map[p] for p in range(self.kv_pages)]
+        self.cells = {ids[p]: data for p, data in self.cells.items() if ids[p] != abi.NO_PAGE}
+        for slot in self.slots:
+            self.table[slot] = [ids[p] for p in self.table[slot]]
+            assert all(
+                p < target.pages and p % target.classes == i % target.classes for i, p in enumerate(self.table[slot])
+            )
+        self.cards = target.cards
+        self.config.kv_pages = target.pages
+        info = self._info(self.config)
+        info.page_classes = target.classes
+        info.checkpoint_layout = target.cards
+        target.stats.contents.host_bytes = 42
+        return info
+
     def sleep(self) -> None:
         assert not self.slots, "asleep with a slot admitted"
         assert not self.plans, "asleep with a plan queued"
@@ -407,6 +430,50 @@ def make(
 
 def prompt_of(n: int, seed: int = 0) -> list[int]:
     return [3 + (seed * 7919 + i * 104729) % (VOCAB - 3) for i in range(n)]
+
+
+def test_live_placement_preserves_pipelined_events_and_queued_work(tmp_path: Path):
+    config = open_config(slots=2, context=2048)
+    run = make(config, disk_root=tmp_path)
+    a, b = Rank("0000:01:00.0"), Rank("0000:02:00.0")
+    prompts = [prompt_of(21), prompt_of(900, 1), prompt_of(17, 2)]
+    for i, prompt in enumerate(prompts):
+        run.add(i, prompt, 48)
+    for _ in range(200):
+        run.events += run.scheduler.tick(0)
+        if run.tokens(0) and not run.tokens(1) and run.core.plans:
+            break
+    else:
+        pytest.fail("no simultaneous prompt and decode plans")
+    layouts: list[Path] = []
+    for ranks in ((b,), (b, a), (a,), (a, b)):
+        state = run.scheduler.state
+        target = replace(config, ranks=ranks, max_cards=len(ranks), page_classes=len(ranks))
+        mapping, publish = state.remap(target.pages, target.page_classes)
+        with pytest.raises(EngineError, match="insufficient workspace"):
+            run.engine.reshard(target, mapping, (), 0)
+        assert run.engine.info.cards == run.scheduler.facts.cards
+        facts = run.engine.reshard(target, mapping, (), 1024)
+        assert facts.migration
+        assert facts.migration["peak_extra_host_bytes"] == 42
+        publish()
+        run.scheduler.placed(facts)
+        assert run.scheduler.disk is not None
+        layouts.append(run.scheduler.disk.dir)
+        run.events += run.scheduler.tick(0)
+    assert layouts[:2] == layouts[2:]
+    assert layouts[0] != layouts[1]
+    run.events += run.scheduler.cancel(1)
+    seen = run.tokens(1)
+    run.until_idle()
+    assert run.done(1).finish is protocol.Finish.CANCEL
+    assert run.tokens(1) == seen
+    for i in (0, 2):
+        assert run.done(i).finish is protocol.Finish.LENGTH
+        assert run.tokens(i) == expected(prompts[i], 48)
+    assert sum(n for pieces, _ in run.core.log for _, n in pieces) <= sum(map(len, prompts))
+    for rid in (0, 2):
+        assert sum(run.done(rid).pieces) == len(prompts[rid])
 
 
 def test_one_request_decodes_to_its_length():

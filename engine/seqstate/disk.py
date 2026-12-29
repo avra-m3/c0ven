@@ -149,6 +149,7 @@ class DiskTier:
     def __init__(self, root: Path, identity: str, cap_bytes: int, *, facts: EngineFacts) -> None:
         """Scan the folder for `identity` under `root` and trim to `cap_bytes`. May raise OSError.
         Only the engine with these `facts` may save or load. Separate layouts never scan each other's files."""
+        self._base = (identity, facts.cards, facts.checkpoint_layout)
         self._private_tail = facts.private_prefix_tail
         self.dir = root / (identity + "-next" if self._private_tail else identity)
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -164,6 +165,15 @@ class DiskTier:
         """An entry being read back, which the cap does not remove (`hold`)."""
         self._scan()
         self._fit()
+
+    def for_layout(self, facts: EngineFacts) -> DiskTier:
+        """Open a separate namespace for a changed checkpoint format without restating model files."""
+        base, cards, layout = self._base
+        same = (cards, layout) == (facts.cards, facts.checkpoint_layout)
+        name = base if same else f"{base}-{facts.cards}-{facts.checkpoint_layout:x}"
+        tier = DiskTier(self.dir.parent, name, self.cap, facts=facts)
+        tier._base = self._base
+        return tier
 
     # Files.
 

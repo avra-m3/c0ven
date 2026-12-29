@@ -10,6 +10,7 @@
 #include "load/runs.h"
 #include "step.h"
 #include "models/shared/quant_ops.h"
+#include "models/shared/groups.h"
 #include "models/shared/routing_profile.h"
 #include "models/shared/qwen-family/expert_batch.h"
 #include "util/parallel.h"
@@ -43,7 +44,8 @@ std::vector<std::unique_ptr<HostLayer>> bind_experts(const GgufModel &file, cons
 }
 
 std::unique_ptr<shared::ExpertResidency> disk_tier(const GgufModel &file, std::span<const uint32_t> host,
-                                                  std::span<const std::unique_ptr<HostLayer>> layers, uint32_t cards) {
+                                                  std::span<const std::unique_ptr<HostLayer>> layers, uint32_t cards,
+                                                  DirectReader::Handles files) {
   if (host.size() != layers.size()) throw std::invalid_argument("invalid host expert cap count");
   uint64_t max_bytes = 0;
   uint32_t used = 0;
@@ -56,25 +58,41 @@ std::unique_ptr<shared::ExpertResidency> disk_tier(const GgufModel &file, std::s
   constexpr uint64_t page = DirectReader::kAlign;
   const auto stride = ((max_bytes + page - 1) / page + 6) * page;
   const size_t leases = std::max<size_t>(cards, size_t(STEP_MAX_ROWS) * used);
-  return std::make_unique<shared::ExpertResidency>(file.files(), leases, 1, stride, nullptr, 1);
+  return std::make_unique<shared::ExpertResidency>(file.files(), leases, 1, stride, nullptr, 1, std::move(files));
 }
 
-ExpertCache HostLayer::cache_layout(uint32_t width) {
+ExpertCache HostLayer::cache_layout(uint32_t width, uint32_t cut) {
   const auto &s = product.spec();
-  if (!width || width > 2 || s.hidden % width || (s.hidden / width) % quant_block_values(s.down_type))
-    throw std::invalid_argument("invalid expert rank split");
+  if (!width || width > 2) throw std::invalid_argument("invalid expert rank count");
+  const auto block = quant_block_values(s.down_type);
   down_parts = width;
-  stg_up_off = shared::align256(gate_bytes / width);
-  stg_down_off = 2 * stg_up_off;
-  stg_bytes = stg_down_off + shared::align256(down_bytes / width);
-  return {s.gate_type, s.down_type, nullptr, stg_bytes, stg_up_off, stg_down_off};
+  for (uint32_t r = 0; r < width; ++r) {
+    const auto [first, rows] = shared::rank_range(s.hidden, width, r, cut);
+    if (rows % block || rows / block > UINT16_MAX) throw std::invalid_argument("invalid expert rank split");
+    const uint64_t up = shared::align256(rows * gate_row_bytes);
+    const uint64_t down = down_bytes * rows / s.hidden;
+    slices[r] = {first, rows, down_bytes * first / s.hidden, down,
+                 {s.gate_type, s.down_type, nullptr, 2 * up + shared::align256(down), up, 2 * up}};
+  }
+  return slices[0].layout;
+}
+
+void HostLayer::store_down(uint8_t *dst, const uint8_t *src) const {
+  const auto stride = down_bytes / bank.outputs;
+  if (down_parts == 1 || slices[0].rows == slices[1].rows)
+    return write_down(dst, src, bank.outputs, stride, down_parts);
+  for (const auto &s : slices) {
+    const auto row = s.down / bank.outputs;
+    for (uint32_t i = 0; i < bank.outputs; ++i)
+      std::memcpy(dst + s.down0 + i * row, src + i * stride + s.down0 / bank.outputs, row);
+  }
 }
 
 void place_experts(HostLayer &hl, const ExpertPlacement &plan, std::span<const uint64_t> profile,
                    const std::function<uint8_t *(uint64_t)> &piece) {
   const auto &[n, cap, positions] = plan;
   const auto experts = hl.bank.experts;
-  if (!hl.stg_bytes || !hl.slot_of.empty() || n > experts || cap > experts || positions > experts)
+  if (!hl.slices[0].layout.slot_bytes || !hl.slot_of.empty() || n > experts || cap > experts || positions > experts)
     throw std::invalid_argument("invalid expert placement");
   hl.slot_of.assign(experts, -1);
   hl.stage_of.assign(experts, -1);
@@ -142,7 +160,12 @@ shared::ExpertTier HostLayer::tier(uint32_t e) const {
 
 ExpertWeights HostLayer::view(const uint8_t *p) const {
   if (!p) return {};
-  return {p, p + gate_bytes, p + 2 * gate_bytes, down_parts};
+  ExpertWeights view{p, p + gate_bytes, p + 2 * gate_bytes, down_parts};
+  if (down_parts == 2 && slices[0].rows != slices[1].rows) {
+    const auto block = quant_block_values(product.spec().down_type);
+    for (uint32_t r = 0; r < 2; ++r) view.down_blocks[r] = uint16_t(slices[r].rows / block);
+  }
+  return view;
 }
 
 ExpertWeights ExpertLeases::get(const HostLayer &layer, uint32_t e) {
@@ -152,20 +175,23 @@ ExpertWeights ExpertLeases::get(const HostLayer &layer, uint32_t e) {
   const auto &lease = leases_.acquire(e, [&](uint32_t id) { return layer.spans(id); });
   ExpertWeights w{lease.part(0).data(), lease.part(1).data(), lease.part(2).data(), layer.down_parts};
   w.row_major_down = true;
+  if (layer.down_parts == 2 && layer.slices[0].rows != layer.slices[1].rows) w.down_parts = 1;
   return w;
 }
 
 void HostLayer::stage(uint8_t *dst, uint32_t rank, const ExpertWeights &expert) const {
-  const uint64_t half = gate_bytes / down_parts, part = down_bytes / down_parts;
-  std::memcpy(dst, expert.gate + rank * half, half);
-  std::memcpy(dst + stg_up_off, expert.up + rank * half, half);
+  const auto &s = slices[rank];
+  const uint64_t offset = s.first * gate_row_bytes, bytes = s.rows * gate_row_bytes;
+  std::memcpy(dst, expert.gate + offset, bytes);
+  std::memcpy(dst + s.layout.up_off, expert.up + offset, bytes);
   if (!expert.row_major_down || down_parts == 1) {
-    std::memcpy(dst + stg_down_off, expert.down + rank * part, part);
+    std::memcpy(dst + s.layout.down_off, expert.down + s.down0, s.down);
     return;
   }
-  const uint64_t row = part / bank.outputs;
+  const uint64_t row = s.down / bank.outputs;
   for (uint32_t r = 0; r < bank.outputs; ++r)
-    std::memcpy(dst + stg_down_off + r * row, expert.down + (r * down_parts + rank) * row, row);
+    std::memcpy(dst + s.layout.down_off + r * row,
+                expert.down + r * (down_bytes / bank.outputs) + s.down0 / bank.outputs, row);
 }
 
 std::vector<uint64_t> read_routing_profile(const std::string &path, const shared::BankLayout &banks,
@@ -188,7 +214,7 @@ void pack_experts(DirectReader &reader, Pool &pool, const GgufModel &file, const
   uint64_t slot_max = 0;
   for (uint32_t l = 0; l < layers.size(); l++) {
     const HostLayer &hl = *layers[l].host;
-    slot_max = std::max(slot_max, layers[l].ranks.front().cache->slot_bytes);
+    for (const auto &rank : layers[l].ranks) slot_max = std::max(slot_max, rank.cache->slot_bytes);
     std::vector<uint32_t> &o = order[l];
     o.resize(layers[l].cached);
     for (uint32_t e = 0; e < hl.slot_of.size(); e++)
@@ -213,7 +239,7 @@ void pack_experts(DirectReader &reader, Pool &pool, const GgufModel &file, const
   auto place = [&](const ExpertBatch &x, const Batch &B) {
     HostLayer &hl = *layers[B.l].host;
     const auto &ranks = layers[B.l].ranks;
-    const uint32_t W = (uint32_t)ranks.size(), ff = hl.bank.hidden / W, embedding = hl.bank.inputs;
+    const uint32_t W = (uint32_t)ranks.size(), embedding = hl.bank.inputs;
     const uint32_t cached = B.first < layers[B.l].cached ? std::min<uint32_t>(B.count, layers[B.l].cached - B.first) : 0;
     const auto &spec = hl.product.spec();
     const uint32_t gt = spec.gate_type, dt = spec.down_type, dqk = quant_block_values(dt);
@@ -225,12 +251,12 @@ void pack_experts(DirectReader &reader, Pool &pool, const GgufModel &file, const
         uint8_t *p = hl.arena[e];
         std::memcpy(p, x.at[i].gate, hl.gate_bytes);
         std::memcpy(p + hl.gate_bytes, x.at[i].up, hl.gate_bytes);
-        write_down(p + 2 * hl.gate_bytes, x.at[i].down, embedding, drb, hl.down_parts);
+        hl.store_down(p + 2 * hl.gate_bytes, x.at[i].down);
         return;
       }
       const uint32_t r = (uint32_t)(j / cached), i = (uint32_t)(j % cached);
       const ExpertCache &L = *ranks[r].cache;
-      const uint32_t f0 = r * ff;
+      const uint32_t f0 = hl.slices[r].first, ff = hl.slices[r].rows;
       uint8_t *slot = runs[r].data() + i * L.slot_bytes;
       to_runs(gt, {{x.at[i].gate, grb, f0, ff, 0, gbpr}}, slot);
       to_runs(gt, {{x.at[i].up, grb, f0, ff, 0, gbpr}}, slot + L.up_off);

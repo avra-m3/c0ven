@@ -89,6 +89,7 @@ add_test(NAME ze_helpers_path_test
          WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
 engine_test(decode_exchange_test SOURCES decode_exchange_test.cpp)
 engine_test(split_decode_test SOURCES split_decode_test.cpp)
+engine_test(reshard_test SOURCES reshard_test.cpp)
 engine_test(qwen4exp_groups_test MOE SOURCES qwen4exp_groups_test.cpp)
 engine_test(host_pool_test SOURCES host_pool_test.cpp)
 engine_test(vision_weights_test SOURCES vision_weights_test.cpp)

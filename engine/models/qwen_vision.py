@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, cast
 
-from engine.memory_plan import MemoryPlan, ModelMemory, PlanOptions, plan
+from engine.memory_plan import MemoryPlan, ModelMemory, PlanOptions, choose_split, plan
 from engine.models.qwen4exp.tensors import TensorTable, from_gguf
 from engine.safetensors import index_path, is_safetensors, read_json
 
@@ -147,20 +147,36 @@ def _read(path: Path) -> VisionShape:
     )
 
 
-def plan_with_vision(memory: ModelMemory, options: PlanOptions, table: TensorTable) -> MemoryPlan:
+def plan_with_vision(
+    memory: ModelMemory,
+    options: PlanOptions,
+    table: TensorTable,
+    resize: Callable[[PlanOptions], ModelMemory] | None = None,
+) -> MemoryPlan:
     """Plan the decoder plus the selected projector's host and first-group device allocations.
     Use `table` for the text embedding width. Raise ValueError on mismatch or PlanError for an infeasible plan.
     """
-    if options.vision and not isinstance(options.vision, bool):
-        shape = _read(options.vision)
-        if shape.out != table.field(f"{table.architecture}.embedding_length"):
-            raise ValueError("vision projection_dim must match the text embedding_length")
-        devices = memory.groups[0] if memory.groups else tuple(range(memory.cards))
-        host, device = shape.working(min(4096, options.context or memory.trained_context), len(devices))
-        options = replace(options, host_working=options.host_working + host)
-        memory = replace(
-            memory,
-            working_per_card=memory.working_per_card + device,
-            card_working=tuple(n + (device if i in devices else 0) for i, n in enumerate(memory.card_working)),
-        )
-    return plan(memory, options)
+    shape = _read(options.vision) if options.vision and not isinstance(options.vision, bool) else None
+    if shape and shape.out != table.field(f"{table.architecture}.embedding_length"):
+        raise ValueError("vision projection_dim must match the text embedding_length")
+
+    def size(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
+        if shape:
+            devices = m.groups[0] if m.groups else tuple(range(m.cards))
+            host, device = shape.working(min(4096, o.context or m.trained_context), len(devices))
+            o = replace(o, host_working=o.host_working + host)
+            m = replace(
+                m,
+                working_per_card=m.working_per_card + device,
+                card_working=tuple(n + (device if i in devices else 0) for i, n in enumerate(m.card_working)),
+            )
+        return plan(m, o)
+
+    mp = choose_split(memory, options, resize, size)
+    if resize is None:
+        return mp
+
+    def replan(target: PlanOptions) -> MemoryPlan:
+        return choose_split(resize(target), target, resize, size)
+
+    return replace(mp, replan=replan)

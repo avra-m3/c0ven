@@ -37,9 +37,12 @@
 #include "models/nemochonk/dflash.h"
 #include "models/nemochonk/experts.h"
 #include "models/nemochonk/ffn.h"
+#include "models/nemochonk/gdp.h"
+#include "models/nemochonk/mqa.h"
 #include "models/nemochonk/gemm.h"
 #include "models/nemochonk/head.h"
 #include "models/nemochonk/mixers.h"
+#include "models/nemochonk/migration.h"
 #include "models/nemochonk/moe.h"
 #include "models/nemochonk/mqa.h"
 #include "models/nemochonk/pair.h"
@@ -1239,16 +1242,33 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     return result;
   }
 
+  struct Transition {
+    Nano &source;
+    Migration &move;
+    std::vector<ResidentView> old{};
+    std::vector<std::unique_ptr<Rebind>> copies{};
+    uint32_t pages = 0;
+    shared::Recycle reuse{};
+    void prepare();
+    Weights descriptors();
+    std::vector<LayerPlan> placement();
+    void migrate(Nano &model);
+  };
+  Json params_;
+  Options options_;
+  std::unique_ptr<Model> replace(Migration &move) override;
+
   Nano(const Json &params, const Options &o, const Weights &w, const std::vector<LayerPlan> &plan,
        std::span<const SplitTensor> split, bool draft, std::shared_ptr<ze::Runtime> parent,
        const std::vector<shared::Group> &groups, shared::Group g, uint32_t start, uint32_t end,
-       std::shared_ptr<ExpertArena> arena, const shared::BankLayout &banks)
+       std::shared_ptr<ExpertArena> arena, const shared::BankLayout &banks, Transition *tx)
       : world(std::move(parent)), group(g), start_(start), end_(end), classes_(shared::page_classes_of(groups)),
         resident_(o.kv_resident), verify_(draft || !o.draft_dir.empty()), serial_(!o.prompt_chunk),
         layout_(shared::checkpoint_layout_of(groups)), V(w.shape.vocab_size), rt(*world, g.devs.data(), g.w),
         banks_(banks), weights(rt, w, plan, split, o.anon_arena && o.hugetlb_arena,
                 !resident_ && o.share_kv && o.adapt_swaps && o.experts_per_layer < 0,
-                std::move(arena), banks_),
+                std::move(arena), banks_, g.ff_cut,
+                tx ? tx->source.weights.reader().handles() : DirectReader::Handles{}, true),
         checkpoints{weights.host_pool(), o.checkpoint_huge_bytes, o.huge_fallback_bytes},
         hc{lib,
            weights,
@@ -1266,6 +1286,15 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
         cpu_threads_(o.cpu_threads),
         opt_kv_pages_(o.kv_pages),
         reserve_bytes_(o.reserve_bytes) {
+    if (end_ == pattern.size()) {
+      params_ = params;
+      options_ = o;
+    }
+    load.cards = rt.ncards();
+    for (uint32_t c = 0; c < load.cards; ++c) {
+      card_vram_[c] = o.card_memory(rt.cards()[c].memory, g.devs[c]);
+      if (tx) tx->move.drain.track(rt, c, card_vram_[c], o.reserve_bytes);
+    }
     adapt_swaps_ = o.adapt_swaps;
     share_ = weights.vm_backed();
     rare_on_cpu_ = o.rare_on_cpu && rt.ncards() == 1;
@@ -1278,7 +1307,6 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     const size_t tiles = FFN::tile_count(rows);
     host_counts = static_cast<uint32_t *>(rt.alloc_host((rows / 8 + tiles) * sizeof(uint32_t)));
     host_ffn_counts = host_counts + rows / 8;
-    load.cards = rt.ncards();
     if (load.cards == 2) {
       host_tokens = static_cast<int32_t *>(rt.alloc_host(kRows * sizeof(int32_t)));
       host_draft_src = static_cast<uint32_t *>(rt.alloc_host(kRows * sizeof(uint32_t)));
@@ -1286,8 +1314,21 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     for (size_t i = 0; i < banks_.target().size(); ++i) moe_writers.at(i) = banks_.target()[i].layer + 1;
     if (!weights.draft_experts.empty()) history.resize(o.slots);
     serve_draft = end_ == pattern.size() && !o.draft_dir.empty();
+  }
+
+  void bind(const Options &o, const std::vector<LayerPlan> &plan, bool draft, Transition *tx) {
+    const auto &g = group;
+    Rebind *copy = nullptr;
+    if (tx) {
+      auto &p = tx->copies.emplace_back(std::make_unique<Rebind>(tx->move.drain, tx->old, rt, weights, tx->reuse));
+      copy = p.get();
+    }
+    rt.begin_binding();
+    weights.bind(rt, copy);
     if (serve_draft && !draft) {
-      dflash_ = std::make_unique<Dflash>(rt, lib, weights, o, pattern, E, V);
+      dflash_ = std::make_unique<Dflash>(rt, lib, weights, o, pattern, E, V,
+                                         tx ? tx->source.dflash_.get() : nullptr,
+                                         tx ? &tx->move.drain.transfer : nullptr);
       drafter_ = std::make_unique<shared::DflashDrafter>(*dflash_, o.slots, o.max_ctx, V, dflash_->taps(),
                                                          shared::DfFeature::attention_input, 0.5, dflash_->window());
     } else if (serve_draft) {
@@ -1302,7 +1343,8 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       drafter_ = std::make_unique<shared::MtpDrafter>(static_cast<shared::MtpPasses &>(*this), o.slots, o.max_ctx, V,
                                                       policy);
     }
-    allocate_device(true);
+    allocate_device(true, tx);
+    rt.end_binding();
     load.vocab = V;
     load.arena_anon = true;
     if (end_ == pattern.size()) weights.report_huge_pages(load);
@@ -1311,11 +1353,22 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       if (!p.owned) continue;
       load.experts_per_layer += p.gpu;
       load.arena_bytes += p.host * Experts::slot_bytes;
-      floor_bytes_ += p.gpu * Experts::slot_bytes / load.cards;
+      floor_slots_ += p.gpu;
     }
+    uint32_t gpu = 0, host = 0;
+    for (uint32_t i = g.l0; i < g.l1; ++i)
+      for (const auto &e : weights.row(i)) {
+        gpu += e.tier == Tier::gpu;
+        host += e.tier == Tier::host;
+      }
     for (uint32_t c = 0; c < load.cards; ++c) {
-      card_vram_[c] = o.card_memory(rt.cards()[c].memory);
-      load.expert_budget[c] = expert_budget(card_vram_[c], load.device_bytes[c], floor_bytes_, o.reserve_bytes);
+      const uint32_t keys = GDP::heads / g.w, q = MQA::H / g.w;
+      const uint32_t vocab = end_ == pattern.size() ? V / g.w : 0;
+      const uint32_t f = c ? weights.parts.cut : 0;
+      load.placement[c] = {g.g, c, start_, end_, f, f + weights.parts.width(c), c * keys, (c + 1) * keys,
+                           c * q, (c + 1) * q, 0, 1, c * vocab, (c + 1) * vocab,
+                           g.w == 2 && lib.peer_access(), gpu, gpu * weights.parts.bytes(c), host * weights.parts.bytes(c)};
+      load.expert_budget[c] = expert_budget(card_vram_[c], load.device_bytes[c], floor_slots_ * weights.parts.bytes(c), o.reserve_bytes);
     }
     load.experts_per_layer /= g.l1 - g.l0;
     if (const auto *flag = std::getenv("NANO_AUDIT_STATE"); flag && std::strcmp(flag, "1") == 0)
@@ -1357,7 +1410,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       else rt.vm_unmap(op.va, blk);
     });
   }
-  uint32_t refill_from_spare(uint32_t max_refills, bool seed_cold = false) {
+  uint32_t refill_from_spare(uint32_t max_refills, bool seed_cold = false, bool host_only = false) {
     if (!vm_share_ || !max_refills) return 0;
     const auto tables = weights.swap_tables();
     std::vector<std::vector<uint32_t>> uncached_buf(Moe::layers);
@@ -1365,6 +1418,9 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     for (uint32_t i = group.l0; i < group.l1; ++i) {
       for (uint32_t e = 0; e < tables.spans[i].size(); ++e)
         if (tables.spans[i][e] < 0) uncached_buf[i].push_back(e);
+      // A new disk slot may still have been resident in the old graph.
+      if (host_only)
+        std::erase_if(uncached_buf[i], [&](uint32_t e) { return weights.row(i)[e].tier == Tier::disk; });
       uncached[i] = uncached_buf[i];
     }
     std::vector<float> scores;
@@ -1407,8 +1463,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     for (uint32_t c = 0; c < load.cards; ++c) lanes[c].release_device(rt);
     if (dflash_) dflash_->release_device();
     weights.release_device(rt);
-    if (share_)
-      for (uint32_t c = 0; c < load.cards; ++c) rt.free_card(c);
+    for (uint32_t c = 0; c < load.cards; ++c) rt.free_card(c);
     if (vision_) vision_->clear();
     for (auto &s : slots) s = {};
     for (auto &h : history) h = {};
@@ -1419,7 +1474,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     replayed = false;
     asleep_ = true;
   }
-  void allocate_device(bool first) {
+  void allocate_device(bool first, Transition *tx = nullptr) {
     if (!first && dflash_) dflash_->reload_device();
     const size_t rows = HeadBuffers<E>::padded_rows(capacity);
     const size_t tiles = FFN::tile_count(rows);
@@ -1441,7 +1496,8 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       vm.blk = weights.vm_block();
       vm.banks = banks_;
       vm.kv_specs = mixers_->vm_kv_specs();
-      vm.slot_bytes.assign(Moe::layers, Experts::slot_bytes / load.cards);
+      vm.slot_bytes.assign(Moe::layers, weights.parts.bytes(0));
+      if (group.ff_cut) vm.second_slot = weights.parts.bytes(1);
       vm.cards.resize(load.cards);
       for (uint32_t c = 0; c < load.cards; ++c) {
         vm.cards[c].kv = mixers_->vm_kv_regions(c);
@@ -1456,8 +1512,13 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       vm.remapper.reset(vm.own_pages(), 0);
       kv_want_ = 0;
       kv_margin_ = std::max<uint32_t>(4u, std::min<uint32_t>(64u, total_kv / 8u));
-      // Seed idle KV blocks in routing order before the first decode.
-      refill_from_spare(banks_.experts(), true);
+      // Reserve all already-live logical pages first. Only spare blocks may return to experts.
+      if (tx && tx->pages) {
+        if (vm.own_pages() < tx->pages) vm.grow_kv(tx->pages);
+        flush_vm();
+        kv_want_ = tx->pages;
+      }
+      refill_from_spare(banks_.experts(), true, tx != nullptr);
       for (uint32_t c = 0; c < load.cards; ++c) load.device_bytes[c] = rt.device_bytes(c);
     }
     uint32_t single = 1;
@@ -1497,7 +1558,8 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
         d.device_ptrs.push_back(d.draft_head);
         d.draft_a8 = static_cast<uint8_t *>(rt.alloc_device(h.card, kRows * model_ops::a8_bytes(E)));
         d.device_ptrs.push_back(d.draft_a8);
-        shared::mxfp4_head::build_from_bf16(q, lib, h.card, h.trunk().at("output.weight"), d.draft_head, width, E);
+        if (!tx)
+          shared::mxfp4_head::build_from_bf16(q, lib, h.card, h.trunk().at("output.weight"), d.draft_head, width, E);
       }
       d.block = bf(rows * E);
       d.sum = bf(rows * Router::latent);
@@ -1535,9 +1597,10 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     if (!ze::queue_stuck() && !asleep_) release_device();
   }
   uint32_t opt_kv_pages_ = 0, kv_pages_cached_ = 0, pages_per_slot_cached_ = 0;
-  uint64_t reserve_bytes_ = 0, floor_bytes_ = 0;
+  uint64_t reserve_bytes_ = 0;
+  uint32_t floor_slots_ = 0;
   std::array<uint64_t, kMaxCards> card_vram_{};
-  void connect(std::vector<std::unique_ptr<Nano>> stages, const Options &o, double seconds) {
+  void connect(std::vector<std::unique_ptr<Nano>> stages, const Options &o, double seconds, Transition *tx) {
     earlier = std::move(stages);
     load.seconds = seconds;
     if (!earlier.empty()) {
@@ -1553,6 +1616,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     std::array<uint16_t *, 2> pinned{};
     if (slab) {
       const uint64_t bytes = uint64_t(pages_per_slot()) * KV_PAGE_CELLS * (2 * MQA::D + 128) * sizeof(uint16_t);
+      if (tx) tx->move.drain.pin(bytes * classes_);
       for (uint32_t c = 0; c < classes_; ++c) pinned[c] = static_cast<uint16_t *>(world->alloc_host(bytes));
       load.kv_huge_bytes = host_bytes;
       load.huge_pages_mapped_bytes = pool.total_mapped_bytes();
@@ -1564,7 +1628,8 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     });
     if (!o.vision_path.empty()) {
       Nano &first = earlier.empty() ? *this : *earlier.front();
-      vision_ = std::make_unique<Vision>(first.rt, first.lib, pool, o, slot_state_bytes());
+      vision_ = std::make_unique<Vision>(first.rt, first.lib, pool, o, slot_state_bytes(),
+                                         tx ? tx->source.vision_.get() : nullptr);
       load.huge_pages_mapped_bytes = pool.total_mapped_bytes();
     }
     update_info();
@@ -1583,11 +1648,12 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       combined.arena_huge_bytes += l.arena_huge_bytes;
       combined.kv_huge_bytes += l.kv_huge_bytes;
       combined.huge_pages_mapped_bytes += l.huge_pages_mapped_bytes;
-      combined.experts_per_layer += uint32_t(s.floor_bytes_ * l.cards / Experts::slot_bytes);
+      combined.experts_per_layer += s.floor_slots_;
       for (uint32_t r = 0; r < l.cards; ++r) {
         const auto d = s.group.devs[r];
         combined.expert_budget[d] = l.expert_budget[r];
         combined.device_bytes[d] = l.device_bytes[r];
+        combined.placement[d] = l.placement[r];
       }
     });
     combined.experts_per_layer /= Moe::layers;
@@ -2138,10 +2204,12 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     if (share_) saved = weights.experts;
     try {
       for (auto &stage : earlier) stage->wake();
+      rt.begin_binding();
       weights.reload_device(rt);
       allocate_device(false);
+      rt.end_binding();
       for (uint32_t c = 0; c < load.cards; ++c)
-        load.expert_budget[c] = expert_budget(card_vram_[c], load.device_bytes[c], floor_bytes_, reserve_bytes_);
+        load.expert_budget[c] = expert_budget(card_vram_[c], load.device_bytes[c], floor_slots_ * weights.parts.bytes(c), reserve_bytes_);
       asleep_ = false;
       update_info();
     } catch (...) {
@@ -2159,17 +2227,19 @@ bool matches_model(const SafetensorsSource &src) {
 }
 
 template <typename Load>
-static std::unique_ptr<Nano> build(const Json &params, const Options &opt, bool draft, Load load) {
+static std::unique_ptr<Nano> build(const Json &params, const Options &opt, bool draft, Load load,
+                                   Nano::Transition *tx = nullptr) {
   const auto start = std::chrono::steady_clock::now();
   const auto w = load();
-  if (!opt.routing_profile) throw std::runtime_error("Nano requires a placement plan");
+  if (!tx && !opt.routing_profile) throw std::runtime_error("Nano requires a placement plan");
   const uint64_t pool = opt.kv_pages ? uint64_t(opt.kv_pages) * KV_PAGE_CELLS : uint64_t(opt.slots) * opt.max_ctx;
   if (!opt.slots || !opt.max_ctx || opt.max_ctx > std::min(max_context, w.shape.max_position_embeddings) ||
       opt.max_ctx % KV_PAGE_CELLS ||
       pool < opt.max_ctx || pool > UINT32_MAX || opt.prompt_chunk > Moe::max_capacity ||
       !opt.candidates || opt.candidates > 64)
     unsupported();
-  std::ifstream file(*opt.routing_profile);
+  std::ifstream file;
+  if (!tx) file.open(*opt.routing_profile);
   file.exceptions(std::ios::badbit);
   const auto &pattern = w.shape.pattern;
   if (!draft && !opt.draft_dir.empty() &&
@@ -2177,7 +2247,7 @@ static std::unique_ptr<Nano> build(const Json &params, const Options &opt, bool 
     throw std::invalid_argument("Nano DFlash requires its trained layer schedule and vocabulary");
   const auto banks = bank_layout(pattern, draft);
   Moe::check_banks(banks, opt.prompt_chunk);
-  auto plan = read_placement(file, banks, opt.experts_per_layer);
+  auto plan = tx ? tx->placement() : read_placement(file, banks, opt.experts_per_layer);
   if (!opt.host_experts.empty()) {
     if (opt.host_experts.size() != plan.size()) throw std::invalid_argument("wrong Nano host expert cap count");
     for (size_t i = 0; i < plan.size(); ++i) {
@@ -2189,42 +2259,213 @@ static std::unique_ptr<Nano> build(const Json &params, const Options &opt, bool 
     }
   }
   auto world = std::make_shared<ze::Runtime>(1, [&](uint32_t visible) {
+    if (!opt.ranks.empty() && opt.ranks.size() > visible) throw std::invalid_argument("missing GPU");
     return active_cards(opt.max_cards, visible, draft);
-  });
+  }, opt.devices());
   std::vector<uint64_t> memory;
-  for (const auto &c : world->cards()) memory.push_back(opt.card_memory(c.memory));
-  const auto widths = shared::configured_group_widths(world->ncards());
+  for (const auto &c : world->cards()) memory.push_back(opt.card_memory(c.memory, memory.size()));
+  const auto widths = shared::configured_group_widths(world->ncards(), opt.ranks);
   const uint64_t head = uint64_t(w.shape.vocab_size) * E * 2 + (opt.draft_dir.empty() ? 0 : 2ull << 30);
-  const auto groups = shared::plan_groups(world->ncards(), memory, {}, plan.size(), head, widths);
-  const auto split = read_split(file, shared::page_classes_of(groups), opt.kv_pages);
+  auto groups = shared::plan_groups(world->ncards(), memory, {}, plan.size(), head, widths, opt.ranks);
+  shared::bind_ranges(groups, opt.ranks, Experts::hidden, 128);
+  const auto split = tx ? (shared::page_classes_of(groups) == 2 ? split_resident(w) : std::vector<SplitTensor>{})
+                        : read_split(file, shared::page_classes_of(groups), opt.kv_pages);
+  if (tx && tx->move.target.classes != shared::page_classes_of(groups))
+    throw std::invalid_argument("inconsistent Nano page classes");
   const uint64_t reserved = opt.anon_arena && opt.hugetlb_arena ? uint64_t(opt.arena_huge_pieces) << 30 : 0;
-  auto arena = std::make_shared<ExpertArena>(reserved);
-  std::vector<std::unique_ptr<Nano>> stages;
-  for (const auto &g : groups) {
-    const auto [lo, hi] = banks.blocks(g.l0, g.l1);
-    for (uint32_t i = 0; i < plan.size(); ++i) plan[i].owned = i >= g.l0 && i < g.l1;
-    const auto owns = [&](const std::string &name) {
-      if (name.starts_with("layers.")) {
-        const auto layer = std::stoul(name.substr(7));
-        return lo <= layer && layer < hi;
-      }
-      if (name == "tok_embeddings.weight")
-        return !lo || (hi == pattern.size() && (draft || !opt.draft_dir.empty()));
-      return hi == pattern.size();
-    };
-    Weights local{w.paths, {}, w.gguf, w.shape};
-    for (const auto &[name, tensor] : w.tensors)
-      if (owns(name)) local.tensors.emplace(name, tensor);
-    std::vector<SplitTensor> parts;
-    if (g.w == 2)
-      for (const auto &d : split)
-        if (owns(d.name)) parts.push_back(d);
-    stages.push_back(std::make_unique<Nano>(params, opt, local, plan, parts, draft, world, groups, g, lo, hi, arena, banks));
+  if (tx) {
+    std::vector<uint8_t> huge;
+    for (const auto &p : tx->old.front().weights.arena().pieces())
+      huge.push_back(tx->old.front().weights.host_pool().contains(p.at));
+    uint64_t slots = 0;
+    for (const auto &p : plan) slots += p.host;
+    constexpr uint64_t piece = 1ull << 30;
+    const auto want = cpu::Arena::piece_budget(piece, Experts::slot_bytes, slots) / piece;
+    tx->reuse = shared::recycle(huge, want, reserved / piece);
   }
-  auto model = std::move(stages.back());
-  stages.pop_back();
-  model->connect(std::move(stages), opt, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
-  return model;
+  auto arena = std::make_shared<ExpertArena>(tx ? uint64_t(tx->reuse.extra_huge) << 30 : reserved);
+  std::vector<std::unique_ptr<Nano>> stages;
+  std::unique_ptr<Nano> model;
+  try {
+    for (const auto &g : groups) {
+      const auto [lo, hi] = banks.blocks(g.l0, g.l1);
+      for (uint32_t i = 0; i < plan.size(); ++i) plan[i].owned = i >= g.l0 && i < g.l1;
+      const auto owns = [&](const std::string &name) {
+        if (name.starts_with("layers.")) {
+          const auto layer = std::stoul(name.substr(7));
+          return lo <= layer && layer < hi;
+        }
+        if (name == "tok_embeddings.weight")
+          return !lo || (hi == pattern.size() && (draft || !opt.draft_dir.empty()));
+        return hi == pattern.size();
+      };
+      Weights local{w.paths, {}, w.gguf, w.shape};
+      for (const auto &[name, tensor] : w.tensors)
+        if (owns(name)) local.tensors.emplace(name, tensor);
+      std::vector<SplitTensor> parts;
+      if (g.w == 2)
+        for (const auto &d : split)
+          if (owns(d.name)) parts.push_back(d);
+      stages.push_back(std::make_unique<Nano>(params, opt, local, plan, parts, draft, world, groups, g, lo, hi, arena,
+                                              banks, tx));
+      stages.back()->bind(opt, plan, draft, tx);
+    }
+    model = std::move(stages.back());
+    stages.pop_back();
+    model->connect(std::move(stages), opt, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(), tx);
+    if (tx) {
+      tx->migrate(*model);
+      tx->copies.clear();
+    }
+    return model;
+  } catch (...) {
+    if (tx) {
+      tx->move.drain.reverse();
+      tx->copies.clear();
+    }
+    throw;
+  }
+}
+
+void Nano::Transition::prepare() {
+  const auto &t = move.target;
+  if (!t.gpu || t.banks != source.banks_.target().size())
+    throw std::invalid_argument("missing Nano target banks");
+  if (source.verifying || std::any_of(source.slots.begin(), source.slots.end(), [](const auto &s) { return s.pending; }))
+    throw std::invalid_argument("uncommitted Nano window");
+  for (auto p : std::span(t.page_map, t.old_pages))
+    if (p != ENGINE_NO_PAGE) pages = std::max(pages, p + 1);
+  auto &d = move.drain;
+  d.host(Experts::slot_bytes);
+  source.foreach_stage([&](Nano &s) {
+    s.publish_evictions();
+    if (s.vm_share_) move.require_backing(s.vm_share_->own_pages());
+    s.moe_->finish_swaps(0);
+    auto &v = old.emplace_back(s.weights);
+    for (uint32_t i = s.group.l0; i < s.group.l1; ++i)
+      for (const auto &e : s.weights.row(i))
+        if (e.tier == Tier::host) d.remember(i, e.data, Experts::slot_bytes);
+    for (uint32_t c = 0; c < s.load.cards; ++c) {
+      auto &up = d.reader(s.rt, c);
+      v.up[c] = &up;
+      auto &vm = s.vm_share_;
+      if (vm)
+        for (auto &block : vm->cards[c].spare) d.spare(s.rt, c, block, vm->blk);
+      d.source(s.rt, c, up, s.card_vram_[c]);
+      if (vm)
+        for (auto &r : vm->cards[c].kv) d.range(s.rt, c, up, r, vm->blk);
+      auto &cache = vm ? vm->cards[c].cache : s.weights.vm_cache_regions(c);
+      for (uint32_t i = s.group.l0; i < s.group.l1; ++i)
+        d.range(s.rt, c, up, cache.at(i), s.weights.vm_block(), i);
+    }
+  });
+}
+
+Weights Nano::Transition::descriptors() {
+  // All groups share the same file ids. Reunite only their named descriptors.
+  auto w = old.front().weights.metadata();
+  for (const auto &v : std::span(old).subspan(1)) {
+    const auto &other = v.weights.metadata();
+    w.tensors.insert(other.tensors.begin(), other.tensors.end());
+  }
+  return w;
+}
+
+std::vector<LayerPlan> Nano::Transition::placement() {
+  std::vector<LayerPlan> plan;
+  for (uint32_t i = 0; i < move.target.banks; ++i) {
+    const auto &b = source.banks_.target()[i];
+    const uint32_t gpu = move.target.gpu[i];
+    if (gpu > b.experts) throw std::invalid_argument("invalid Nano expert count");
+    const auto it = std::find_if(old.begin(), old.end(), [&](const auto &v) { return v.weights.owns(i); });
+    if (it == old.end()) throw std::logic_error("missing Nano source bank");
+    const auto order = it->weights.order(i);
+    // Prefer current cache entries, then the existing spill order, before bringing disk entries in.
+    std::vector<uint32_t> scores(b.experts);
+    for (const auto &e : it->weights.row(i))
+      scores[e.id] = (2 - uint32_t(e.tier)) * b.experts;
+    for (uint32_t j = 0; j < order.size(); ++j) scores[order[j]] += b.experts - j;
+    plan.push_back({b.layer, gpu, b.experts - gpu, 0, expert_order<uint32_t>(b.experts, gpu, scores)});
+  }
+  return plan;
+}
+
+void Nano::Transition::migrate(Nano &model) {
+  const auto &t = move.target;
+  const auto bytes = source.slot_state_bytes();
+  if (model.kv_pages() != t.pages || model.slot_state_bytes() != bytes || model.V != source.V ||
+      model.history.size() != source.history.size())
+    throw std::invalid_argument("incompatible Nano state");
+  model.slots = source.slots;
+  model.captured = source.captured;
+  model.feedback = source.feedback;
+  model.bank = source.bank;
+  model.history = source.history;
+  for (auto &h : model.history) h.pages.clear();
+  for (uint32_t s = 0; s < move.tables.size(); ++s) {
+    const auto &p = move.tables[s];
+    if (move.positions[s] == UINT32_MAX) {
+      model.slots[s] = {};
+      if (!model.history.empty()) model.history[s] = {};
+    }
+    if (!p.empty()) model.set_pages(s, 0, p.data(), p.size());
+  }
+  auto &copy = move.drain.transfer;
+  model.foreach_stage([&](Nano &dst) {
+    source.foreach_stage([&](Nano &src) {
+      dst.mixers_->migrate(copy, *src.mixers_, {t.page_map, t.old_pages}, move.positions);
+      for (auto i = std::max(src.group.l0, dst.group.l0); i < std::min(src.group.l1, dst.group.l1); ++i) {
+        auto keep = [&](auto &a, auto &b) {
+          if (a.empty()) return;
+          const auto r = src.banks_.range(i);
+          const auto before = r.row(std::span(a));
+          std::copy(before.begin(), before.end(), r.row(std::span(b)).begin());
+        };
+        keep(src.use_, dst.use_);
+        keep(src.prompt_use_, dst.prompt_use_);
+        keep(src.profile_, dst.profile_);
+      }
+    });
+  });
+  if (model.drafter_) model.drafter_->inherit(*source.drafter_);
+  if (!model.history.empty()) {
+    // The committed MTP features are replicated. The quantized head has two
+    // separate vocabulary bands (codes, scales); neither is rebuilt from BF16.
+    const auto &a = old.back().up;
+    const auto &b = copies.back()->target.up;
+    for (uint32_t r = 0; r < model.load.cards; ++r) {
+      auto &out = model.lanes[r];
+      const auto &in = source.lanes[0];
+      copy.copy({b[r], out.deferred}, {a[0], in.deferred}, model.slots.size() * hidden_bytes);
+      for (uint32_t j = 0; j < 2; ++j)
+        copy.copy({b[r], out.draft_hidden[j]}, {a[0], in.draft_hidden[j]}, kRows * hidden_bytes);
+      if (!out.draft_head) continue;
+      size_t offset = 0;
+      for (size_t n : {16, 1}) {
+        const size_t total = size_t(model.V) * (E / 32) * n;
+        const size_t width = total / model.load.cards;
+        std::vector<shared::Stripe> parts;
+        for (uint32_t c = 0; c < source.load.cards; ++c)
+          parts.push_back({{a[c], source.lanes[c].draft_head + offset / source.load.cards}, total / source.load.cards});
+        copy.stripes({b[r], out.draft_head + offset / model.load.cards}, parts, r * width, width, 1);
+        offset += total;
+      }
+    }
+  }
+  // GDP checkpoints use global layer order, not the resident rank layout.
+  if (!move.checkpoints.empty()) {
+    model.alloc_checkpoints(move.checkpoints.size(), bytes, move.converted);
+    for (size_t i = 0; i < move.checkpoints.size(); ++i)
+      if (move.checkpoints[i]) std::memcpy(move.converted[i], move.checkpoints[i], bytes);
+  }
+}
+
+std::unique_ptr<Model> Nano::replace(Migration &move) {
+  auto lock = audit_lock();
+  require_awake();
+  Transition tx{*this, move};
+  tx.prepare();
+  return build(params_, move.options(options_), !history.empty(), [&] { return tx.descriptors(); }, &tx);
 }
 
 static std::unique_ptr<Nano> build(const SafetensorsSource &src, const Options &opt, bool draft) {

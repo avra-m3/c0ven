@@ -89,7 +89,18 @@ std::vector<uint32_t> parse_group_widths(const std::string &spec, uint32_t ncard
   return out;
 }
 
-std::vector<uint32_t> configured_group_widths(uint32_t ncards) {
+std::vector<uint32_t> configured_group_widths(uint32_t ncards, std::span<const Rank> ranks) {
+  if (std::any_of(ranks.begin(), ranks.end(), [](const auto &r) { return r.group_id; })) {
+    if (ranks.size() != ncards) throw std::invalid_argument("mismatched GPU group count");
+    std::vector<uint32_t> widths;
+    for (const auto &r : ranks) {
+      if (!r.group_id || r.group_id > ncards) throw std::invalid_argument("invalid GPU group id");
+      if (widths.size() < r.group_id) widths.resize(r.group_id);
+      if (++widths[r.group_id - 1] > 2) throw std::invalid_argument("more than two GPUs in a group");
+    }
+    if (std::find(widths.begin(), widths.end(), 0) != widths.end()) throw std::invalid_argument("missing GPU group");
+    return widths;
+  }
   if (const char *s = std::getenv("ENGINE_GROUPS"); s && *s) return parse_group_widths(s, ncards);
   return default_group_widths(ncards);
 }
@@ -102,10 +113,13 @@ std::vector<uint32_t> default_group_widths(uint32_t ncards) {
 
 std::vector<Group> plan_groups(uint32_t ncards, const std::vector<uint64_t> &vram,
                                const std::vector<std::vector<bool>> &p2p, uint32_t nlayers,
-                               uint64_t head_draft_bytes, const std::vector<uint32_t> &widths_in) {
+                               uint64_t head_draft_bytes, const std::vector<uint32_t> &widths_in,
+                               std::span<const Rank> ranks) {
   if (ncards == 0 || ncards > 8)
     throw std::runtime_error("plan_groups: card count " + std::to_string(ncards) + " out of range 1..8");
-  const std::vector<uint32_t> widths = widths_in.empty() ? default_group_widths(ncards) : widths_in;
+  const bool arranged = std::any_of(ranks.begin(), ranks.end(), [](const auto &r) { return r.group_id; });
+  const auto widths = arranged ? configured_group_widths(ncards, ranks)
+                                : widths_in.empty() ? default_group_widths(ncards) : widths_in;
   uint32_t sum_w = 0, npairs = 0;
   for (uint32_t w : widths) {
     if (w != 1 && w != 2) throw std::runtime_error("plan_groups: group width must be 1 or 2");
@@ -125,7 +139,7 @@ std::vector<Group> plan_groups(uint32_t ncards, const std::vector<uint64_t> &vra
 
   Pairing best;
   std::vector<std::pair<uint32_t, uint32_t>> cur;
-  search_pairs((1u << ncards) - 1u, npairs, mem, p2p, cur, 0, 0, best);
+  if (!arranged) search_pairs((1u << ncards) - 1u, npairs, mem, p2p, cur, 0, 0, best);
 
   uint32_t used_mask = 0;
   for (const auto &[a, b] : best.pairs) used_mask |= (1u << a) | (1u << b);
@@ -141,11 +155,20 @@ std::vector<Group> plan_groups(uint32_t ncards, const std::vector<uint64_t> &vra
     Group &group = groups[g];
     group.g = g;
     group.w = widths[g];
-    if (group.w == 2) {
+    if (arranged) {
+      uint32_t r = 0;
+      for (uint32_t d = 0; d < ncards; ++d)
+        if (ranks[d].group_id == g + 1) {
+          group.devs[r++] = d;
+          weight[g] += mem[d];
+        }
+      if (group.w == 1) group.devs[1] = group.devs[0];
+      else group.p2p = has_p2p(p2p, group.devs[0], group.devs[1]);
+    } else if (group.w == 2) {
       const auto [a, b] = best.pairs[pi++];
       group.devs = {a, b};
       group.p2p = has_p2p(p2p, a, b);
-      weight[g] = 2 * std::min(mem[a], mem[b]);
+      weight[g] = mem[a] + mem[b];
     } else {
       const uint32_t a = singles[si++];
       group.devs = {a, a};
@@ -200,6 +223,35 @@ std::vector<Group> plan_groups(uint32_t ncards, const std::vector<uint64_t> &vra
   return groups;
 }
 
+Range rank_range(uint32_t total, uint32_t width, uint32_t rank, uint32_t cut) {
+  if (!total || !width || width > 2 || rank >= width || (cut && (width != 2 || cut >= total)) ||
+      (!cut && total % width)) throw std::invalid_argument("invalid tensor rank range");
+  const auto n = cut ? cut : total / width;
+  return rank ? Range{n, total - n} : Range{0, n};
+}
+
+void bind_ranges(std::vector<Group> &groups, std::span<const Rank> ranks, uint32_t hidden,
+                 uint32_t tile, uint32_t keys, uint32_t vocab) {
+  if (ranks.empty()) return;
+  for (auto &g : groups) {
+    if (g.devs[0] >= ranks.size() || (g.w == 2 && g.devs[1] >= ranks.size()))
+      throw std::invalid_argument("missing device in rank table");
+    const Rank &a = ranks[g.devs[0]], &b = g.w == 2 ? ranks[g.devs[1]] : a;
+    auto cut = [&](uint32_t first, uint32_t second, uint32_t total, uint32_t align) {
+      if (!first && !second) return 0u;
+      if (g.w != 2 || !first || !second || uint64_t(first) + second != total || !align ||
+          first % align || second % align)
+        throw std::invalid_argument("invalid tensor cut in group " + std::to_string(g.g) + ": " +
+                                    std::to_string(first) + "+" + std::to_string(second) + " of " +
+                                    std::to_string(total) + ", alignment " + std::to_string(align));
+      return first == second ? 0u : first;
+    };
+    g.ff_cut = cut(a.ff, b.ff, hidden, tile);
+    g.key_cut = cut(a.keys, b.keys, keys, 2);
+    g.head_cut = cut(a.vocab, b.vocab, &g == &groups.back() ? vocab : 0, a.vocab == b.vocab ? 1 : 256);
+  }
+}
+
 uint32_t page_classes_of(const std::vector<Group> &groups) {
   uint32_t m = 1;
   for (const Group &g : groups) m = std::max(m, g.w);
@@ -216,6 +268,11 @@ uint64_t checkpoint_layout_of(const std::vector<Group> &groups) {
     mix(g.w);
     mix(g.l0);
     mix(g.l1);
+    if (g.key_cut || g.ff_cut || g.head_cut) {
+      mix(g.key_cut);
+      mix(g.ff_cut);
+      mix(g.head_cut);
+    }
     for (uint32_t r = 0; r < g.w; r++) mix(g.devs[r]);
   }
   return hash;

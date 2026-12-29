@@ -52,8 +52,15 @@ AlignedBuffer aligned_buffer(uint64_t bytes) {
   return AlignedBuffer(static_cast<uint8_t *>(p));
 }
 
-DirectReader::DirectReader(const std::vector<std::string> &paths, unsigned threads)
-    : paths_(paths), pool_(threads > 0 ? threads - 1 : 0) {
+DirectReader::DirectReader(const std::vector<std::string> &paths, unsigned threads, Handles files)
+    : files_(files ? std::move(files) : std::make_shared<Files>(paths)),
+      fds_(files_->fds_), paths_(files_->paths_), pool_(threads > 0 ? threads - 1 : 0) {
+  if (paths.size() > paths_.size() || !std::equal(paths.begin(), paths.end(), paths_.begin()))
+    throw std::invalid_argument("different file set for an existing disk reader");
+}
+
+DirectReader::Files::Files(const std::vector<std::string> &paths) : paths_(paths) {
+  fds_.reserve(paths.size());
   for (const std::string &p : paths) {
     int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
     if (fd < 0) {
@@ -65,7 +72,7 @@ DirectReader::DirectReader(const std::vector<std::string> &paths, unsigned threa
   }
 }
 
-DirectReader::~DirectReader() {
+DirectReader::Files::~Files() {
   for (int fd : fds_) ::close(fd);
 }
 

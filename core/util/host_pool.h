@@ -58,6 +58,10 @@ class HostPool {
   // Maps one arena piece (MAP_HUGETLB). Returns nullptr and logs once when reserved pages run out.
   void *alloc_arena_piece(size_t bytes, size_t piece_index);
 
+  // Both pools stay alive through the transaction. Only the returned commit action
+  // changes which pool unmaps the borrowed huge-page arena piece.
+  std::function<void()> borrow_piece(HostPool &from, uint8_t *base);
+
   // Maps n-gram table whole in RAM (first huge_bytes in MAP_HUGETLB, contiguous remainder in ordinary anonymous memory),
   // or returns nullptr when huge_bytes cannot be mapped (logging as Ngram previously did). Sets out_ordinary_bytes if
   // an ordinary contiguous tail was mapped after huge_bytes.
@@ -100,6 +104,7 @@ class HostPool {
     HostPoolTag tag = HostPoolTag::arena;
     bool hugetlb = true;
     bool padding_claimed = false;
+    bool owned = true;
   };
 
   static constexpr size_t tag_index(HostPoolTag tag) { return static_cast<size_t>(tag); }

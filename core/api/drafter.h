@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <span>
+#include <stdexcept>
 
 #include "api/model.h"
 
@@ -62,6 +63,12 @@ struct DraftInputs {
 class Drafter {
  public:
   virtual ~Drafter() = default;
+  // Only committed sequence metadata crosses a cutover. The provider binds its own new execution lists.
+  void inherit(const Drafter &source) {
+    if (max_ctx_ != source.max_ctx_ || vocab_ != source.vocab_ || slots_.size() != source.slots_.size())
+      throw std::logic_error("incompatible draft sequences");
+    slots_ = source.slots_;
+  }
   virtual DraftInputs inputs() const = 0;
   // Can ingest a final row before its successor is known and later propose from the sampled anchor alone.
   virtual bool proposes_from_history() const { return false; }

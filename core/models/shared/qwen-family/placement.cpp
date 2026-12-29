@@ -33,10 +33,16 @@ bool Placement::place_groups(ze::Runtime &rt, ze::Library &lib, uint32_t layers,
       }
     }
   }
-  const auto widths = shared::configured_group_widths(ncards_);
+  const auto widths = shared::configured_group_widths(ncards_, opt.ranks);
   card_vram_.resize(ncards_);
-  for (uint32_t d = 0; d < ncards_; d++) card_vram_[d] = opt.card_memory(rt.cards()[d].memory);
-  groups_ = shared::plan_groups(ncards_, card_vram_, p2p_mat_, layers_, head_draft, widths);
+  for (uint32_t d = 0; d < ncards_; d++) card_vram_[d] = opt.card_memory(rt.cards()[d].memory, d);
+  // A supplied mixed-size layout has already charged each rank for its layers.
+  // Preserve its pairing; still use the measured link for each exchange.
+  const bool pinned = std::any_of(opt.ranks.begin(), opt.ranks.end(), [](const Rank &r) { return r.ff != 0; });
+  groups_ = shared::plan_groups(ncards_, card_vram_, pinned ? std::vector<std::vector<bool>>{} : p2p_mat_,
+                                layers_, head_draft, widths, opt.ranks);
+  if (pinned)
+    for (auto &g : groups_) g.p2p = g.w == 2 && p2p_mat_[g.devs[0]][g.devs[1]];
   page_classes_ = page_classes_of(groups_);
   layer_group_.assign(layers_, 0);
   bool any_no_p2p_pair = false;

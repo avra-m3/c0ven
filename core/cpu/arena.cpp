@@ -82,7 +82,24 @@ Arena::Arena(uint64_t piece_bytes, Policy policy, uint64_t explicit_bytes, HostP
 
 Arena::~Arena() {
   for (const Piece &p : pieces_)
-    if (!pool_ || !pool_->contains(p.at)) munmap(p.at, bytes_);
+    if (p.owned && (!pool_ || !pool_->contains(p.at))) munmap(p.at, bytes_);
+}
+
+std::function<void()> Arena::borrow(Arena &from, uint32_t index) {
+  const auto &p = from.pieces_.at(index);
+  if (&from == this || bytes_ != from.bytes_ || !p.owned || !pool_ || !from.pool_)
+    throw std::invalid_argument("invalid arena loan");
+  const auto next = pieces_.size();
+  if (from.pool_->contains(p.at)) {
+    auto commit = pool_->borrow_piece(*from.pool_, p.at);
+    pieces_.push_back({p.at, 0, false});
+    return commit;
+  }
+  pieces_.push_back({p.at, 0, p.thp, false});
+  return [this, &from, index, next] {
+    from.pieces_[index].owned = false;
+    pieces_[next].owned = true;
+  };
 }
 
 Arena::Piece Arena::new_piece() {

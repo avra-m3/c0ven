@@ -73,11 +73,28 @@ uint8_t readback_mapped_byte(const void *p, bool writeback);
 
 class Library;
 
+// Scoped to the retiring graph's destruction on the control thread. A published
+// placement is not proof that the driver let go of the old context.
+class Retirement {
+ public:
+  Retirement() noexcept;
+  ~Retirement();
+  Retirement(const Retirement &) = delete;
+  Retirement &operator=(const Retirement &) = delete;
+  bool confirmed() const { return closed_ && !failed_ && !queue_stuck(); }
+  static void note(ze_result_t status, bool context = false) noexcept;
+
+ private:
+  Retirement *previous_;
+  bool failed_ = false, closed_ = false;
+};
+
 class Runtime {
  public:
   // Takes the first driver with GPUs. Before context creation, select may narrow the visible GPU count to
-  // the first N cards. Throws if N exceeds the visible count or falls below min_cards.
-  explicit Runtime(uint32_t min_cards = 1, std::function<uint32_t(uint32_t)> select = {});
+  // the first N cards after filtering and ordering by pci (empty: all). Throws if N exceeds the visible count or falls below min_cards.
+  explicit Runtime(uint32_t min_cards = 1, std::function<uint32_t(uint32_t)> select = {},
+                   const std::vector<std::string> &pci = {});
   // A group has local rank numbers and owns its allocations. The parent owns the shared context and outlives it.
   Runtime(Runtime &parent, const uint32_t *devices, uint32_t count);
   ~Runtime();
@@ -87,6 +104,24 @@ class Runtime {
   ze_context_handle_t context() const { return ctx_; }
   const std::vector<Card> &cards() const { return cards_; }
   uint32_t ncards() const { return (uint32_t)cards_.size(); }
+
+  // Model-lifetime suballocations share a contiguous virtual range. Only pages covering actual
+  // payload are backed. Calls outside the binding scope retain ordinary, individually freeable USM.
+  struct Budget {
+    virtual void device(Runtime &rt, uint32_t card, size_t bytes) = 0;
+    virtual void pin(size_t bytes) = 0;
+   protected:
+    ~Budget() = default;
+  };
+  void budget(Budget *b) { budget_ = b; }
+  void charge_host(size_t bytes) { if (budget_) budget_->pin(bytes); }
+  void begin_binding();
+  void end_binding() { packing_ = false; }
+  struct Binding {
+    uint8_t *base = nullptr;
+    size_t limit = 0, used = 0, backed = 0, page = 0;
+  };
+  Binding binding(uint32_t card) const { return binding_.empty() ? Binding{} : binding_.at(card); }
 
   // Device memory on one card; host memory in the context, which every card and the CPU read.
   void *alloc_device(uint32_t card, size_t bytes, size_t align = 256);
@@ -109,12 +144,16 @@ class Runtime {
   }
   // Frees every device allocation on the card; host memory stays (a sleep: ADR-0032).
   void free_card(uint32_t card);
+  size_t allocation_size(const void *p) const { return allocs_.at(const_cast<void *>(p)).second; }
   uint64_t device_bytes(uint32_t card) const { return device_bytes_.at(card); }
   uint64_t host_bytes() const { return host_bytes_; }
   // Whether cards a and b transfer device memory directly both ways: checks zeDeviceCanAccessPeer and
   // zeDeviceGetP2PProperties, verifies a kernel's 64-byte stores into the other card's memory each way before a
   // small copy each way on a regular list (constructing a local Library when lib is null). Sets *why on false.
   bool peer_access(uint32_t a, uint32_t b, Library *lib = nullptr, std::string *why = nullptr);
+  // Inventory hint only. Unlike peer_access this never submits work or grants permission to copy.
+  bool peer_candidate(uint32_t a, uint32_t b) const;
+  bool verified_peer(uint32_t card, ze_device_handle_t other) const;
 
   // Virtual memory (docs/measurements/LEVEL_ZERO.md, row 32): a reserved range of addresses whose blocks are mapped to device
   // memory and unmapped again, while the range stays where it is. vm_block is the granularity of both for large
@@ -125,20 +164,35 @@ class Runtime {
   ze_physical_mem_handle_t vm_create(uint32_t card, size_t bytes);
   void vm_map(void *va, size_t bytes, ze_physical_mem_handle_t block);
   void vm_unmap(void *va, size_t bytes);
+  struct Extent {
+    uint8_t *va;
+    uint32_t dev;
+    size_t bytes;
+    ze_physical_mem_handle_t handle;
+  };
+  std::vector<Extent> extents(void *va, size_t bytes) const;
+  void retire(const Extent &part);
+  void restore(Extent &part);
 
  private:
   void unmap_cpu(void *p);
+  void *carve(uint32_t card, size_t bytes, size_t align);
+  Budget *budget_ = nullptr;
+  bool packing_ = false;
+  std::vector<Binding> binding_;
 
+  // The bidirectional kernel and copy probe succeeded for these pairs of local device indices.
+  std::atomic<uint64_t> verified_{0};
   bool borrowed_ = false;
   ze_driver_handle_t driver_ = nullptr;
   ze_context_handle_t ctx_ = nullptr;
   std::vector<Card> cards_;
   std::vector<uint64_t> device_bytes_;
   uint64_t host_bytes_ = 0;
-  std::map<void *, std::pair<int, size_t>> allocs_;  // card (-1: host), bytes
+  std::map<void *, std::pair<int, size_t>> allocs_;  // card (-1: host; -2-card: carved), bytes
   std::map<void *, std::pair<int, size_t>> ranges_;  // reserved: card, bytes
   std::map<ze_physical_mem_handle_t, std::pair<int, size_t>> blocks_;  // card, bytes
-  std::map<void *, size_t> mapped_;  // mapped address, bytes
+  std::map<void *, ze_physical_mem_handle_t> mapped_;  // virtual base -> backing block
   std::map<void *, std::pair<void *, size_t>> cpu_maps_;  // allocation: its CPU mapping, bytes
 };
 
@@ -243,6 +297,8 @@ class List {
               std::initializer_list<ze_event_handle_t> wait = {});
   void copy(void *dst, const void *src, size_t bytes, ze_event_handle_t signal = nullptr,
             std::initializer_list<ze_event_handle_t> wait = {});
+  // Between drained immediate lists. Return false if the driver cannot copy across these contexts.
+  bool copy_from(List &source, void *dst, const void *src, size_t bytes);
   // rows copies of width bytes in one command: row r from src + r * src_pitch to dst + r * dst_pitch.
   void copy_rows(void *dst, size_t dst_pitch, const void *src, size_t src_pitch, size_t width, size_t rows);
   void fill(void *dst, const void *pattern, size_t pattern_size, size_t bytes);

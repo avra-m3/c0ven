@@ -6,9 +6,11 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from functools import lru_cache
-from math import prod
+from math import lcm, prod
 from pathlib import Path
 from typing import cast
+
+import gguf
 
 from engine.api.abi import MAX_CARDS
 from engine.api.interface import CORE_RESERVE, PAGE_CELLS, OpenConfig, SplitKind, Tensor
@@ -28,7 +30,7 @@ from engine.models.qwen4exp.tensors import Category, FileTensor, LayerKind, Tens
 from engine.models.qwen_checkpoint import checkpoint, router_width
 from engine.models.shared.banks import BankLayout, ExpertBank
 from engine.models.shared.dflash import DflashTensors, find_dflash_dir
-from engine.models.shared.groups import Group, group_of_card, page_classes_of, plan_groups
+from engine.models.shared.groups import Group, group_of_card, page_classes_of, plan_groups, rank_widths
 from engine.models.shared.open_config import build_open_config
 from engine.safetensors import is_safetensors
 
@@ -273,6 +275,8 @@ def model_memory(
     kv_tail_claims: int = 2,
     card_vram: Sequence[int] = (),
     widths: Sequence[int] = (),
+    devices: tuple[tuple[int, ...], ...] = (),
+    equal: bool = False,
     dflash_attention_input: bool = False,
     mtp_expert_bytes: tuple[int, int] | None = None,
 ) -> ModelMemory:
@@ -351,7 +355,7 @@ def model_memory(
     head_draft = by_name["output.weight"].nbytes + (
         (1536 * MIB if "fc.weight" in shapes else 2048 * MIB) if shapes else 0
     )
-    groups = plan_groups(cards, card_vram, layers, head_draft, widths)
+    groups = plan_groups(cards, card_vram, layers, head_draft, widths, devices=devices)
     last = groups[-1]
     vocab_bytes = 0
     if isinstance(shapes, DflashTensors) and shapes.ids:
@@ -387,10 +391,12 @@ def model_memory(
 
     checkpoint_bytes = kinds.count(LayerKind.DELTANET) * gdn_state + sum(g.w * history(g) for g in groups)
 
-    def staged(layer: int, w: int) -> int:
+    def staged(layer: int, w: int, channels: int = 0) -> int:
         # Prompt staging aligns gate, up and down separately on every rank.
         def aligned(matrix: str) -> int:
-            size = by_name[f"blk.{layer}.ffn_{matrix}_exps.weight"].nbytes // count // w
+            size = (
+                by_name[f"blk.{layer}.ffn_{matrix}_exps.weight"].nbytes // count * (channels or hidden // w) // hidden
+            )
             return -(-size // STAGE_ALIGN) * STAGE_ALIGN
 
         return 2 * aligned("gate") + aligned("down")
@@ -414,6 +420,61 @@ def model_memory(
     ]
     fixed = [CORE_RESERVE + working[grp.w] + extra for grp in groups]
 
+    # The prompt products take tiles of 64 rows. Every down projection must also
+    # start on a quantization block, including the shared branch.
+    def tile(grp: Group) -> int:
+        return lcm(
+            64,
+            *(
+                gguf.GGML_QUANT_SIZES[gguf.GGMLQuantizationType(by_name[f"blk.{i}.ffn_down_{kind}.weight"].ggml_type)][
+                    0
+                ]
+                for i in range(grp.l0, grp.l1)
+                for kind in ("exps", "shexp")
+            ),
+        )
+
+    keys_total = _int(table, f"{arch}.ssm.group_count")
+    ranks = rank_widths(
+        groups,
+        () if equal else card_vram,
+        [weights[g.g] + fixed[g.g] + (draft_bytes if g == last else 0) for g in groups],
+        hidden,
+        [tile(g) if g.w == 2 and card_vram and card_vram[g.devs[0]] != card_vram[g.devs[1]] else 64 for g in groups],
+        keys=keys_total,
+        key_tile=2,
+        vocab=table.vocab,
+    )
+    rank_slots: tuple[tuple[int, ...], ...] = ()
+    adjusted: list[int] = [weights[g.g] for g in by_card]
+    if ranks:
+        grouped = True
+        by_card = group_of_card(groups, cards)
+        rank_slots = tuple(
+            tuple(staged(i, g.w, ranks[d].ff) for d in g.devs) for g in groups for i in range(g.l0, g.l1)
+        )
+        adjusted = []
+        for d, g in enumerate(by_card):
+            ff = ranks[d].ff or hidden // g.w
+            kh = ranks[d].keys or keys_total // g.w
+            size = weights[g.g]
+            for tensor in table.tensors:
+                if not holds(g, tensor):
+                    continue
+                suffix = tensor.name.split(".", 2)[-1]
+                whole = bytes_per_card(tensor, 1, split_of)
+                if tensor.name == "output.weight" and ranks[d].vocab:
+                    size += whole * ranks[d].vocab // table.vocab - whole // g.w
+                elif suffix in {"ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"}:
+                    size += whole * ff // hidden - whole // g.w
+                elif (
+                    tensor.layer >= 0
+                    and kinds[tensor.layer] == LayerKind.DELTANET
+                    and (suffix.startswith("attn_") or (suffix.startswith("ssm_") and suffix != "ssm_norm.weight"))
+                ):
+                    size += whole * kh // keys_total - whole // g.w
+            adjusted.append(size)
+
     def working_bytes(o: PlanOptions, pool: int, grp: Group = last) -> int:
         rows = min(PROMPT_CHUNK if o.prompt_chunk is None else o.prompt_chunk, o.context // 64 * 64)
         by_context = (rows + fp16_kv) * o.context // grp.w
@@ -424,7 +485,16 @@ def model_memory(
         return by_context + by_pool + drafter - planned
 
     def card_working_of(o: PlanOptions, pool: int) -> tuple[int, ...]:
-        return tuple(working_bytes(o, pool, grp) for grp in by_card)
+        sizes = [working_bytes(o, pool, grp) for grp in by_card]
+        if ranks:
+            rows = min(PROMPT_CHUNK if o.prompt_chunk is None else o.prompt_chunk, o.context // 64 * 64)
+            # Upper bound on additional prompt scratch for the larger recurrent and expert slices.
+            for d, rank in enumerate(ranks):
+                sizes[d] += rows * (
+                    max(0, rank.ff - hidden // 2) * (2 * used + 10)
+                    + max(0, rank.keys - keys_total // 2) * _int(table, f"{arch}.ssm.state_size") * 64
+                ) + 16 * 4 * max(0, rank.vocab - table.vocab // 2)
+        return tuple(sizes)
 
     kv = [attn[grp.g] * _q8(kv_values) // grp.w for grp in groups]
 
@@ -436,13 +506,19 @@ def model_memory(
 
     def card_reserve_of(o: PlanOptions) -> tuple[int, ...]:
         cells = min(o.context, numbers.RESIDENT_CELLS)
-        return tuple(kv[grp.g] * cells + keys[grp.g] * o.context + states[grp.g] for grp in by_card)
+        out = [kv[g.g] * cells + keys[g.g] * o.context + states[g.g] for g in by_card]
+        if ranks:
+            for d, g in enumerate(by_card):
+                if ranks[d].keys:
+                    recurrent = kinds[g.l0 : g.l1].count(LayerKind.DELTANET) * gdn_state
+                    out[d] += recurrent * ranks[d].keys // keys_total - recurrent // g.w
+        return tuple(out)
 
     files = [t for t in table.tensors if split_of(t.name) is SplitKind.FILE]
     return ModelMemory(
         cards=cards,
         staging_per_uncached=STAGED_LAYERS * max(slots),
-        weights_per_card=max(weights),
+        weights_per_card=max(adjusted or weights),
         draft_per_card=draft_bytes,
         working_per_card=max(fixed),
         banks=banks,
@@ -467,17 +543,23 @@ def model_memory(
         trained_context=table.context_length,
         ngram_bytes=sum(t.nbytes for t in files),
         ngram_row_bytes=next((t.nbytes // t.shape[-1] for t in files if t.shape), 0),
-        cache_slot_bytes=slots,
+        cache_slot_bytes=() if ranks else slots,
+        ranks=ranks,
+        rank_slot_bytes=rank_slots,
         working_of=None if grouped else working_bytes,
         card_kv_cell=tuple(kv[grp.g] for grp in by_card),
-        card_weights=tuple(weights[grp.g] for grp in by_card),
+        card_weights=tuple(adjusted),
         groups=tuple(grp.devs for grp in groups) if grouped else (),
         group_layers=tuple((grp.l0, grp.l1) for grp in groups) if grouped else (),
         card_draft=tuple(draft_bytes if grp is last else 0 for grp in by_card),
         card_working=tuple(fixed[grp.g] for grp in by_card),
         card_working_of=card_working_of if grouped else None,
         card_reserve_of=card_reserve_of if grouped else None,
-        card_staging_per_uncached=tuple(STAGED_LAYERS * max(slots[grp.l0 : grp.l1]) for grp in by_card),
+        card_staging_per_uncached=tuple(
+            STAGED_LAYERS
+            * (max(row[g.devs.index(d)] for row in rank_slots[g.l0 : g.l1]) if ranks else max(slots[g.l0 : g.l1]))
+            for d, g in enumerate(by_card)
+        ),
         page_classes=page_classes_of(groups) if grouped else 0,
     )
 

@@ -51,7 +51,7 @@ namespace engine::ze {
 
 bool queue_stuck() { return stuck; }
 void mark_stuck() { stuck = true; }
-Runtime::Runtime(uint32_t n, std::function<uint32_t(uint32_t)>) : cards_(n) {}
+Runtime::Runtime(uint32_t n, std::function<uint32_t(uint32_t)>, const std::vector<std::string> &) : cards_(n) {}
 Runtime::~Runtime() { EXPECT(regions.empty(), "leaked mixer storage"); }
 void *Runtime::alloc_device(uint32_t c, size_t bytes, size_t) { return allocate(int(c), bytes); }
 void *Runtime::alloc_host(size_t bytes, size_t) { return allocate(-1, bytes); }
@@ -142,7 +142,7 @@ namespace engine::nemochonk {
 
 // Supply only the schedule and weight names looked up while recording.
 Residency::Residency(ze::Runtime &rt, const Weights &, const std::vector<LayerPlan> &, std::span<const SplitTensor>,
-                     bool, bool, std::shared_ptr<ExpertArena>, shared::BankRows rows)
+                     bool, bool, std::shared_ptr<ExpertArena>, shared::BankRows rows, uint32_t)
     : banks(rows), host_(std::make_shared<ExpertArena>(0)), pool_(host_->pool), arena_(host_->pieces),
       storage_({}, 1, 1, 4096, nullptr, 1) {
   static uint8_t data[GDP::V * sizeof(uint16_t)];

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from engine.api.interface import OpenConfig
-from engine.memory_plan import MemoryPlan, PlanOptions
+from engine.memory_plan import MemoryPlan, ModelMemory, PlanOptions
 from engine.models.qwen4exp.memory import model_memory
 from engine.models.qwen4exp.split import split_of
 from engine.models.qwen4exp.tensors import TensorTable, from_tsv
@@ -53,11 +53,19 @@ def memory_plan(
         shapes, mtp_expert_bytes = read_draft_shapes(draft, model, table_cache)
     else:
         shapes, mtp_expert_bytes = ({} if served else None), None
-    return plan_with_vision(
-        model_memory(table, options.cards, shapes, card_vram=options.group_vram, mtp_expert_bytes=mtp_expert_bytes),
-        options,
-        table,
-    )
+
+    def size(o: PlanOptions) -> ModelMemory:
+        return model_memory(
+            table,
+            o.cards,
+            shapes,
+            card_vram=o.group_vram,
+            devices=o.devices,
+            equal=o.equal,
+            mtp_expert_bytes=mtp_expert_bytes,
+        )
+
+    return plan_with_vision(size(options), options, table, size)
 
 
 @lru_cache(maxsize=4)

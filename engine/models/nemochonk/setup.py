@@ -10,11 +10,11 @@ import protocol
 from engine.api.abi import MAX_CARDS
 from engine.api.interface import PAGE_CELLS, OpenConfig, Tensor
 from engine.gguf_files import first_shard
-from engine.memory_plan import GIB, MemoryPlan, PlanError, PlanOptions
+from engine.memory_plan import GIB, MemoryPlan, ModelMemory, PlanError, PlanOptions, choose_split
 from engine.models import effective_cpu_workers
 from engine.models.nemochonk.draft import dflash_memory
 from engine.models.nemochonk.gguf import gguf_draft
-from engine.models.nemochonk.memory import MAX_CONTEXT, memory_plan, model_memory
+from engine.models.nemochonk.memory import MAX_CONTEXT, compact_sizes, memory_plan, model_memory
 from engine.models.nemochonk.placement import routing_profile
 from engine.models.nemochonk.split import split_of
 from engine.models.nemochonk.tensors import LAYER_PATTERN, read_table, same_checkpoint
@@ -137,7 +137,9 @@ def open_config(
         if draft is not None and not (indexed and same_checkpoint(model, draft)):
             if draft.is_dir() and classify_draft_dir(draft) not in (DraftKind.NONE, DraftKind.MTP):
                 require_dflash_or_mtp(draft)
-                dflash = dflash_memory(draft, configured_group_widths(options.cards)[-1])
+                dflash = dflash_memory(
+                    draft, (len(options.devices[-1]) if options.devices else configured_group_widths(options.cards)[-1])
+                )
             elif indexed:
                 raise PlanError("Nano MTP requires the same checkpoint for target and draft")
             elif draft.is_dir():
@@ -147,7 +149,16 @@ def open_config(
         pattern = table.params["hybrid_layer_pattern"]
         if dflash and (table.params["vocab_size"] != 262_144 or pattern != LAYER_PATTERN):
             raise PlanError("Nano DFlash requires its trained layer schedule and vocabulary")
-        memory = model_memory(table, options.cards, dflash=dflash, card_vram=options.group_vram)
+        dense, sizes = compact_sizes(table)
+
+        def resize(o: PlanOptions) -> ModelMemory:
+            width = len(o.devices[-1]) if o.devices else configured_group_widths(o.cards)[-1]
+            df = dflash.resize(width) if dflash and dflash.resize else dflash
+            return model_memory(
+                dense, o.cards, dflash=df, card_vram=o.group_vram, expert_sizes=sizes, devices=o.devices, equal=o.equal
+            )
+
+        memory = resize(options)
         tensors = tuple(
             Tensor(t.name, _TYPE[t.dtype], t.shard, t.offset, t.nbytes, t.shape, split_of(t.name, pattern), t.layer)
             for t in table.tensors
@@ -157,10 +168,14 @@ def open_config(
         raise PlanError(f"{model}: {exc}") from exc
     if options.context == 0:
         options = replace(options, context=memory.trained_context)
-    if options.vision:
-        # Estimate: the BF16 inventory plus the largest prompt and image buffers, including the ordinary page fallback.
-        options = replace(options, host_working=options.host_working + 4 * GIB)
-    mp = memory_plan(memory, options, prompt_chunk=_prompt_chunk)
+
+    def measure(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
+        if o.vision:
+            # Estimate: BF16 inventory, prompt, image buffers and ordinary page fallback.
+            o = replace(o, host_working=o.host_working + 4 * GIB)
+        return memory_plan(m, o, prompt_chunk=_prompt_chunk)
+
+    mp = choose_split(memory, options, resize, measure)
     limit = mp.ordinary_host_limit if options.hugetlb_pool is not None else None
     selected = draft
     if draft and mtp:
@@ -180,4 +195,8 @@ def open_config(
         routing_profile=routing_profile(mp, table),
         vision_budget=4 * GIB if options.vision else 0,
     )
-    return replace(config, image_layout=protocol.ROW_IMAGE_LAYOUT), mp
+
+    def replan(o: PlanOptions) -> MemoryPlan:
+        return choose_split(resize(o), o, resize, measure)
+
+    return replace(config, image_layout=protocol.ROW_IMAGE_LAYOUT), replace(mp, replan=replan)

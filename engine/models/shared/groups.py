@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from engine.api.abi import MAX_CARDS
+from engine.api.interface import Rank
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,32 +50,31 @@ def configured_group_widths(cards: int) -> tuple[int, ...]:
     return parse_group_widths(os.environ.get("ENGINE_GROUPS", ""), cards) or default_group_widths(cards)
 
 
-def _best_pairs(cards: int, need: int, mem: Sequence[int]) -> list[tuple[int, int]]:
-    """Exact search for `need` disjoint pairs minimizing total within-pair VRAM difference."""
-    best_imb: int | None = None
+def best_pairs(cards: int, need: int, cost: Callable[[int, int], tuple[int, int, int, int]]) -> list[tuple[int, int]]:
+    """Minimize summed edge costs lexicographically over need disjoint pairs. First tie wins."""
+    best_cost: tuple[int, ...] | None = None
     best: list[tuple[int, int]] = []
     cur: list[tuple[int, int]] = []
 
-    def search(free: tuple[int, ...], imbalance: int) -> None:
-        nonlocal best_imb, best
-        if best_imb is not None and imbalance >= best_imb:
-            return
+    def search(free: tuple[int, ...]) -> None:
+        nonlocal best_cost, best
         remaining = need - len(cur)
         if not remaining:
-            best_imb, best = imbalance, cur.copy()
+            value = tuple(sum(parts) for parts in zip(*(cost(a, b) for a, b in cur), strict=True))
+            if best_cost is None or value < best_cost:
+                best_cost, best = value, cur.copy()
             return
         if len(free) < 2 * remaining:
             return
-        # Pair the lowest free card before leaving it single. The first tie wins.
         a, rest = free[0], free[1:]
         for i, b in enumerate(rest):
             cur.append((a, b))
-            search(rest[:i] + rest[i + 1 :], imbalance + abs(mem[a] - mem[b]))
+            search(rest[:i] + rest[i + 1 :])
             cur.pop()
         if len(free) > 2 * remaining:
-            search(rest, imbalance)
+            search(rest)
 
-    search(tuple(range(cards)), 0)
+    search(tuple(range(cards)))
     return best
 
 
@@ -84,16 +84,22 @@ def plan_groups(
     nlayers: int,
     head_draft_bytes: int = 0,
     widths: Sequence[int] = (),
+    *,
+    devices: tuple[tuple[int, ...], ...] = (),
 ) -> tuple[Group, ...]:
-    """Partition nlayers by the minimum VRAM (bytes) per rank times each group width.
+    """Partition nlayers by the sum of the cards' memory budgets in each group.
 
     vram has cards entries or is empty for equal cards. Deduct head_draft_bytes from the final group.
-    widths overrides ENGINE_GROUPS. With neither, use pairs then a single. Raise ValueError for bad
-    widths, cards outside 1..MAX_CARDS or fewer layers than groups.
+    devices pins ordered groups of indices. Otherwise widths overrides ENGINE_GROUPS, defaulting to pairs then a single.
+    Raise ValueError for bad widths, cards outside 1..MAX_CARDS or fewer layers than groups.
     """
     if not 1 <= cards <= MAX_CARDS:
         raise ValueError(f"plan_groups: card count {cards} out of range 1..{MAX_CARDS}")
-    ws = tuple(widths) or configured_group_widths(cards)
+    if devices and (
+        sorted(i for g in devices for i in g) != list(range(cards)) or any(tuple(sorted(g)) != g for g in devices)
+    ):
+        raise ValueError("groups must partition the selected devices in rank order")
+    ws = tuple(map(len, devices)) or tuple(widths) or configured_group_widths(cards)
     if any(w not in (1, 2) for w in ws):
         raise ValueError("plan_groups: group width must be 1 or 2")
     if sum(ws) != cards:
@@ -104,14 +110,17 @@ def plan_groups(
     have_mem = len(vram) >= cards and all(vram[i] > 0 for i in range(cards))
     mem = [vram[i] for i in range(cards)] if have_mem else [1] * cards
 
-    pairs = _best_pairs(cards, ws.count(2), mem)
-    used = {d for pair in pairs for d in pair}
-    singles = ((i,) for i in range(cards) if i not in used)
-    paired = iter(pairs)
-    devs_by_g = [next(paired) if w == 2 else next(singles) for w in ws]
+    if devices:
+        devs_by_g = list(devices)
+    else:
+        pairs = best_pairs(cards, ws.count(2), lambda a, b: (0, abs(mem[a] - mem[b]), 0, 0))
+        used = {d for pair in pairs for d in pair}
+        singles = ((i,) for i in range(cards) if i not in used)
+        paired = iter(pairs)
+        devs_by_g = [next(paired) if w == 2 else next(singles) for w in ws]
 
     ng = len(ws)
-    weights = [len(devs) * min(mem[d] for d in devs) for devs in devs_by_g]
+    weights = [sum(mem[d] for d in devs) for devs in devs_by_g]
     if have_mem and head_draft_bytes > 0 and ng > 1:
         last = weights[-1]
         weights[-1] = last - head_draft_bytes if last > head_draft_bytes else max(1, last // 4)
@@ -156,3 +165,62 @@ def group_of_card(groups: tuple[Group, ...], cards: int) -> list[Group]:
         for d in grp.devs:
             by_dev[d] = grp
     return [grp for grp in by_dev if grp is not None]
+
+
+def split_width(total: int, tile: int, a: int, b: int) -> int:
+    """First rank's share of total elements in whole tiles given a and b usable bytes.
+
+    Minimize the larger share of either budget. Prefer less skew on a tie. Both ranks must
+    be nonempty. Raise ValueError if no aligned pair exists or a budget is not positive.
+    """
+    if tile <= 0 or total < 2 * tile or total % tile or min(a, b) <= 0:
+        raise ValueError(f"cannot split {total} elements into two nonempty ranks aligned to {tile}")
+    # Compute in the larger rank's orientation so reversing the devices reverses the cut.
+    if a < b:
+        return total - split_width(total, tile, b, a)
+    n = total // tile
+    low = max(1, min(n - 1, n * a // (a + b)))
+    counts = {low, min(n - 1, low + 1)}
+    return tile * min(counts, key=lambda k: (max(k * b, (n - k) * a), abs(2 * k - n), -k))
+
+
+def rank_widths(
+    groups: Sequence[Group],
+    vram: Sequence[int],
+    fixed: Sequence[int],
+    hidden: int,
+    alignment: Sequence[int],
+    *,
+    min_hidden: int = 0,
+    keys: int = 0,
+    key_tile: int = 1,
+    vocab: int = 0,
+) -> tuple[Rank, ...]:
+    """Plan local tensor widths in physical card order. vram gives per-device limits in bytes;
+    fixed gives each group's estimated fixed bytes per rank. alignment is the joint expert tile
+    per group. min_hidden bounds a local activation buffer. keys and vocab are optional global dimensions.
+    Return () for symmetric planning.
+    """
+    if not vram or os.environ.get("ENGINE_EQUAL_SPLIT") == "1":
+        return ()
+    ranks = [Rank(limit=v) for v in vram]
+    asymmetric = False
+    for g in groups:
+        if g.w != 2:
+            continue
+        i, j = g.devs
+        if vram[i] == vram[j]:
+            continue
+        a, b = (max(1, vram[d] - fixed[g.g]) for d in g.devs)
+        ff = split_width(hidden, alignment[g.g], a, b)
+        if min_hidden:
+            if min_hidden % alignment[g.g] or 2 * min_hidden > hidden:
+                raise ValueError("minimum local expert width is infeasible")
+            ff = min(hidden - min_hidden, max(min_hidden, ff))
+        kh = split_width(keys, key_tile, a, b) if keys else 0
+        head = vocab if g == groups[-1] else 0
+        rows = split_width(head, 256, a, b) if head and head % 256 == 0 and head >= 512 else head // 2
+        ranks[i] = Rank("", vram[i], ff, kh, rows)
+        ranks[j] = Rank("", vram[j], hidden - ff, keys - kh, head - rows)
+        asymmetric |= (2 * ff, 2 * kh, 2 * rows) != (hidden, keys, head)
+    return tuple(ranks) if asymmetric else ()

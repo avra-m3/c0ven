@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -55,15 +56,15 @@ void check(const GgufModel &f) {
 
 }  // namespace
 
-VisionPlan::VisionPlan(const std::string &path, Pixtral &t) {
+VisionPlan::VisionPlan(const std::string &path, Pixtral &t, bool resident) {
   Safetensors files;
   std::optional<GgufModel> projector;
-  if (safetensors_path(path)) {
+  if (!resident && safetensors_path(path)) {
     const SafetensorsSource source(path);
     check(source.params);
     files = source.read();
     paths = files.paths;
-  } else {
+  } else if (!resident) {
     projector.emplace(path);
     check(*projector);
     paths = projector->files();
@@ -80,7 +81,7 @@ VisionPlan::VisionPlan(const std::string &path, Pixtral &t) {
         throw std::invalid_argument("unsupported Nano projector type or shape: " + v.name);
       w.storage = v.type;
       w.data = {v.shard, v.offset, v.bytes};
-    } else {
+    } else if (!resident) {
       const auto it = files.tensors.find(name + ".weight");
       if (it == files.tensors.end() || it->second.dtype != "BF16" || it->second.shape != dims)
         throw std::invalid_argument("expected Nano vision BF16 tensor with published shape: " + name);
@@ -118,11 +119,12 @@ VisionPlan::VisionPlan(const std::string &path, Pixtral &t) {
   bind(t.out, "vision_language_adapter.w_out", "mm.2", {e, e});
 }
 
-Vision::Vision(ze::Runtime &rt, ze::Library &lib, HostPool &pool, const Options &opt, [[maybe_unused]] uint64_t slot_bytes)
+Vision::Vision(ze::Runtime &rt, ze::Library &lib, HostPool &pool, const Options &opt,
+               [[maybe_unused]] uint64_t slot_bytes, const Vision *old)
     : workers_(opt.cpu_threads ? opt.cpu_threads - 1 : 0), images_(opt.slots) {
-  const VisionPlan plan(opt.vision_path, tower_);
+  const VisionPlan plan(opt.vision_path, tower_, old != nullptr);
   uint64_t largest = 0;
-  for (const auto &entry : plan.tensors) {
+  if (!old) for (const auto &entry : plan.tensors) {
     const auto &s = entry.second.data;
     largest = std::max(largest, DirectReader::span(s.offset, s.bytes));
   }
@@ -141,15 +143,24 @@ Vision::Vision(ze::Runtime &rt, ze::Library &lib, HostPool &pool, const Options 
   }
   if (!dst) dst = shared::vision_slab(pool, budget, plan.bytes);
   if (!dst) {
+    rt.charge_host(plan.bytes);
     fallback_ = aligned_buffer(plan.bytes);
     dst = fallback_.get();
   }
-  DirectReader reader(plan.paths);
-  auto bounce = aligned_buffer(largest);
+  std::optional<DirectReader> reader;
+  if (old) {
+    images_ = old->images_;
+    std::memcpy(dst, old->tower_.conv, plan.bytes);
+  } else {
+    reader.emplace(plan.paths);
+  }
+  auto bounce = old ? AlignedBuffer{} : aligned_buffer(largest);
   for (const auto &[address, weight] : plan.tensors) {
     const auto &s = weight.data;
-    const auto *src = reader.read(s.shard, s.offset, s.bytes, bounce.get());
-    restore_trunk(weight, {src, s.bytes}, {dst, weight.plane_bytes()});
+    if (!old) {
+      const auto *src = reader->read(s.shard, s.offset, s.bytes, bounce.get());
+      restore_trunk(weight, {src, s.bytes}, {dst, weight.plane_bytes()});
+    }
     *address = reinterpret_cast<const ggml_bf16_t *>(dst);
     dst += weight.plane_bytes();
   }

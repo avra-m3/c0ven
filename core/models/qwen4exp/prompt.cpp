@@ -186,11 +186,11 @@ void Model::record_prompt(ze::List &L, Card &card, uint32_t T, uint32_t runs) {
       const auto gu = kernel_layout::select_qgemm_gate_up(lib_->arch(dev), Ly.gu_type, ff, E, true, lib_->spirv(dev),
                                                           lib_->has_module(dev, gm + "_file_wide"));
       L.launch(kernel(dev, gu.module, "moe_gate_up_t"),
-               {stage, hl.stg_bytes, P.tiles_s, P.ntiles_s, ff, gbpr, hl.stg_up_off, P.xg, E, E, P.hg, hsig, card.grids},
+               {stage, Ly.slot_bytes, P.tiles_s, P.ntiles_s, ff, gbpr, Ly.up_off, P.xg, E, E, P.hg, hsig, card.grids},
                ff / gu.wg, mt, 1, gu.wg);
       const bool part = hl.down_parts > 1;
-      uint32_t dbpr = (part ? ff : shape_.ff) / dqk, b0 = part ? 0 : c * ff / dqk;
-      L.launch(kernel(dev, dm + "_file", "moe_down_t"), {stage, hl.stg_bytes, hl.stg_down_off, P.tiles_s, P.ntiles_s,
+      uint32_t dbpr = (part ? ff : shape_.ff) / dqk, b0 = part ? 0 : card.ff0 / dqk;
+      L.launch(kernel(dev, dm + "_file", "moe_down_t"), {stage, Ly.slot_bytes, Ly.down_off, P.tiles_s, P.ntiles_s,
                                                          E, dbpr, b0, P.hg, ff, P.yg, card.grids}, E / 64, mt, 1, 64);
     }
     if (P.stage_slot) L.signal((*pevents_)[pev(kFree, l, c)]);

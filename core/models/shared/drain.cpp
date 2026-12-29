@@ -1,0 +1,342 @@
+#include "models/shared/drain.h"
+
+#include <algorithm>
+#include <cstring>
+#include <stdexcept>
+
+namespace engine::shared {
+
+Recycle recycle(std::span<const uint8_t> reserved, uint32_t wanted, uint32_t huge) {
+  huge = std::min(huge, wanted);
+  uint32_t ordinary = wanted - huge;
+  std::vector<uint32_t> keep;
+  for (uint32_t i = 0; i < reserved.size(); ++i) {
+    auto &left = reserved[i] ? huge : ordinary;
+    if (!left) continue;
+    --left;
+    keep.push_back(i);
+  }
+  // Interleave growth with the old pieces. Consuming the whole old arena first
+  // would overwrite later banks before their weights had been read.
+  Recycle plan{std::vector<uint32_t>(wanted, Recycle::fresh), huge};
+  for (size_t i = 0; i < keep.size(); ++i) plan.pieces[(i + 1) * wanted / keep.size() - 1] = keep[i];
+  return plan;
+}
+
+void Drain::remember(uint32_t bank, uint8_t *address, size_t bytes) {
+  if (!address || !bytes) throw std::invalid_argument("missing resident expert");
+  auto [it, ok] = slots_.emplace(reinterpret_cast<uintptr_t>(address), Slot{bank, address, bytes, {}});
+  if (!ok) throw std::logic_error("duplicate resident slot");
+  inputs_[bank].push_back(&it->second);
+}
+
+void Drain::protect(uint32_t writer, uint8_t *address, size_t bytes) {
+  const auto begin = reinterpret_cast<uintptr_t>(address);
+  auto it = slots_.upper_bound(begin);
+  if (it != slots_.begin()) --it;
+  for (; it != slots_.end() && it->first < begin + bytes; ++it) {
+    auto &s = it->second;
+    if (s.dirty || it->first + s.bytes <= begin) continue;
+    // Banks publish in ascending order. On rollback both the reader and the
+    // last overlapping output must have retired before this address is safe.
+    behind_[std::min(s.bank, writer)].push_back(&s);
+    if (!s.moved || s.keep) {
+      host(s.bytes);
+      s.image = std::make_unique_for_overwrite<uint8_t[]>(s.bytes);
+      std::memcpy(s.image.get(), s.base, s.bytes);
+    }
+    // If this input was retired before its first overwrite, all writers
+    // of the address will have been undone when its inverse runs.
+    s.direct = s.moved && !s.keep;
+    s.dirty = true;
+  }
+}
+
+uint8_t *Drain::read(uint8_t *address) const {
+  const auto it = slots_.find(reinterpret_cast<uintptr_t>(address));
+  if (it == slots_.end() || !it->second.dirty) return address;
+  if (!it->second.image) throw std::logic_error("retired expert slot");
+  return it->second.image.get();
+}
+
+void Drain::preserve(uint8_t *address) {
+  slots_.at(reinterpret_cast<uintptr_t>(address)).keep = true;
+}
+
+uint8_t *Drain::recover(uint8_t *address) const {
+  const auto &s = slots_.at(reinterpret_cast<uintptr_t>(address));
+  return s.direct ? s.base : s.rebuild ? s.image.get() : nullptr;
+}
+
+void Drain::discard(Slot &s) {
+  if (!s.image) return;
+  s.image.reset();
+  used_ -= s.bytes;
+}
+
+void Drain::write_back(Slot &s) {
+  if (!s.dirty) return;
+  if (!s.direct) {
+    if (!s.image) throw std::logic_error("missing spill recovery data");
+    std::memcpy(s.base, s.image.get(), s.bytes);
+  }
+  s.dirty = false;
+  discard(s);
+}
+
+Drain::Drain(uint64_t workspace) : workspace_(workspace) {
+  host(Transfer::staging);
+}
+
+size_t Drain::Card::used() const {
+  return (old ? old->device_bytes(from) : 0) + (next ? next->device_bytes(to) : 0);
+}
+
+uint64_t Drain::Card::ceiling() const {
+  const uint64_t total = std::max(limit, previous);
+  return total > reserve ? total - reserve : 0;
+}
+
+ze::List &Drain::reader(ze::Runtime &rt, uint32_t card) {
+  return *readers_.emplace_back(std::make_unique<ze::List>(rt, card, ze::List::immediate));
+}
+
+void Drain::source(ze::Runtime &rt, uint32_t card, ze::List &up, uint64_t limit) {
+  Card &c = cards_[rt.cards().at(card).pci];
+  c.old = &rt;
+  c.from = card;
+  c.previous = limit;
+  c.peak = c.used();
+  const auto b = rt.binding(card);
+  if (b.backed)
+    c.frames.push_back({&rt, &up, fixed, rt.extents(b.base, b.backed), {}, b.backed, 0, {}});
+}
+
+void Drain::range(ze::Runtime &rt, uint32_t card, ze::List &up, Bank &region, uint64_t block, uint32_t id) {
+  const uint64_t n = region.fixed + block * region.blocks.size();
+  if (!n) return;
+  auto &c = cards_.at(rt.cards().at(card).pci);
+  auto &frame = c.frames.emplace_back(&rt, &up, id, rt.extents(region.va, n), region.blocks, n, 0, nullptr);
+  if (id != fixed) banks_[id].push_back(&frame);
+}
+
+void Drain::spare(ze::Runtime &rt, uint32_t card, Block &block, uint64_t bytes) {
+  auto &c = cards_.at(rt.cards().at(card).pci);
+  c.frames.push_back({&rt, nullptr, fixed, {{nullptr, card, bytes, block}}, {&block, 1}, 0, 0, {}});
+}
+
+void Drain::scratch(ze::Runtime &rt, uint32_t card, std::function<void()> release, std::function<void()> rebind) {
+  auto &c = cards_.at(rt.cards()[card].pci);
+  c.release = std::move(release);
+  c.rebind = std::move(rebind);
+}
+
+void Drain::track(ze::Runtime &rt, uint32_t card, uint64_t limit, uint64_t reserve) {
+  auto &c = cards_[rt.cards().at(card).pci];
+  c.next = &rt;
+  c.to = card;
+  c.limit = limit;
+  c.reserve = reserve;
+  rt.budget(this);
+}
+
+void Drain::host(size_t bytes) {
+  if (bytes > workspace_ - used_ - reserved_) throw std::invalid_argument("insufficient RAM for live placement peak");
+  used_ += bytes;
+  peak_ = std::max(peak_, used_);
+}
+
+void Drain::device(ze::Runtime &rt, uint32_t card, size_t bytes) {
+  const auto &pci = rt.cards().at(card).pci;
+  Card &c = cards_.at(pci);
+  if (c.next != &rt || bytes + rt.device_bytes(card) > c.limit)
+    throw std::invalid_argument("device allocation exceeds target budget on " + pci);
+  while (c.used() + bytes > c.ceiling()) {
+    if (c.release) {
+      auto release = std::exchange(c.release, {});
+      release();
+      continue;
+    }
+    if (c.head == c.frames.size())
+      throw std::invalid_argument("insufficient overlapping VRAM on " + pci + " (" +
+                                  std::to_string(c.used() + bytes) + " bytes needed)");
+    park(c.frames[c.head++]);
+  }
+  c.peak = std::max(c.peak, uint64_t(c.used() + bytes));
+}
+
+void Drain::image(Frame &f) {
+  if (!f.bytes || f.data) return;
+  host(f.bytes);
+  f.data = std::make_unique_for_overwrite<uint8_t[]>(f.bytes);
+  transfer.parked_.emplace(reinterpret_cast<uintptr_t>(f.parts.front().va), std::span(f.data.get(), f.bytes));
+}
+
+void Drain::discard(Frame &f) {
+  if (!f.data) return;
+  transfer.parked_.erase(reinterpret_cast<uintptr_t>(f.parts.front().va));
+  f.data.reset();
+  used_ -= f.bytes;
+}
+
+void Drain::park(Frame &f) {
+  // A completed bank can be reconstructed directly from the destination on rollback.
+  if (f.bytes && (f.id == fixed || !banks_.contains(f.id) ||
+                  std::none_of(history_.begin(), history_.end(), [&](const Undo &u) {
+                    return u.id == f.id && u.inverse;
+                  }))) {
+    image(f);
+    Transfer{}.copy({nullptr, f.data.get()}, {f.up, f.parts.front().va}, f.bytes);
+  } else if (f.bytes) {
+    f.owed = true;
+    reserve_undo(0);
+  }
+  for (auto &p : f.parts) {
+    f.rt->retire(p);
+    ++f.retired;
+  }
+}
+
+void Drain::replacement(uint32_t id, const ze::Runtime &rt, uint32_t card, const Bank &region, uint64_t block) {
+  backing_[id].emplace_back(rt.cards().at(card).pci, region.fixed + block * region.blocks.size());
+}
+
+// Dry-run the inverse before giving up a recovery image. Count only memory a completed
+// destination bank will certainly yield on the same PCI device, never speculative frees.
+void Drain::reserve_undo(uint64_t credit) {
+  struct Returned {
+    uint64_t free = 0;
+    std::deque<Frame *> waiting;
+  };
+  std::map<std::string, Returned> cards;
+  std::map<uint32_t, std::vector<Frame *>> schedule;
+  uint64_t pending = 0, peak = 0;
+  for (auto it = history_.rbegin(); it != history_.rend(); ++it) {
+    for (auto *f : banks_[it->id]) {
+      if (!f->owed) continue;
+      cards[f->rt->cards()[f->parts[0].dev].pci].waiting.push_back(f);
+      pending += f->bytes;
+    }
+    for (auto *s : inputs_[it->id])
+      if (s->owed) pending += s->bytes;
+    peak = std::max(peak, pending);
+    for (auto *s : behind_[it->id])
+      if (s->owed) pending -= s->bytes;
+    for (const auto &[pci, bytes] : backing_[it->id]) {
+      auto &c = cards[pci];
+      c.free += bytes;
+      while (!c.waiting.empty() && c.waiting.front()->bytes <= c.free) {
+        auto *f = c.waiting.front();
+        c.waiting.pop_front();
+        c.free -= f->bytes;
+        pending -= f->bytes;
+        schedule[it->id].push_back(f);
+      }
+    }
+  }
+  if (peak > workspace_ - (used_ - credit))
+    throw std::invalid_argument("insufficient RAM to restore the original placement");
+  returns_.swap(schedule);
+  reserved_ = peak;
+}
+
+void Drain::moved(uint32_t id, std::function<void()> inverse, std::function<void()> release) {
+  history_.push_back({id, std::move(inverse), std::move(release)});
+  if (history_.back().inverse) {
+    uint64_t credit = 0;
+    for (auto *f : banks_[id])
+      if ((f->owed = f->retired != 0)) credit += f->bytes;
+    for (auto *s : inputs_[id])
+      if ((s->owed = s->dirty && !s->keep)) credit += s->bytes;
+    reserve_undo(credit);
+    for (auto *f : banks_[id]) discard(*f);
+    for (auto *s : inputs_[id]) {
+      s->moved = true;
+      if (!s->keep) discard(*s);
+    }
+  }
+}
+
+Region Drain::restore_to(Region dest) const {
+  const auto pos = reinterpret_cast<uintptr_t>(dest.data);
+  auto it = transfer.parked_.upper_bound(pos);
+  if (it != transfer.parked_.begin()) {
+    --it;
+    const auto offset = pos - it->first;
+    if (offset < it->second.size()) return {nullptr, it->second.data() + offset};
+  }
+  return dest;
+}
+
+void Drain::drop(ze::Runtime &rt, const Bank &region, uint64_t block) {
+  for (const auto &part : rt.extents(region.va, region.fixed + block * region.blocks.size())) rt.retire(part);
+}
+
+void Drain::put_back(Frame &f) {
+  if (!f.retired) return;
+  const auto fixed_parts = f.parts.size() - f.handles.size();
+  for (size_t i = 0; i < f.retired; ++i) {
+    auto &p = f.parts[i];
+    f.rt->restore(p);
+    if (i >= fixed_parts) f.handles[i - fixed_parts] = p.handle;
+  }
+  if (f.bytes) {
+    if (!f.data) throw std::logic_error("missing bank recovery data");
+    Transfer{}.copy({f.up, f.parts.front().va}, {nullptr, f.data.get()}, f.bytes);
+  }
+  f.retired = 0;
+  discard(f);
+}
+
+void Drain::reverse() {
+  reserved_ = 0;
+  while (!history_.empty()) {
+    auto &u = history_.back();
+    bool restore = false;
+    for (auto *f : banks_[u.id]) {
+      if (!f->retired || f->data) continue;
+      image(*f);
+      restore = true;
+    }
+    for (auto *s : inputs_[u.id]) {
+      if (!s->dirty || s->image) continue;
+      if (!s->direct) {
+        host(s->bytes);
+        s->image = std::make_unique_for_overwrite<uint8_t[]>(s->bytes);
+        s->rebuild = true;
+      }
+      restore = true;
+    }
+    if (restore) u.inverse();
+    if (auto it = behind_.find(u.id); it != behind_.end())
+      for (auto *s : it->second) write_back(*s);
+    u.drop();
+    // Return each GPU its original cache as the reverse frontier passes it. Remaining
+    // images wait for destruction of the destination's non-cache allocations.
+    if (auto it = returns_.find(u.id); it != returns_.end())
+      for (auto *f : it->second) put_back(*f);
+    history_.pop_back();
+  }
+}
+
+void Drain::restore() {
+  for (auto &[address, s] : slots_) write_back(s);
+  // The old lists and host views have not moved. Only the backing handles can differ.
+  for (auto &[pci, c] : cards_)
+    for (auto &f : c.frames) put_back(f);
+  for (auto &[pci, c] : cards_)
+    if (!c.release && c.rebind) c.rebind();
+}
+
+void Drain::commit() {
+  for (auto &action : adoptions_) action();
+  for (auto &[pci, c] : cards_) {
+    if (c.next) c.next->budget(nullptr);
+    std::fprintf(stderr, "engine: placement %s peak device %llu B\n", pci.c_str(), (unsigned long long)c.peak);
+  }
+  std::fprintf(stderr, "engine: placement peak additional host %llu B\n", (unsigned long long)peak_);
+  history_.clear();
+  readers_.clear();
+}
+
+}  // namespace engine::shared

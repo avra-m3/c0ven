@@ -10,6 +10,7 @@
 #include "models/nemochonk/gdp.h"
 #include "models/shared/kv_share_vm.h"
 #include "models/shared/kv_stream.h"
+#include "models/shared/reshard.h"
 
 namespace engine::nemochonk {
 
@@ -39,6 +40,8 @@ class Mixers {
 
   // Clear GDP history and state. Page contents and mappings survive for prefix reuse.
   void reset(uint32_t slot = 0);
+  void migrate(shared::Transfer &copy, Mixers &source, std::span<const uint32_t> pages,
+               std::span<const uint32_t> positions);
   uint32_t kv_pages() const;
   uint32_t pages_per_slot() const;
   // Map n logical pages from first to physical IDs in the host array. On two cards parity must match.

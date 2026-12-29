@@ -9,6 +9,11 @@ Model::Model(const std::string &path, const Options &opt) : Runtime(path, opt) {
                     {.att_slots = Q_ATT_SLOTS, .chunked_gdn = true, .reuse_ple = false}});
 }
 
+Model::Model(Model &source, Migration &move) : Runtime(source, move) {
+  initialize(source, move, {read_shape, shape_mismatches, module, ENGINE_QWEN4EXP_ROUTING_PROFILE, kTap, packet<MissJob>,
+                    {.att_slots = Q_ATT_SLOTS, .chunked_gdn = true, .reuse_ple = false}});
+}
+
 std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, bool window, StepInput input) {
   return step_rows<MissJob, false>(rows, n, window, input);
 }

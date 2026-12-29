@@ -65,17 +65,17 @@ struct Experts::Scratch {
   }
 
   // The list consumes each host slice later, but can reuse the same device space in order.
-  Scratch(ze::Runtime &rt, ze::Library &library, uint32_t id, uint32_t rows, uint32_t parts)
+  Scratch(ze::Runtime &rt, ze::Library &library, uint32_t id, uint32_t rows, ExpertPartition parts)
       : lib(library), card(id), max_rows(rows), capacity(std::min(rows, chunk_rows) * ranks),
-        local_hidden(hidden / parts), slot_stride(slot_bytes / parts),
+        local_hidden(parts.width(id)), slot_stride(parts.bytes(id)),
         host(static_cast<uint8_t *>(rt.alloc_host(metadata(1) * rows * ranks)), Free{rt}),
         device(static_cast<uint8_t *>(rt.alloc_device(
             id, capacity * local_hidden * (sizeof(float) + sizeof(uint16_t)) + metadata(capacity))), Free{rt}) {}
 };
 
-Experts::Experts(ze::Runtime &rt, ze::Library &lib, uint32_t card, uint32_t max_rows, bool split) {
+Experts::Experts(ze::Runtime &rt, ze::Library &lib, uint32_t card, uint32_t max_rows, bool split, uint32_t cut) {
   if (!max_rows || max_rows > UINT32_MAX / ranks) throw std::invalid_argument("invalid Nano expert capacity");
-  scratch_ = std::make_unique<Scratch>(rt, lib, card, max_rows, split ? 2 : 1);
+  scratch_ = std::make_unique<Scratch>(rt, lib, card, max_rows, ExpertPartition(split, cut));
 }
 
 Experts::~Experts() = default;

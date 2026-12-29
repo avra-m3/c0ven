@@ -130,6 +130,22 @@ class Tensor:
 
 
 @dataclass(frozen=True, slots=True)
+class Rank:
+    """One GPU's placement. pci is a full domain:bus:device.function address, or empty for device order
+    at open. limit is the memory ceiling in bytes before reserve (zero: reported size). ff, keys and
+    vocab count local expert channels, recurrent key groups and output rows. Zero selects the equal split.
+    """
+
+    pci: str = ""
+    limit: int = 0
+    ff: int = 0
+    keys: int = 0
+    vocab: int = 0
+    group_id: int = 0
+    """One-based group number in layer order; zero selects automatic grouping."""
+
+
+@dataclass(frozen=True, slots=True)
 class OpenConfig:
     """What `open` is given: the files, the tensor table and the memory plan, all decided in Python."""
 
@@ -199,13 +215,17 @@ class OpenConfig:
     """Patch and token layout the model expects for images, including any row terminators."""
     experts_per_layer: int | None = None
     """Limit on target experts cached per layer, including zero. None lets the core use spare KV memory."""
+    page_classes: int = 0
+    """Physical KV page classes for explicit live placements. Zero uses the model default at open."""
+    ranks: tuple[Rank, ...] = ()
+    """Ordered GPU selection and tensor widths, one per active device. Empty keeps native defaults."""
     card_memory_bytes: int = 0
     """Limit each card to this many bytes before the core's reserve; 0: use its reported memory."""
 
 
 @dataclass(frozen=True, slots=True)
 class EngineFacts:
-    """What `open` reports."""
+    """What `open`, wake or a successful reshuffle reports."""
 
     cards: int
     slots: int
@@ -260,6 +280,10 @@ class EngineFacts:
     """The last prefix page must be writable even when full."""
     image_layout: protocol.ImageLayout | None = None
     """Patch and merge sizes of the opened encoder. None keeps OpenConfig's layout."""
+    placement: tuple[dict[str, object], ...] = ()
+    """Native rank ranges and memory in active device order. Empty if unavailable."""
+    migration: dict[str, object] | None = None
+    """Additional workspace and device peaks in bytes reported by the last live change only."""
 
 
 IMAGE_PATCH_BYTES = protocol.IMAGE_LAYOUT.patch_bytes

@@ -50,13 +50,14 @@ struct StageBuffers {
     return 1 + (Router::experts - 1 + limit - 1) / limit;
   }
   static constexpr size_t bytes = slots * Experts::slot_bytes;
-  uint8_t *weights;  // bytes per device, or bytes / 2 each for two cards
+  uint8_t *weights;
+  ExpertPartition parts;
   uint64_t *ticks;  // host, three per batch: before wait, after wait, after products
   ze::EventPool events;
   ze::List copy;
 
-  StageBuffers(ze::Runtime &rt, uint32_t card, uint8_t *device, uint64_t *host, uint32_t batches)
-      : weights(device), ticks(host), events(rt, 2 * batches), copy(rt, card, ze::List::immediate, true) {}
+  StageBuffers(ze::Runtime &rt, uint32_t card, uint8_t *device, uint64_t *host, uint32_t batches, ExpertPartition layout)
+      : weights(device), parts(layout), ticks(host), events(rt, 2 * batches), copy(rt, card, ze::List::immediate, true) {}
 };
 
 class Staging {
@@ -82,7 +83,7 @@ class Staging {
   Completion<DiskBacking::Batch> reads;
   void prefetch(size_t index);
   uint8_t *slot(uint32_t index, size_t i) const {
-    return buffers[index]->weights + (i % 2) * StageBuffers::half * (Experts::slot_bytes / cards);
+    return buffers[index]->weights + (i % 2) * StageBuffers::half * buffers[index]->parts.bytes(index);
   }
   void upload(size_t batch, size_t pos, const DiskBacking::Lease *lease = nullptr);
 };

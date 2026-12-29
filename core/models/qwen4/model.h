@@ -13,6 +13,8 @@ inline qwen_family::DfConfig read_df_config(const std::string &dir) { return qwe
 class Model final : public qwen_family::Runtime {
  public:
   Model(const std::string &path, const Options &opt);
+  Model(Model &source, Migration &move);
+  std::unique_ptr<engine::Model> replace(Migration &move) override { return std::make_unique<Model>(*this, move); }
   using Runtime::step;
   std::vector<std::vector<Candidate>> step(const StepIn *rows, uint32_t n, bool window = false,
                                            StepInput input = StepInput::decode) override;

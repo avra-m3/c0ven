@@ -9,6 +9,7 @@
 
 #include "models/nemochonk/residency.h"
 #include "models/shared/dflash_record.h"
+#include "models/shared/dflash_migration.h"
 #include "models/shared/draft_vocab.h"
 #include "models/shared/kernel_layout.h"
 #include "models/shared/trace.h"
@@ -37,7 +38,7 @@ struct Dflash::Impl {
   const shared::DflashConfig config;
   const shared::DflashShape &shape = config.shape;
   const uint32_t E = shape.embd, V = shape.target_vocab;
-  const shared::DraftVocab vocab_map = shared::DraftVocab::read(dir, V);
+  const shared::DraftVocab vocab_map;
   const uint32_t context_event = 2 * shape.layers, embed_event = context_event + 1;
   const size_t batch = size_t(STEP_MAX_ROWS) * E;
   const uint32_t C, capacity, k;
@@ -52,8 +53,10 @@ struct Dflash::Impl {
   std::vector<uint64_t *> ticks;
 
   Impl(ze::Runtime &runtime, ze::Library &library, const Residency &target, const Options &o,
-       std::string_view pattern, uint32_t embd, uint32_t vocab)
-      : rt(runtime), lib(library), weights(target), dir(o.draft_dir), config(read_dflash(dir, pattern, embd, vocab)),
+       std::string_view pattern, uint32_t embd, uint32_t vocab, Impl *old)
+      : rt(runtime), lib(library), weights(target), dir(o.draft_dir),
+        config(old ? old->config : read_dflash(dir, pattern, embd, vocab)),
+        vocab_map(old ? old->vocab_map : shared::DraftVocab::read(dir, V)),
         C(rt.ncards()),
         capacity(std::max<uint32_t>(o.prompt_chunk, STEP_MAX_ROWS)), k(std::max(o.candidates, shape.selector_top_k)), first(o.slots),
         events(rt, (embed_event + 1) * C) {
@@ -100,8 +103,17 @@ struct Dflash::Impl {
     return vocab_map.ids.size() * sizeof(uint32_t) + fixed + shape.layers * (layer + split + rings) + capture + std::max<uint64_t>(32u << 20, scratch);
   }
 
-  void load(float *projected) {
-    const shared::DflashFile file(dir, shape);
+  void load(float *projected, Impl *old = nullptr, shared::Transfer *transfer = nullptr) {
+    std::optional<shared::DflashFile> file;
+    std::vector<shared::DraftOwner> previous;
+    std::vector<std::unique_ptr<ze::List>> readers;
+    if (old) {
+      first = old->first;
+      for (uint32_t c = 0; c < old->C; ++c) {
+        readers.push_back(std::make_unique<ze::List>(old->rt, c, ze::List::immediate));
+        previous.push_back({old->cards[c], readers.back().get()});
+      }
+    } else file.emplace(dir, shape);
     cards.resize(C);
     device.reserve(128 * C);
     for (uint32_t c = 0; c < C; c++) {
@@ -119,7 +131,8 @@ struct Dflash::Impl {
       };
       d.load_vocab(vocab_map, c * (V / C), V / C, upload);
       d.projected = projected;
-      shared::df_load_card(d, file, shape, c, C, (uint32_t)first.size(), upload);
+      if (old) shared::df_rebind(d, shape, c, C, first.size(), upload, up, previous, *transfer);
+      else shared::df_load_card(d, *file, shape, c, C, (uint32_t)first.size(), upload);
       d.captured = static_cast<uint16_t *>(upload(nullptr, size_t(capacity) * shape.feat_dim() * sizeof(uint16_t)));
       d.logits = static_cast<float *>(upload(nullptr, size_t(STEP_MAX_ROWS) * (V / C) * sizeof(float)));
       if (C > 1 && !staged) d.peer = static_cast<float *>(upload(nullptr, 2 * C * batch * sizeof(float)));
@@ -129,7 +142,7 @@ struct Dflash::Impl {
         d.prompt_b = static_cast<uint16_t *>(upload(nullptr, tile * E * sizeof(uint16_t)));
         d.prompt_list = std::make_unique<ze::List>(rt, c, ze::List::immediate);
       }
-      if (rt.device_bytes(c) - before > device_bytes())
+      if (rt.device_bytes(c) - before > device_bytes() + rt.binding(c).page)
         throw std::runtime_error("Nano DFlash 2 allocation exceeds its per-card plan");
     }
   }
@@ -237,10 +250,15 @@ struct Dflash::Impl {
 };
 
 Dflash::Dflash(ze::Runtime &rt, ze::Library &lib, const Residency &weights, const Options &options,
-               std::string_view pattern, uint32_t embd, uint32_t vocab)
-    : impl_(std::make_unique<Impl>(rt, lib, weights, options, pattern, embd, vocab)) {
-  selector = shared::df_load_selector(impl_->dir, impl_->shape, vocab, rt);
-  reload_device();
+               std::string_view pattern, uint32_t embd, uint32_t vocab, Dflash *old, shared::Transfer *transfer)
+    : impl_(std::make_unique<Impl>(rt, lib, weights, options, pattern, embd, vocab, old ? old->impl_.get() : nullptr)) {
+  if (old) {
+    selector = shared::df_rebind_selector(old->selector, rt);
+    impl_->load(selector.projected, old->impl_.get(), transfer);
+  } else {
+    selector = shared::df_load_selector(impl_->dir, impl_->shape, vocab, rt);
+    reload_device();
+  }
 }
 
 Dflash::~Dflash() { release_device(); }

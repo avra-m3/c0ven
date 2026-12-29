@@ -287,6 +287,30 @@ def _check_config(config: OpenConfig, shards: tuple[Path, ...], inventory: dict[
     assert tensors["output.weight"].split == SplitKind.ROWS
 
 
+def test_mixed_card_expert_banks_and_live_sizing(nano: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("ENGINE_EQUAL_SPLIT", raising=False)
+    options = PlanOptions(
+        cards=2, context=4096, usable_vram=16 * GIB, card_vram=(24 * GIB, 16 * GIB), host_memory=48 * GIB, draft=False
+    )
+    _, mixed = open_config(nano, options)
+    assert mixed.replan
+    a, b = mixed.ranks
+    assert a.ff > b.ff >= 768
+    assert a.ff + b.ff == 4096
+    assert a.ff % 128 == b.ff % 128 == 0
+    with patch("engine.models.nemochonk.setup.read_table", side_effect=AssertionError("reopened the checkpoint")):
+        even = mixed.replan(replace(options, equal=True))
+        reverse = mixed.replan(replace(options, card_vram=options.card_vram[::-1]))
+        single = mixed.replan(replace(options, cards=1, card_vram=(16 * GIB,)))
+    assert not even.ranks
+    assert reverse.ranks == (b, a)
+    assert mixed.experts_cached == reverse.experts_cached > even.experts_cached
+    assert single.cards == 1
+    assert not single.ranks
+    assert mixed.tiers
+    assert sum(mixed.tiers.vram) == mixed.experts_cached
+
+
 @pytest.mark.parametrize("cards", [1, 2])
 def test_text_plan(nano: Path, shards: tuple[Path, ...], inventory: dict[str, _Entry], cards: int):
     disk: list[int] = []

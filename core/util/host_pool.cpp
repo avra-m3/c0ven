@@ -60,7 +60,8 @@ HostPool::HostPool(Hooks hooks) : hooks_(std::move(hooks)) {
 }
 
 HostPool::~HostPool() {
-  for (size_t i = mappings_.size(); i-- > 0;) do_unmap(mappings_[i].base, mappings_[i].mapped_bytes);
+  for (auto it = mappings_.rbegin(); it != mappings_.rend(); ++it)
+    if (it->owned) do_unmap(it->base, it->mapped_bytes);
 }
 
 size_t HostPool::round_up_page(size_t n) const {
@@ -84,9 +85,25 @@ void HostPool::do_unmap(void *addr, size_t len) {
 void HostPool::remove_tag_mappings(HostPoolTag tag) {
   for (size_t i = mappings_.size(); i-- > 0;) {
     if (mappings_[i].tag != tag) continue;
-    do_unmap(mappings_[i].base, mappings_[i].mapped_bytes);
+    if (mappings_[i].owned) do_unmap(mappings_[i].base, mappings_[i].mapped_bytes);
     mappings_.erase(mappings_.begin() + (ptrdiff_t)i);
   }
+}
+
+std::function<void()> HostPool::borrow_piece(HostPool &from, uint8_t *base) {
+  auto lookup = [base](HostPool &pool) {
+    return std::find_if(pool.mappings_.begin(), pool.mappings_.end(),
+                        [base](const auto &m) { return m.tag == HostPoolTag::arena && m.base == base; });
+  };
+  const auto it = lookup(from);
+  if (it == from.mappings_.end() || !it->owned || lookup(*this) != mappings_.end())
+    throw std::logic_error("invalid borrowed arena mapping");
+  auto &m = mappings_.emplace_back(*it);
+  m.owned = false;
+  return [this, &from, lookup] {
+    lookup(from)->owned = false;
+    lookup(*this)->owned = true;
+  };
 }
 
 void *HostPool::alloc_arena_piece(size_t bytes, size_t piece_index) {

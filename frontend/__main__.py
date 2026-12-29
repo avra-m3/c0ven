@@ -91,7 +91,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="keep: retain the arena in host memory (default); exit: stop the engine",
     )
     p.add_argument("--admin-host", default="127.0.0.1")
-    p.add_argument("--admin-port", type=int, help="serve /admin/wake, /admin/sleep and /admin/lease on this port")
+    p.add_argument(
+        "--admin-port", type=int, help="serve /admin/wake, /admin/sleep, /admin/lease and /admin/gpus on this port"
+    )
     p.add_argument(
         "--drain-timeout",
         type=float,

@@ -154,7 +154,7 @@ struct Runtime::Card {
   bool last() const { return last_; }
   bool holds(uint32_t l) const { return l >= l0 && l < l1; }
   uint32_t nkh = 0, nvh = 0, nch = 0, nq = 0, nkv = 0, ff = 0;
-  uint32_t vocab0 = 0, vocab_n = 0;
+  uint32_t ff0 = 0, kh0 = 0, vocab0 = 0, vocab_n = 0;
   std::vector<Layer> layers;
   float *out_norm = nullptr;
   uint16_t *out_down = nullptr, *out_up = nullptr;
