@@ -208,6 +208,21 @@ def _assert_break_even(profile: vt.CostProfile, value: int | None) -> None:
         assert value == 1 or profile.savings_s(value - 1) < 0
 
 
+def _evaluate(runs: dict[str, vt.RunEvidence]) -> vt.ReuseReport:
+    return vt.evaluate_experiment(
+        runs["fresh_x"],
+        runs["restored_x"],
+        runs["fresh_y"],
+        runs["restored_y"],
+        runs["second_x"],
+        control_x=runs["control_x"],
+        control_y=runs["control_y"],
+        prefix_len=len(PREFIX),
+        tail_len=len(TAIL),
+        checkpoint_id=0,
+    )
+
+
 def _series(tape: vl.EngineTape, *, request_prefix: str = "x") -> dict[str, vt.RunEvidence]:
     """Run fresh Y on clean pages and its control, fresh X saving a checkpoint and its control, then restores from
     X's checkpoint."""
@@ -370,18 +385,7 @@ def test_engine_tape_consumes_audit_picks_with_request_identity(capsys: pytest.C
         assert fresh_y.steps != fresh_x.steps
         assert all(step.scores is not None for step in runs["restored_x"].steps)
         assert "engine warning: keep me" in capsys.readouterr().err
-        report = vt.evaluate_experiment(
-            fresh_x,
-            runs["restored_x"],
-            fresh_y,
-            runs["restored_y"],
-            runs["second_x"],
-            control_x=runs["control_x"],
-            control_y=runs["control_y"],
-            prefix_len=len(PREFIX),
-            tail_len=len(TAIL),
-            checkpoint_id=0,
-        )
+        report = _evaluate(runs)
         assert report.outcome == "equivalent"
         assert report.equivalent is True
         assert report.break_even_n is not None
@@ -400,18 +404,7 @@ def test_a_cold_first_run_gives_unknown_not_different():
     # The restores match the later uninterrupted runs; only the first run after open drifted.
     assert [s.token for s in runs["restored_y"].steps] == [s.token for s in runs["control_y"].steps]
     assert [s.token for s in runs["restored_y"].steps] != [s.token for s in runs["fresh_y"].steps]
-    report = vt.evaluate_experiment(
-        runs["fresh_x"],
-        runs["restored_x"],
-        runs["fresh_y"],
-        runs["restored_y"],
-        runs["second_x"],
-        control_x=runs["control_x"],
-        control_y=runs["control_y"],
-        prefix_len=len(PREFIX),
-        tail_len=len(TAIL),
-        checkpoint_id=0,
-    )
+    report = _evaluate(runs)
     assert report.outcome == "unknown"
     assert report.break_even_n is None
     assert any(reason.startswith("control Y: step 0: token") for reason in report.reasons)
@@ -422,18 +415,7 @@ def test_partial_pick_coverage_gives_unknown_not_different():
     try:
         runs = _series(tape)
         assert any(step.scores is None for step in runs["fresh_x"].steps)
-        report = vt.evaluate_experiment(
-            runs["fresh_x"],
-            runs["restored_x"],
-            runs["fresh_y"],
-            runs["restored_y"],
-            runs["second_x"],
-            control_x=runs["control_x"],
-            control_y=runs["control_y"],
-            prefix_len=len(PREFIX),
-            tail_len=len(TAIL),
-            checkpoint_id=0,
-        )
+        report = _evaluate(runs)
         assert report.outcome == "unknown"
         assert report.equivalent is None
         assert report.break_even_n is None
