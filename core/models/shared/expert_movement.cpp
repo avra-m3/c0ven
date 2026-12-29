@@ -15,8 +15,13 @@ bool ExpertMovement::ready() const {
 }
 
 void ExpertMovement::drain() noexcept {
-  if (swap_.valid()) swap_.wait();
-  if (move_.valid()) move_.wait();
+  for (auto *job : {&swap_, &move_}) {
+    try {
+      if (job->valid()) job->get();
+    } catch (...) {
+      // Both lanes must retire even if the first one failed.
+    }
+  }
 }
 
 namespace {
