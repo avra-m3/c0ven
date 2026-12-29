@@ -28,6 +28,8 @@ inline constexpr uint32_t kHcSplitRows = 2048;
 // The largest prompt chunk whose uncached experts are fetched as its router picks them (prompt.cpp, fetch_experts)
 // instead of all staged by the recorded copy list.
 inline constexpr uint32_t kFetchRows = 1024;
+// p_kv16 strides by groups of four head rows, or by pages for a streamed cache.
+inline constexpr uint32_t kKv16Groups = 4096;
 // In such a chunk on one card, an uncached expert that this many rows or fewer picked is computed by the CPU instead of
 // copied to the card (prompt.cpp, rare_experts; docs/measurements/MEASUREMENTS.md#2026-11-05-rare-experts-on-the-cpu).
 inline constexpr uint32_t kCpuRows = 3;

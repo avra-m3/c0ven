@@ -20,7 +20,6 @@ class Model final : public qwen_family::Runtime {
  private:
   void record_steps(Card &card) override;
   void record_mtp(Card &card, uint32_t width, uint32_t rest, bool chain) override;
-  void load_prompt(Card &card) override;
   void record_prompt(ze::List &list, Card &card, uint32_t width, uint32_t runs) override;
   void record(Card &card, uint32_t width, bool kvs = true, bool head = true);
   void record_commit(Card &card);

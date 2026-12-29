@@ -364,9 +364,9 @@ def model_memory(
     # kvs_row_claims in qwen-family/card.h: 512 indexed pages and 32 ahead, for up to 8 rows of a slot.
     min_stream_pages = 8 * (512 + kv_tail_claims + 32) + 1
     indexer_cell = attention * _q8(key_values)
-    # The prompt path's fp16 K and V for each context token (prompt.cpp, `P.kh`, `P.vh`). Per pool token: each
+    # The prompt path's fp16 K and V for each context token (prompt_products.cpp, `P.kh`, `P.vh`). Per pool token: each
     # attention layer's pooled indexer key in f32, one for each page (weights.cpp, `L.pooled`), and one fp16 copy of
-    # those keys split in two halves (prompt.cpp, `P.ikh`, `P.ikl`).
+    # those keys split in two halves (prompt_products.cpp, `P.ikh`, `P.ikl`).
     fp16_kv = FP16 * kv_values
     pooled_key = F32 * key_values // PAGE_CELLS
     split_key = 2 * FP16 * key_values // PAGE_CELLS

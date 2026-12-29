@@ -41,6 +41,7 @@ add_library(engine_core STATIC
   models/shared/qwen-family/ngram.cpp
   models/shared/qwen-family/placement.cpp
   models/shared/qwen-family/prompt.cpp
+  models/shared/qwen-family/prompt_products.cpp
   models/shared/qwen-family/runtime.cpp
   models/shared/qwen-family/shape.cpp
   models/shared/qwen-family/state.cpp

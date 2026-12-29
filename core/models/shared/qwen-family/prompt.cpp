@@ -1,8 +1,5 @@
-// The prompt path: a chunk of up to prompt_chunk tokens, in runs of consecutive tokens of up to PROMPT_MAX_RUNS
-// sequences, in one pass on both cards (docs/DEVELOPING.md, "How a prompt chunk runs"). Each card records lists per
-// chunk size (the powers of two from 64, and prompt_chunk) at load, one for a run and one for several; the kernels
-// read the plans (PromptPlan) in host memory, so a list serves every chunk up to its size. The kernels that follow a
-// sequence run once for all the runs, but for p_kv16 and the long runs' attention, once a run. The cards exchange fp16 partial sums twice per layer (ADR-0030).
+// Submit Qwen prompt runs and feed each recorded list with its next layer of expert weights.
+// Lists share one host plan per chunk size. Long attention passes use one run at a time.
 #include <immintrin.h>
 #include <sys/resource.h>
 
@@ -34,6 +31,7 @@ uint32_t bucket(uint32_t n, uint32_t tmax) {
 
 }  // namespace
 
+// Layers alternate between two staging slots so a copy can overlap the previous layer's products.
 void Runtime::record_prompt_copy(Card &card) {
   PromptCard &P = *card.pc;
   const HostLayer *warm_hl = nullptr;
