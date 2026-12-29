@@ -640,11 +640,6 @@ void Runtime::matvec(ze::List &list, Card &card, const Mat &m, const uint8_t *ac
                 layout.groups_n(m.rows), 1, 1, layout.local_x, 1, 1, signal);
     return;
   }
-  if (layout.token_tiles) {
-    list.launch(k, {m.p, m.rows, act, ntok, y}, layout.groups_n(m.rows), layout.token_tiles, 1, layout.local_x, 1, 1,
-                signal);
-    return;
-  }
   list.launch(k, {m.p, m.rows, m.bpr, act, m.K, stride, ntok, y, m.rows, card.grids}, layout.groups_n(m.rows), 1, 1,
               layout.local_x, 1, 1, signal);
 }
