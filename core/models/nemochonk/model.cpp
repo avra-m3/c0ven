@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <utility>
 
 #include "api/candidates.h"
 #include "api/drafter.h"
@@ -1435,6 +1436,8 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
   }
   void require_awake() const {
     if (asleep_) throw std::runtime_error("Nano is asleep");
+    if (moe_) moe_->require_valid();
+    for (const auto &stage : earlier) stage->require_awake();
   }
   void release_device() {
     for (auto &bank_arr : decode_cache)
@@ -1869,12 +1872,12 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
   // must not change the number of pages the engine still needs.
   void publish_evictions() {
     if (!eviction_target_) return;
+    const auto target = std::exchange(eviction_target_, 0);
+    auto plan = std::exchange(evictions_, {});
     moe_->finish_evictions();
-    for (const auto &ev : evictions_)
+    for (const auto &ev : plan)
       for (const auto &mv : ev.moves) moe_->move_expert_slot(ev.layer, mv.from, mv.to);
-    vm_share_->commit_evict_unmap(evictions_, eviction_target_);
-    evictions_.clear();
-    eviction_target_ = 0;
+    vm_share_->commit_evict_unmap(plan, target);
     flush_vm();
   }
   void ensure_kv(uint32_t used, bool ahead = false) {
