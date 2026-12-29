@@ -4,8 +4,8 @@
 #include "gdn.h"
 #include "step.h"
 
-REQD_SG __kernel void gdn_commit(__global const float *u, uint nch, __global const float *gb, __global float *S,
-                                 ulong slot_stride, uint nkh, uint nvh, __global const CommitPlan *cp) {
+static inline void gdn_commit_rows(__global const float *u, uint nch, __global const float *gb, __global float *S,
+                                   ulong slot_stride, uint nkh, uint nvh, __global const CommitPlan *cp) {
   const uint lv = get_group_id(0), kh = lv % nkh;
   const uint lane = get_group_id(2) * get_local_size(0) + get_local_id(0);
   const uint j = lane / GDN_PARTS, p = lane % GDN_PARTS;
