@@ -116,63 +116,27 @@ def test_no_drafts():
     assert work.wall_ms_per_window is work.accepted_per_window is None
 
 
+def _counters(
+    drafts: int = 0, accepted: int = 0, rounds: int = 0, round_ns: int = 0, *, swaps: int = 1, swap_ns: int = 100
+) -> Snapshot:
+    return Snapshot(
+        "one",
+        {
+            "layer_drafts": drafts,
+            "layer_accepted": accepted,
+            "lookup_drafts": 0,
+            "lookup_accepted": 0,
+            "rounds": rounds,
+            "round_ns": round_ns,
+            "swap_ns": swap_ns,
+            "swaps": swaps,
+        },
+    )
+
+
 def test_cheaper_windows_with_fewer_accepted_tokens_is_not_a_swap_stall():
-    before = scenario_work(
-        Snapshot(
-            "one",
-            {
-                "layer_drafts": 0,
-                "layer_accepted": 0,
-                "lookup_drafts": 0,
-                "lookup_accepted": 0,
-                "rounds": 0,
-                "round_ns": 0,
-                "swap_ns": 100,
-                "swaps": 1,
-            },
-        ),
-        Snapshot(
-            "one",
-            {
-                "layer_drafts": 140,
-                "layer_accepted": 140,
-                "lookup_drafts": 0,
-                "lookup_accepted": 0,
-                "rounds": 70,
-                "round_ns": 1_400_000_000,
-                "swap_ns": 100,
-                "swaps": 1,
-            },
-        ),
-    )
-    after = scenario_work(
-        Snapshot(
-            "one",
-            {
-                "layer_drafts": 0,
-                "layer_accepted": 0,
-                "lookup_drafts": 0,
-                "lookup_accepted": 0,
-                "rounds": 0,
-                "round_ns": 0,
-                "swap_ns": 100,
-                "swaps": 1,
-            },
-        ),
-        Snapshot(
-            "one",
-            {
-                "layer_drafts": 150,
-                "layer_accepted": 150,
-                "lookup_drafts": 0,
-                "lookup_accepted": 0,
-                "rounds": 88,
-                "round_ns": 1_500_000_000,
-                "swap_ns": 100,
-                "swaps": 1,
-            },
-        ),
-    )
+    before = scenario_work(_counters(), _counters(140, 140, 70, 1_400_000_000))
+    after = scenario_work(_counters(), _counters(150, 150, 88, 1_500_000_000))
     assert before.accepted_per_window == 2
     assert after.accepted_per_window is not None
     assert before.wall_ms_per_window is not None
@@ -185,62 +149,8 @@ def test_cheaper_windows_with_fewer_accepted_tokens_is_not_a_swap_stall():
 
 
 def test_same_answer_swap_stall_is_separate_from_window_cost():
-    before = scenario_work(
-        Snapshot(
-            "one",
-            {
-                "layer_drafts": 0,
-                "layer_accepted": 0,
-                "lookup_drafts": 0,
-                "lookup_accepted": 0,
-                "rounds": 0,
-                "round_ns": 0,
-                "swap_ns": 100,
-                "swaps": 1,
-            },
-        ),
-        Snapshot(
-            "one",
-            {
-                "layer_drafts": 70,
-                "layer_accepted": 60,
-                "lookup_drafts": 0,
-                "lookup_accepted": 0,
-                "rounds": 35,
-                "round_ns": 700_000_000,
-                "swap_ns": 100,
-                "swaps": 1,
-            },
-        ),
-    )
-    after = scenario_work(
-        Snapshot(
-            "one",
-            {
-                "layer_drafts": 0,
-                "layer_accepted": 0,
-                "lookup_drafts": 0,
-                "lookup_accepted": 0,
-                "rounds": 0,
-                "round_ns": 0,
-                "swap_ns": 100,
-                "swaps": 1,
-            },
-        ),
-        Snapshot(
-            "one",
-            {
-                "layer_drafts": 70,
-                "layer_accepted": 60,
-                "lookup_drafts": 0,
-                "lookup_accepted": 0,
-                "rounds": 35,
-                "round_ns": 700_000_000,
-                "swap_ns": 500_000_000,
-                "swaps": 2,
-            },
-        ),
-    )
+    before = scenario_work(_counters(), _counters(70, 60, 35, 700_000_000))
+    after = scenario_work(_counters(), _counters(70, 60, 35, 700_000_000, swaps=2, swap_ns=500_000_000))
     finding = diagnose_work(before, after, same_output=True, elapsed_before_s=10, elapsed_after_s=12)
     assert not finding.cheaper_windows_fewer_accepted
     assert finding.same_answer_swap_stall
