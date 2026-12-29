@@ -353,7 +353,7 @@ void Model::rare_experts(uint32_t &l) {
     }
     if (tok) {
       x.resize((size_t)tok * E), y.resize((size_t)tok * E), y16.resize((size_t)tok * E);
-      const bool pairs = quant_pairs_sigma(hl.shape.gate_type);  // p_moe_scatter's order of xg
+      const bool pairs = quant_pairs_sigma(hl.product.spec().gate_type);  // p_moe_scatter's order of xg
       pool_->run(rows.size(), [&](uint64_t i) {
         const Rows &g = rows[i];
         for (uint32_t j = 0; j < g.n; j++) {
@@ -363,7 +363,7 @@ void Model::rare_experts(uint32_t &l) {
             for (uint32_t k = 0; k + 3 < E; k += 4) std::swap(v[k + 1], v[k + 2]);
         }
       });
-      cpu_->compute_many(hl.shape, jobs, tok, x.data(), E, y.data(), E);
+      cpu_->compute_many(hl.product, jobs, tok, x.data(), E, y.data(), E);
       pool_->run(tok, [&](uint64_t i) {
         ggml_fp32_to_fp16_row(y.data() + i * E, reinterpret_cast<ggml_fp16_t *>(y16.data() + i * E), E);
       });
