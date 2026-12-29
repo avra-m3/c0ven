@@ -17,7 +17,7 @@ struct Runtime::Transition {
   void arena(std::span<const uint32_t> cached);
   uint8_t *piece(uint64_t bytes);
   void track();
-  void scratch(Card &card);
+  void scratch();
   void bank(Runtime &from, Runtime &to, uint32_t l, bool reverse);
 
   double copy_rate(uint32_t dev) const;

@@ -288,6 +288,10 @@ void Runtime::vm_unmap(void *va, size_t bytes) {
 
 void *Runtime::alloc_device(uint32_t card, size_t bytes, size_t align) {
   if (packing_ && bytes && align && align <= 65536) return carve(card, bytes, align);
+  return alloc_usm(card, bytes, align);
+}
+
+void *Runtime::alloc_usm(uint32_t card, size_t bytes, size_t align) {
   if (budget_) budget_->device(*this, card, bytes);
   ze_device_mem_alloc_desc_t d = {ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC};
   ze_relaxed_allocation_limits_exp_desc_t relaxed = {ZE_STRUCTURE_TYPE_RELAXED_ALLOCATION_LIMITS_EXP_DESC};
@@ -761,15 +765,13 @@ void List::copy(void *dst, const void *src, size_t bytes, ze_event_handle_t sign
   if (!in_order_) barrier();
 }
 
+bool List::can_send(const List &other) const {
+  return rt_.context() == other.rt_.context() &&
+         rt_.verified_peer(card_, other.rt_.cards()[other.card_].device);
+}
+
 bool List::copy_from(List &source, void *dst, const void *src, size_t bytes) {
-  const auto a = rt_.cards()[card_].device, b = source.rt_.cards()[source.card_].device;
-  if (a != b) {
-    const char *off = std::getenv("ENGINE_NO_P2P");
-    if (off && *off && std::strcmp(off, "0")) return false;
-    // A survivor is present in both contexts, but a pair of departing and new
-    // devices may never have passed a joint probe. Stage that edge through RAM.
-    if (!rt_.verified_peer(card_, b) && !source.rt_.verified_peer(source.card_, a)) return false;
-  }
+  if (!same_device(source)) return false;
   {
     ONE_USER;
     auto status = zeCommandListAppendMemoryCopyFromContext(list_, dst, source.rt_.context(), src, bytes, nullptr,
@@ -939,8 +941,8 @@ bool Runtime::peer_access(uint32_t a, uint32_t b, Library *lib, std::string *why
   } guard{this};
   auto *hsrc = static_cast<uint8_t *>(guard.p[0] = alloc_host(kBytes));
   auto *hdst = static_cast<uint8_t *>(guard.p[1] = alloc_host(kBytes));
-  void *pa = guard.p[2] = alloc_device(a, kBytes);
-  void *pb = guard.p[3] = alloc_device(b, kBytes);
+  void *pa = guard.p[2] = alloc_usm(a, kBytes);
+  void *pb = guard.p[3] = alloc_usm(b, kBytes);
   for (size_t i = 0; i < kBytes; i++) hsrc[i] = static_cast<uint8_t>(i * 131u + 0x5au);
   const uint8_t sentinel = 0x33;
   auto run_list = [&](List &peer, const std::string &tag) -> bool {

@@ -247,6 +247,37 @@ void Runtime::initialize(const std::string &path, const Binding &binding, Transi
   info_.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
+void Runtime::record_passes() {
+  for (auto &card : cards_) {
+    record_steps(*card);
+    if (mtp_shape_ && card->last()) {
+      for (uint32_t W = 1; W <= STEP_MAX_ROWS; W *= 2) {
+        record_mtp(*card, W, 0, false);
+        for (uint32_t Wr = 1; Wr <= W; Wr *= 2) record_mtp(*card, W, Wr, false);
+        record_mtp(*card, W, W, true);
+      }
+    }
+    if (df_on_ && card->last())
+      for (uint32_t W = 1; W <= STEP_MAX_ROWS; W *= 2) {
+        record_df(*card, W, false);
+        for (uint32_t Wh = 1; Wh <= W; Wh *= 2) record_df(*card, W, true, Wh);
+      }
+  }
+  if (tmax_) {
+    for (auto &card : cards_) record_prompt_copy(*card);
+    vision_slots();
+    // Every chunk size's lists now, so no request waits for one to be recorded. The engine reads a short prompt piece
+    // as decode windows, so a chunk of several runs is seldom under 256 rows; a smaller one's lists are recorded when
+    // first used.
+    for (uint32_t T = 64;; T = std::min(2 * T, tmax_)) {
+      for (auto &card : cards_) prompt_list(*card, T, 1);
+      if (T >= 256)
+        for (auto &card : cards_) prompt_list(*card, T, PROMPT_MAX_RUNS);
+      if (T == tmax_) break;
+    }
+  }
+}
+
 // Everything on the cards, from the file: the weights, each card's share of the cached experts, the state and the
 // buffers, the recorded lists, and a warm-up chunk. first: the constructor's load, which also chooses the cached
 // experts and fills the arena with the others; after a sleep, the cards cache the experts they cached when they slept.
@@ -287,6 +318,11 @@ void Runtime::load_cards(bool first, Transition *tx) {
   for (auto &card : cards_) load_card(*card, tx);
   if (tmax_)
     for (auto &card : cards_) load_prompt(*card);
+  if (tx)
+    for (auto &card : cards_) {
+      if (card->pc) tx->transfer.exchange(*card->up, card->pc->reg[1]);
+      else tx->transfer.exchange(*card->up, card->xp);
+    }
   load_vision(tx);
   if (mtp_shape_)
     for (auto &card : cards_)
@@ -309,34 +345,7 @@ void Runtime::load_cards(bool first, Transition *tx) {
     settle_arena();
     info_.host_read_bytes_per_s = tx ? tx->source.info_.host_read_bytes_per_s : measure_host_read();
   }
-  for (auto &card : cards_) {
-    record_steps(*card);
-    if (mtp_shape_ && card->last()) {
-      for (uint32_t W = 1; W <= STEP_MAX_ROWS; W *= 2) {
-        record_mtp(*card, W, 0, false);
-        for (uint32_t Wr = 1; Wr <= W; Wr *= 2) record_mtp(*card, W, Wr, false);
-        record_mtp(*card, W, W, true);
-      }
-    }
-    if (df_on_ && card->last())
-      for (uint32_t W = 1; W <= STEP_MAX_ROWS; W *= 2) {
-        record_df(*card, W, false);
-        for (uint32_t Wh = 1; Wh <= W; Wh *= 2) record_df(*card, W, true, Wh);
-      }
-  }
-  if (tmax_) {
-    for (auto &card : cards_) record_prompt_copy(*card);
-    vision_slots();
-    // Every chunk size's lists now, so no request waits for one to be recorded. The engine reads a short prompt piece
-    // as decode windows, so a chunk of several runs is seldom under 256 rows; a smaller one's lists are recorded when
-    // first used.
-    for (uint32_t T = 64;; T = std::min(2 * T, tmax_)) {
-      for (auto &card : cards_) prompt_list(*card, T, 1);
-      if (T >= 256)
-        for (auto &card : cards_) prompt_list(*card, T, PROMPT_MAX_RUNS);
-      if (T == tmax_) break;
-    }
-  }
+  record_passes();
   rt_->end_binding();
   for (uint32_t s = 0; s < opt_.slots; s++) reset_slot(s);
   if (tmax_ && !tx) {

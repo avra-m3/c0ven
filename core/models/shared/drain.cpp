@@ -125,10 +125,8 @@ void Drain::spare(ze::Runtime &rt, uint32_t card, Block &block, uint64_t bytes) 
   c.frames.push_back({&rt, nullptr, fixed, {{nullptr, card, bytes, block}}, {&block, 1}, 0, 0, {}});
 }
 
-void Drain::scratch(ze::Runtime &rt, uint32_t card, std::function<void()> release, std::function<void()> rebind) {
-  auto &c = cards_.at(rt.cards()[card].pci);
-  c.release = std::move(release);
-  c.rebind = std::move(rebind);
+void Drain::scratch(ze::Runtime &rt, std::function<void()> release, std::function<void()> rebind) {
+  scratch_[&rt] = {std::move(release), std::move(rebind)};
 }
 
 void Drain::track(ze::Runtime &rt, uint32_t card, uint64_t limit, uint64_t reserve) {
@@ -152,8 +150,9 @@ void Drain::device(ze::Runtime &rt, uint32_t card, size_t bytes) {
   if (c.next != &rt || bytes + rt.device_bytes(card) > c.limit)
     throw std::invalid_argument("device allocation exceeds target budget on " + pci);
   while (c.used() + bytes > c.ceiling()) {
-    if (c.release) {
-      auto release = std::exchange(c.release, {});
+    if (auto s = scratch_.find(c.old); s != scratch_.end() && s->second.release) {
+      std::erase_if(transfer.exchanges_, [&](const auto &x) { return &x.owner->runtime() == c.old; });
+      auto release = std::exchange(s->second.release, {});
       release();
       continue;
     }
@@ -289,6 +288,7 @@ void Drain::put_back(Frame &f) {
 }
 
 void Drain::reverse() {
+  transfer.exchanges_.clear();
   reserved_ = 0;
   while (!history_.empty()) {
     auto &u = history_.back();
@@ -321,20 +321,22 @@ void Drain::reverse() {
 
 void Drain::restore() {
   for (auto &[address, s] : slots_) write_back(s);
-  // The old lists and host views have not moved. Only the backing handles can differ.
+  // All original addresses and host views must be usable before recording peer lists.
   for (auto &[pci, c] : cards_)
     for (auto &f : c.frames) put_back(f);
-  for (auto &[pci, c] : cards_)
-    if (!c.release && c.rebind) c.rebind();
+  for (auto &[rt, s] : scratch_)
+    if (!s.release && s.rebind) s.rebind();
 }
 
 void Drain::commit() {
+  transfer.exchanges_.clear();
   for (auto &action : adoptions_) action();
   for (auto &[pci, c] : cards_) {
     if (c.next) c.next->budget(nullptr);
     std::fprintf(stderr, "engine: placement %s peak device %llu B\n", pci.c_str(), (unsigned long long)c.peak);
   }
   std::fprintf(stderr, "engine: placement peak additional host %llu B\n", (unsigned long long)peak_);
+  std::fprintf(stderr, "engine: placement peer writes %llu B\n", (unsigned long long)transfer.peer_bytes());
   history_.clear();
   readers_.clear();
 }

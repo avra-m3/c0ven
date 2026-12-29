@@ -29,9 +29,17 @@ the queued work under [ADR-0077](0077-one-thread-uses-the-cards.md). It then bin
 context on the selected cards. No GPU copy starts beside inference: a swap or a draft commit
 could invalidate its source, and a background copy would compete with the running requests.
 
-The old lists keep their virtual addresses. On a shared card, a physical allocation that
+Weights and persistent device state keep their virtual addresses. Peer destinations use
+whole device allocations: importing the allocation at the start of a tensor need not
+import the next mapping. A transfer between devices writes to an idle exchange buffer
+on a verified pair. The context change takes place on a single device. Without that
+path, transfers pass through bounded host storage.
+
+On a shared card, a physical allocation that
 would exceed the overlap budget first gives up old backing. The [drain](../../core/models/shared/drain.h)
-preserves old bytes in RAM until a completed replacement bank can reconstruct them.
+first frees scratch and invalidates every list that refers to it, including lists on
+other cards. It preserves displaced state in RAM until a completed replacement bank can
+reconstruct it.
 Before discarding a recovery image it budgets the inverse move in reverse bank order.
 Whole pieces of the expert arena can pass to the new layout. A write to a borrowed piece
 first protects any unread source slot it overlaps. Ownership passes only at commit.

@@ -14,6 +14,8 @@
 
 namespace engine::nemochonk {
 
+class PeerBuffers;
+
 class Pair;
 
 class Mixers {
@@ -24,6 +26,7 @@ class Mixers {
          uint32_t slots = 1, uint32_t pages = 0, bool share_kv = false, bool verify = false,
          uint32_t resident_cells = 0, uint32_t page_classes = 0);
   ~Mixers();
+  void peer_buffers(PeerBuffers &buffers);
 
   // The runtime owns pinned allocations. The model keeps these bindings through sleep.
   struct Backing {

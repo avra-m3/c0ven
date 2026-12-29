@@ -10,6 +10,8 @@
 
 namespace engine::nemochonk {
 
+class PeerBuffers;
+
 class Pair;
 
 struct Routes {
@@ -56,6 +58,7 @@ class Moe {
 
   Moe(ze::Runtime &rt, Router router, Residency &weights, uint32_t capacity, unsigned threads, bool rare_on_cpu = false);
   ~Moe();
+  void peer_buffers(PeerBuffers &buffers);
 
   // The shortcut reads the pre-mixer residual. Keep the MoE scratch exclusive until
   // complete. Destroying an unfinished shortcut joins any outstanding CPU work.

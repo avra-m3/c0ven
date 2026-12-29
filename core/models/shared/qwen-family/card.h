@@ -202,6 +202,7 @@ struct Runtime::Card {
 
 // The prompt path's buffers on one card (prompt.cpp). Rows are tokens, up to the largest chunk.
 struct Runtime::PromptCard {
+  std::vector<void *> workspace;  // temporary device buffers; the routing counters and maps survive a rebind
   float *R = nullptr, *inj[2] = {}, *lr = nullptr, *ab = nullptr, *gb = nullptr;
   uint16_t *lrb = nullptr, *x16 = nullptr, *xb = nullptr, *o16 = nullptr;
   // The hyper-connection mix, the experts and the PLE module use one region in turn.

@@ -69,6 +69,7 @@ class Vision {
     cards_.clear();
     invalidate();
   }
+  void bind_regions(const VisionBinding &binding) const;
   void bind_slots(ze::Runtime &rt, VisionCard &card, uint8_t *stage, uint64_t slot_bytes) const;
   void encode(const Image &im, float *out, ze::Library &lib, Pool &pool);
   uint32_t limit() const { return vmax_tokens_; }

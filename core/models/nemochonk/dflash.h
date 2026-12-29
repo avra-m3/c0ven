@@ -15,6 +15,8 @@ class List;
 
 namespace engine::nemochonk {
 
+class PeerBuffers;
+
 class Residency;
 
 class Dflash final : public shared::DflashPasses {
@@ -23,6 +25,7 @@ class Dflash final : public shared::DflashPasses {
          std::string_view pattern, uint32_t embd, uint32_t vocab, Dflash *old = nullptr,
          shared::Transfer *transfer = nullptr);
   ~Dflash() override;
+  void peer_buffers(PeerBuffers &buffers);
   std::span<const uint32_t> taps() const;
   uint32_t window() const;
   std::vector<TraceRow> trace(uint32_t card) const;

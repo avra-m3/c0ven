@@ -15,11 +15,13 @@ void Runtime::load_prompt(Card &card) {
   const auto &layout = prompt_layout_;
   const bool reuse = df_on_ && layout.reuse_ple;
   const uint16_t zero16 = 0;
-  card.pc = std::make_unique<PromptCard>();
+  if (!card.pc) card.pc = std::make_unique<PromptCard>();
   PromptCard &P = *card.pc;
   const uint64_t T = tmax_;
   auto dev = [&](uint64_t bytes) {
-    return static_cast<uint8_t *>(rt_->alloc_device(card.dev, std::max<uint64_t>(bytes, 256)));
+    auto *p = static_cast<uint8_t *>(rt_->alloc_usm(card.dev, std::max<uint64_t>(bytes, 256)));
+    P.workspace.push_back(p);
+    return p;
   };
   auto f32 = [&](uint64_t n) { return reinterpret_cast<float *>(dev(n * 4)); };
   auto u16 = [&](uint64_t n) { return reinterpret_cast<uint16_t *>(dev(n * 2)); };
@@ -155,8 +157,8 @@ void Runtime::load_prompt(Card &card) {
   }
   P.w16 = u16(w16);
   const uint32_t zero = 0;
-  if ((opt_.profile_routing || opt_.adapt_swaps) && card.c == 0) {
-    P.prof = u32(banks_->experts());
+  if (!P.prof && (opt_.profile_routing || opt_.adapt_swaps) && card.c == 0) {
+    P.prof = static_cast<uint32_t *>(rt_->alloc_device(card.dev, banks_->experts() * sizeof(uint32_t)));
     card.up->fill(P.prof, &zero, 4, size_t(banks_->experts()) * 4);
   }
   card.up->fill(P.cnt, &zero, 4, shape_.experts * 4);

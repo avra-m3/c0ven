@@ -212,10 +212,7 @@ void Vision::load(const Options &opt, uint32_t chunk, uint32_t width, ImageShape
       V.b0 = f32("mm.0.bias", s.merged());
       V.b2 = f32("mm.2.bias", s.out);
     }
-    std::array<void **, 9> at = {(void **)&V.y, (void **)&V.h, (void **)&V.k, (void **)&V.v,  (void **)&V.x,
-                                 (void **)&V.q, (void **)&V.a, (void **)&V.o, (void **)&V.pix};
-    if (!carve(act_bytes(s, vmax_tokens_, C), b.regions, b.sizes, &at))
-      throw std::runtime_error("the prompt regions no longer hold the largest image");
+    bind_regions(b);
     V.list = std::make_unique<ze::List>(rt, b.dev, ze::List::immediate);
     V.copy = std::make_unique<ze::List>(rt, b.dev, ze::List::immediate, true);
   }
@@ -276,12 +273,21 @@ void Vision::pack(ze::Runtime &rt, HostPool &host, [[maybe_unused]] const Option
   for (const auto &[name, t] : vgguf_->tensors()) vgguf_->release(t);
 }
 
+void Vision::bind_regions(const VisionBinding &b) const {
+  auto &V = b.card;
+  std::array<void **, 9> at = {(void **)&V.y, (void **)&V.h, (void **)&V.k, (void **)&V.v,  (void **)&V.x,
+                               (void **)&V.q, (void **)&V.a, (void **)&V.o, (void **)&V.pix};
+  if (!carve(act_bytes(shape_, vmax_tokens_, uint32_t(cards_.size())), b.regions, b.sizes, &at))
+    throw std::runtime_error("the prompt regions no longer hold the largest image");
+}
+
 void Vision::bind_slots(ze::Runtime &rt, VisionCard &card, uint8_t *stage, uint64_t slot_bytes) const {
   if (stage && slot_bytes >= weights_.largest()) {
     card.slot[0] = stage;
     card.slot[1] = stage + slot_bytes;
   } else {
-    for (auto &s : card.slot) s = static_cast<uint8_t *>(rt.alloc_device(card.dev, weights_.largest()));
+    for (auto &s : card.slot)
+      if (!s) s = static_cast<uint8_t *>(rt.alloc_device(card.dev, weights_.largest()));
   }
 }
 

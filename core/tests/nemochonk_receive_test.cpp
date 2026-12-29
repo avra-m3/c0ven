@@ -11,7 +11,7 @@ struct Runtime {
   float device[elements], host[elements];
   uint16_t half[elements / 2];
 
-  void *alloc_device(uint32_t card, size_t bytes) {
+  void *alloc_usm(uint32_t card, size_t bytes) {
     EXPECT(card == 1 && bytes == sizeof(device), "wrong device receive");
     return device;
   }
@@ -21,6 +21,37 @@ struct Runtime {
     return host;
   }
 };
+
+void recover() {
+  struct Pool {
+    int before[2], after[2];
+    uint32_t released = 0;
+    size_t allocation_size(void *) const { return sizeof(int); }
+    void free(void *p) {
+      if (released == 1) throw std::runtime_error("injected release failure");
+      EXPECT(p == before, "wrong release");
+      ++released;
+    }
+    void *alloc_usm(uint32_t card, size_t bytes) {
+      EXPECT(card == 1 && bytes == sizeof(int), "wrong restored peer allocation");
+      return after;
+    }
+  } pool{};
+  int *p = pool.before;
+  void *other = p + 1;
+  std::vector<void *> owner{other, p};
+  engine::nemochonk::PeerBuffers buffers;
+  buffers.add(1, p, &owner);
+  buffers.add(0, other);
+  try {
+    buffers.release(pool);
+    EXPECT(false, "missed the release failure");
+  } catch (const std::runtime_error &) {
+    EXPECT(!p && !owner[1] && other == pool.before + 1, "partially released peer views");
+  }
+  buffers.restore(pool);
+  EXPECT(p == pool.after && owner[1] == p && owner[0] == other && other == pool.before + 1, "stale owner on recovery");
+}
 
 void check(const char *disable, bool accessible, bool peer, unsigned probes) {
   EXPECT(!(disable ? setenv("ENGINE_NO_P2P", disable, 1) : unsetenv("ENGINE_NO_P2P")), "set peer override");
@@ -39,6 +70,7 @@ void check(const char *disable, bool accessible, bool peer, unsigned probes) {
 }  // namespace
 
 int main() {
+  recover();
   check("1", true, false, 0);
   check("yes", true, false, 0);
   check(nullptr, false, false, 1);

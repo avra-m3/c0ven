@@ -24,7 +24,7 @@ struct Recycle {
 };
 Recycle recycle(std::span<const uint8_t> reserved, uint32_t wanted, uint32_t huge);
 
-// The old command lists keep their virtual addresses. A frame yields physical pages only when
+// The old weights and state keep their virtual addresses. A frame yields physical pages only when
 // an allocation on the same PCI device would exceed the overlap budget. Once a bank moves, its
 // replacement is itself the undo record: at most the moving frontier needs a RAM image.
 class Drain final : public ze::Runtime::Budget {
@@ -40,7 +40,8 @@ class Drain final : public ze::Runtime::Budget {
   void range(ze::Runtime &rt, uint32_t card, ze::List &up, Bank &region, uint64_t block,
              uint32_t id = fixed);
   void spare(ze::Runtime &rt, uint32_t card, Block &block, uint64_t bytes);
-  void scratch(ze::Runtime &rt, uint32_t card, std::function<void()> release, std::function<void()> rebind);
+  // An exchange buffer can be bound in lists on several cards. Retire and rebuild those together.
+  void scratch(ze::Runtime &rt, std::function<void()> release, std::function<void()> rebind);
   // Register the inverse only when every original cache slot now has resident backing.
   void replacement(uint32_t id, const ze::Runtime &rt, uint32_t card, const Bank &region, uint64_t block);
   void moved(uint32_t id, std::function<void()> inverse, std::function<void()> drop);
@@ -102,10 +103,13 @@ class Drain final : public ze::Runtime::Budget {
     uint64_t previous = 0, limit = 0, reserve = 0, peak = 0;
     std::deque<Frame> frames;
     size_t head = 0;
-    std::function<void()> release, rebind;
     uint64_t ceiling() const;
     size_t used() const;
   };
+  struct Scratch {
+    std::function<void()> release, rebind;
+  };
+  std::map<ze::Runtime *, Scratch> scratch_;
   struct Undo {
     uint32_t id;
     std::function<void()> inverse, drop;

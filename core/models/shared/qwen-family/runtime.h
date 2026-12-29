@@ -266,7 +266,9 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   };
   void record_prompt_attention(const PromptGemm &gemm, const Layer &layer, PromptCard *peer, PromptAttention &attn);
   enum Idle { idleA, idleB };
+  void load_exchanges(Card &card);
   void load_prompt(Card &card);
+  void record_passes();
 
   void wait_commit();  // until the last commit has run
   // rope_[slot] for a step whose first row of slot is at cell; check: refuse a cell of an image.
