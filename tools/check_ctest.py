@@ -9,28 +9,12 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from tools import check_child
-
-_SHARED = """ze_smoke moe step_rows topk gemm qgemm swiglu_limit dflash_attn attn yarn_kernel kv16"""
-_FLASH = """matvec gdn_chunk qwen4exp_hugetlb_kv_ckpt batch pack mtp_provider_gpu
-            dflash_provider_gpu dflash kl nemochonk_kernels pixtral_gpu"""
-_QWEN = """qwen4_gdn qwen4_features qwen4_hc qwen4_prompt_p2p qwen4_qsa_selection qwen4_gdn_chunk
-           qwen4_dflash_provider_gpu qwen4_dflash qwen4_mtp_provider_gpu qwen4_kl hugetlb_kv_ckpt"""
-
-
-def _names(stems: str) -> list[str]:
-    return [f"{stem}_test" for stem in stems.split()]
-
+from tools import check_cases, check_child
 
 REQUIRED = {
-    "flash-next": {"gpu": _names(f"{_SHARED} {_FLASH}"), "edges": _names("api vision encoder")},
-    "qwen4": {
-        "gpu": _names(f"{_SHARED} {_QWEN}"),
-        "matvec": _names("matvec"),
-        "edges": _names("qwen4_api qwen4_encoder"),
-    },
+    name: {step: list(tests) for step, tests in profile.suites} for name, profile in check_cases.PROFILES.items()
 }
-QWEN4_GPU_TESTS = "^(" + "|".join(f"{_SHARED} {_QWEN}".split()) + ")_test$"
+QWEN4_GPU_TESTS = "^(" + "|".join(n.removesuffix("_test") for n in REQUIRED["qwen4"]["gpu"]) + ")_test$"
 _Row = dict[str, Any]
 
 

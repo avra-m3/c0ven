@@ -68,6 +68,19 @@ int main() {
   EXPECT(mkdtemp(dir), "mkdtemp");
   const std::string d = dir;
 
+  using namespace engine::native;
+  constexpr auto match = [](const Source &) { return true; };
+  const Factory both[] = {{"one", match, nullptr}, {"two", match, nullptr}};
+  const engine::GgufIdentity header{"mock", {}};
+  const Source mock{d, &header, nullptr};
+  EXPECT(&select(mock, {both, 1}) == both, "one match");
+  try {
+    select(mock, both);
+    EXPECT(false, "two matches");
+  } catch (const std::runtime_error &error) {
+    EXPECT(std::string(error.what()).find("ambiguous") != std::string::npos, "ambiguous match");
+  }
+
   // The first shard alone gives the architecture: the others are never opened.
   const std::string ds = d + "/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00001-of-00006.gguf";
   write_gguf(ds, "deepseek41");

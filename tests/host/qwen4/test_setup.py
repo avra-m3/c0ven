@@ -18,7 +18,7 @@ from engine.models.qwen4.tensors import table_of
 from engine.models.qwen4exp.draft import COMMITTED, draft_per_card, read_gguf_mtp
 from engine.models.qwen4exp.tensors import FileTensor, TensorTable
 from engine.models.qwen_family import file_table, read_draft_shapes
-from engine.models.select import file_family
+from engine.models.select import Source, file_family, source
 from engine.models.shared.dflash import read_dflash_geometry
 from engine.process import architecture, model_module
 from tests.helpers import plan_options
@@ -54,6 +54,12 @@ def test_shared_architecture_dispatches_by_width(tmp_path: Path, width: int | fl
     if expected != "qwen4":
         with pytest.raises(SystemExit, match="disagrees with the file"):
             file_family(path, "qwen4")
+
+
+def test_shard_identity(tmp_path: Path):
+    first = tmp_path / "model-00001-of-00002.gguf"
+    write_width(first, 2048)
+    assert source(tmp_path / "model-00002-of-00002.gguf") == source(first) == Source("gguf", first, "qwen4")
 
 
 @pytest.mark.parametrize("replace_file", [True, False])

@@ -36,11 +36,6 @@ uint32_t bucket(uint32_t n, uint32_t tmax) {
 // p_kv16's groups along the positions' head rows, each taking every kKv16Groups-th set of 4.
 constexpr uint32_t kKv16Groups = 4096;
 
-// The most tiles the experts' assignments can take: every expert's last tile may be partial.
-uint32_t max_tiles(uint32_t T, uint32_t used, uint32_t experts) {
-  return (T * used + MOE_TILE - 1) / MOE_TILE + experts;
-}
-
 // The hyper-connections' down and inject products share a row padded to 16 floats.
 uint32_t lri_w(const Shape &s) { return (s.hc_lr + s.hc + 15) / 16 * 16; }
 
@@ -139,8 +134,9 @@ void Model::load_prompt(Card &card) {
   P.inv = u32(T * shape_.used);
   P.ntiles_c = u32(1);
   P.ntiles_s = u32(1);
-  P.tiles_c = reinterpret_cast<MoeTile *>(dev(max_tiles((uint32_t)T, shape_.used, shape_.experts) * sizeof(MoeTile)));
-  P.tiles_s = reinterpret_cast<MoeTile *>(dev(max_tiles((uint32_t)T, shape_.used, shape_.experts) * sizeof(MoeTile)));
+  const auto tile_bytes = kernel_layout::route_tiles(uint32_t(T), shape_.used, shape_.experts) * sizeof(MoeTile);
+  P.tiles_c = reinterpret_cast<MoeTile *>(dev(tile_bytes));
+  P.tiles_s = reinterpret_cast<MoeTile *>(dev(tile_bytes));
   P.shg = f32(T * card.ff);
   P.shu = f32(T * card.ff);
   P.shh = u16(T * card.ff);
@@ -165,8 +161,8 @@ void Model::load_prompt(Card &card) {
   P.w16 = u16(w16);
   if ((opt_.profile_routing || opt_.adapt_swaps) && card.c == 0) {
     const uint32_t z = 0;
-    P.prof = u32(shape_.layers * shape_.experts);
-    card.up->fill(P.prof, &z, 4, shape_.layers * shape_.experts * 4);
+    P.prof = u32(banks_->experts());
+    card.up->fill(P.prof, &z, 4, size_t(banks_->experts()) * 4);
     card.up->synchronize();
   }
   const uint32_t zero = 0;
@@ -191,7 +187,7 @@ void Model::record_prompt_copy(Card &card) {
     P.stage_map[l] = upload<int32_t>(card, host_layers_[l]->stage_of.data(), shape_.experts * 4);
   if (cold_ && P.stage_slot) {
     // Disk slots have no permanent host address. Wait for routing, even for a full chunk.
-    P.routed = static_cast<uint32_t *>(rt_->alloc_host(size_t(shape_.layers) * shape_.experts * 4));
+    P.routed = static_cast<uint32_t *>(rt_->alloc_host(size_t(banks_->experts()) * 4));
     if (!P.stage_cpu) {
       uint64_t bytes = 0;
       for (uint32_t l = card.l0; l < card.l1; ++l) bytes = std::max(bytes, host_layers_[l]->stg_bytes);
@@ -201,9 +197,9 @@ void Model::record_prompt_copy(Card &card) {
   }
   if (P.stage_slot && (copy_2d_arena_ || !P.stage_cpu)) P.copy = prompt_copies(card, staging_now(), copy_count_);
   if (P.stage_cpu && warm_hl) {
-    P.routed = static_cast<uint32_t *>(rt_->alloc_host((size_t)shape_.layers * shape_.experts * 4));
+    P.routed = static_cast<uint32_t *>(rt_->alloc_host(size_t(banks_->experts()) * 4));
     // Written once here, so the first chunk's reads of the counts take no page faults (fetch_experts counts them).
-    std::memset(P.routed, 0, (size_t)shape_.layers * shape_.experts * 4);
+    std::memset(P.routed, 0, size_t(banks_->experts()) * 4);
     // The staging buffer written once by the runtime, through an immediate list: pages touched through the mapping
     // before the runtime's first copy into them fault again after it (ADR-0065), so that copy comes first.
     ze::List warm(*rt_, card.dev, ze::List::immediate, true);
@@ -269,7 +265,7 @@ void Model::fetch_experts(uint32_t dev, const std::vector<std::vector<uint32_t>>
   auto one = [&](const HostLayer &hl, uint8_t *slot, uint32_t e) {
     const auto offset = (slot - P.stage) + uint64_t(hl.stage_of[e]) * hl.stg_bytes;
     uint8_t *to = P.stage_cpu ? P.stage_cpu + offset : P.stage_upload;
-    qwen_family::ExpertLeases lease{cold_.get(), {}};
+    qwen_family::ExpertLeases lease(cold_.get());
     hl.stage(to, c, lease.get(hl, e));
     if (copy) {
       copy->copy(P.stage + offset, to, hl.stg_bytes);
@@ -307,7 +303,7 @@ void Model::fetch_experts(uint32_t dev, const std::vector<std::vector<uint32_t>>
       done[e] = 1;
     }
     wait(routed);
-    const uint32_t *cnt = P.routed + (size_t)l * shape_.experts;
+    const uint32_t *cnt = P.routed + banks_->offsets()[l];
     for (uint32_t e : hl.uncached)
       if (cnt[e] > cpu_rows && !done[e]) one(hl, slot, e);
     if (P.stage_cpu) (void)ze::readback_mapped_byte(P.stage_cpu, wb);
@@ -338,7 +334,7 @@ void Model::rare_experts(uint32_t &l) {
     if (r == ZE_RESULT_NOT_READY) throw std::runtime_error("the chunk's list stopped signalling");
     ZE_CHECK(r);
     const HostLayer &hl = *host_layers_[l];
-    const uint32_t *cnt = P.routed + (size_t)l * shape_.experts;
+    const uint32_t *cnt = P.routed + banks_->offsets()[l];
     std::fill(uncached.begin(), uncached.end(), 0);
     for (uint32_t e : hl.uncached) uncached[e] = 1;
     rows.clear(), jobs.clear();
@@ -353,7 +349,7 @@ void Model::rare_experts(uint32_t &l) {
     }
     if (tok) {
       x.resize((size_t)tok * E), y.resize((size_t)tok * E), y16.resize((size_t)tok * E);
-      const bool pairs = quant_pairs_sigma(hl.shape.gate_type);  // p_moe_scatter's order of xg
+      const bool pairs = quant_pairs_sigma(hl.product.spec().gate_type);  // p_moe_scatter's order of xg
       pool_->run(rows.size(), [&](uint64_t i) {
         const Rows &g = rows[i];
         for (uint32_t j = 0; j < g.n; j++) {
@@ -363,7 +359,7 @@ void Model::rare_experts(uint32_t &l) {
             for (uint32_t k = 0; k + 3 < E; k += 4) std::swap(v[k + 1], v[k + 2]);
         }
       });
-      cpu_->compute_many(hl.shape, jobs, tok, x.data(), E, y.data(), E);
+      cpu_->compute_many(hl.product, jobs, tok, x.data(), E, y.data(), E);
       pool_->run(tok, [&](uint64_t i) {
         ggml_fp32_to_fp16_row(y.data() + i * E, reinterpret_cast<ggml_fp16_t *>(y16.data() + i * E), E);
       });
@@ -464,31 +460,70 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
   const uint32_t pstride = ppos_run();
   const float one = 1.0f;
   const uint32_t zero = 0;
-  const uint32_t nb_max = opt_.max_ctx / shape_.idx_block, mt = max_tiles(T, shape_.used, shape_.experts);
+  const uint32_t nb_max = opt_.max_ctx / shape_.idx_block;
+  const uint32_t mt = kernel_layout::route_tiles(T, shape_.used, shape_.experts);
   // tm tiles of 8 tokens and tn tiles of 16 rows a sub-group, sg sub-groups a work-group (kernels/gemm.cl): 8, 2
   // and 4, or for bf16 4, 2 or 1 and 4 (modules gemm_bf16_t4n<tn>), or 4, 2 and 9 or 11 (gemm_bf16_t4n2s<sg>). y2: a second
   // fp16 output, or null. nt and rows, for x and y from a row other than 0: where the count of tokens is, and the most.
-  auto gemm = [&](bool bf16, const uint16_t *W, uint32_t N, uint32_t K, const uint16_t *x, uint32_t ldx, void *y,
+  // Pack into the idle region: A during DeltaNet and attention, B during the mix, PLE and experts.
+  // When DFlash is enabled, P.s aliases the start of region B (P.m); leave it untouched when writing P.s.
+  enum Idle { idleA, idleB };
+  auto gemm = [&](Idle idle, const uint16_t *W, uint32_t N, uint32_t K, const uint16_t *x, uint32_t ldx, void *y,
                   uint32_t ldy, bool yhalf, uint32_t mode, float scale, ze_event_handle_t sig = nullptr,
                   uint32_t tm = 8, uint32_t tn = 2, uint16_t *y2 = nullptr, uint32_t sg = 4,
-                  const uint32_t *nt = nullptr, uint32_t rows = 0, uint32_t y2_r0 = 0, uint32_t y2_r1 = 0) {
-    uint32_t yh = yhalf ? 1 : 0;
+                  const uint32_t *nt = nullptr, uint32_t rows = 0, uint32_t y2_r0 = 0, uint32_t y2_r1 = 0,
+                  const Mat *m = nullptr) {
+    const uint32_t yh = yhalf ? 1 : 0;
     const uint32_t *n = nt ? nt : &pplan_->n;
     if (!rows) rows = T;
-    const auto gl = kernel_layout::select_gemm(lib_->arch(dev), bf16, N, K, rows, tm, tn, sg, false);
-    if (opt_.trace) L.label(std::string(bf16 ? "gemm_bf16 " : "gemm_f16 ") + std::to_string(N) + "x" + std::to_string(K));
+    const bool bf16 = !m;
+    const auto &arch = lib_->arch(dev);
+    uint8_t *scratch_base = P.reg[idle];
+    uint64_t scratch_bytes = P.reg_bytes[idle];
+    if (idle == idleB && df_on_ && y == static_cast<const void *>(P.s)) {
+      const uint64_t s_bytes = align256(static_cast<uint64_t>(T) * shape_.embd * 4);
+      scratch_base = scratch_bytes > s_bytes ? scratch_base + s_bytes : nullptr;
+      scratch_bytes = scratch_bytes > s_bytes ? scratch_bytes - s_bytes : 0;
+    }
+    const auto pl = scale == 1.0f
+                        ? kernel_layout::select_packed_gemm(arch, m != nullptr, N, K, rows, scratch_bytes, mode)
+                        : kernel_layout::PackedGemmLayout{};
+    const std::string base_mod = bf16 ? "gemm_bf16" : "gemm_f16";
+    if (m) {
+      std::string qmod = std::string("qgemm_") + ggml_type_label(m->type);
+      for (auto &ch : qmod) ch = (char)std::tolower(ch);
+      const uint32_t units = K / 32;
+      if (pl.enabled())
+        L.launch(kernel(dev, qmod, "dequant_packed"), {m->p, N, m->bpr, units, P.w16, card.grids},
+                 (units + 7) / 8, N / 8, 1, 64);
+      else
+        L.launch(kernel(dev, qmod, "dequant_f16"), {m->p, N, m->bpr, zero, units, P.w16, K, card.grids},
+                 (N * units + 63) / 64, 1, 1, 64);
+    }
+    if (pl.enabled()) {
+      auto *wp = m ? P.w16 : reinterpret_cast<uint16_t *>(scratch_base);
+      auto *xp = scratch_base + pl.weight_bytes;
+      auto pack = kernel(dev, base_mod, "pack_gemm");
+      if (!m) L.launch(pack, {W, N, K, K, n, zero, 1u, wp}, (K + 127) / 128, (N + 7) / 8, 1, 64);
+      for (uint32_t first = 0; first < rows; first += pl.capacity) {
+        const uint32_t count = std::min(rows - first, pl.capacity);
+        L.launch(pack, {x, count, K, ldx, n, first, zero, xp}, (K + 127) / 128, (count + 7) / 8, 1, 64);
+        if (opt_.trace) L.label(base_mod + " packed " + std::to_string(N) + "x" + std::to_string(K));
+        L.launch(kernel(dev, base_mod, "gemm_packed"),
+                 {wp, xp, N, K, n, first, count, y, ldy, yh, y2, pl.band, y2 ? y2_r0 : zero, y2 ? y2_r1 : zero},
+                 (N + 127) / 128, (count + 127) / 128, 1, 128, 1, 1, first + count == rows ? sig : nullptr);
+      }
+      return;
+    }
+    const auto gl = kernel_layout::select_gemm(arch, bf16, N, K, rows, tm, tn, sg, false);
+    if (opt_.trace) L.label(base_mod + " " + std::to_string(N) + "x" + std::to_string(K));
     L.launch(kernel(dev, gl.module, gl.kernel), {W, N, K, K, x, ldx, n, y, ldy, yh, mode, scale, y2, gl.band, y2_r0, y2_r1},
              gl.groups_n(N), gl.groups_t(rows), 1, gl.local_x, 1, 1, sig);
   };
-  auto dense = [&](const Mat &m, const uint16_t *x, uint32_t ldx, void *y, uint32_t ldy, bool yhalf,
+  auto dense = [&](Idle idle, const Mat &m, const uint16_t *x, uint32_t ldx, void *y, uint32_t ldy, bool yhalf,
                    uint16_t *y2 = nullptr, ze_event_handle_t sig = nullptr, uint32_t y2_r0 = 0,
                    uint32_t y2_r1 = 0) {
-    std::string mod = std::string("qgemm_") + ggml_type_label(m.type);
-    for (auto &ch : mod) ch = (char)std::tolower(ch);
-    const uint32_t units = m.K / 32;
-    L.launch(kernel(dev, mod, "dequant_f16"), {m.p, m.rows, m.bpr, zero, units, P.w16, m.K, card.grids},
-             (m.rows * units + 63) / 64, 1, 1, 64);
-    gemm(false, P.w16, m.rows, m.K, x, ldx, y, ldy, yhalf, 0, 1.0f, sig, 8, 2, y2, 4, nullptr, 0, y2_r0, y2_r1);
+    gemm(idle, P.w16, m.rows, m.K, x, ldx, y, ldy, yhalf, 0, 1.0f, sig, 8, 2, y2, 4, nullptr, T, y2_r0, y2_r1, &m);
   };
   // An exchange: the kernel that makes each card's fp16 partial also writes it into the other card's memory (with peer
   // access, docs/measurements/MEASUREMENTS.md#2026-10-15-prompt-exchange-stores) or into pinned host memory (pex_,
@@ -535,14 +570,14 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     const uint32_t lrw = lri_w(shape_), lr_cols = shape_.hc_lr + shape_.hc;
     float *lr = P.lr + (size_t)r0 * lrw;
     if (rows >= 1024)
-      gemm(true, Ly.hc_down[i], lr_cols, shape_.hc_dim(), nb, shape_.hc_dim(), lr, lrw, false, 0, one, nullptr, 4, 2,
+      gemm(idleB, Ly.hc_down[i], lr_cols, shape_.hc_dim(), nb, shape_.hc_dim(), lr, lrw, false, 0, one, nullptr, 4, 2,
            nullptr, (lr_cols + 31) / 32, nown, rows);
     else
-      gemm(true, Ly.hc_down[i], lr_cols, shape_.hc_dim(), nb, shape_.hc_dim(), lr, lrw, false, 0, one, nullptr, 4, 1,
+      gemm(idleB, Ly.hc_down[i], lr_cols, shape_.hc_dim(), nb, shape_.hc_dim(), lr, lrw, false, 0, one, nullptr, 4, 1,
            nullptr, 4, nown, rows);
     L.launch(q4("p_hc_lr"), {P.lr, lrw, pp, P.lrb, P.inj[i], r0, r1}, (lr_cols + 63) / 64, rows, 1,
              64);
-    gemm(true, Ly.hc_up[i], shape_.hc_dim(), shape_.hc_lr, P.lrb + (size_t)r0 * shape_.hc_lr, shape_.hc_lr,
+    gemm(idleB, Ly.hc_up[i], shape_.hc_dim(), shape_.hc_lr, P.lrb + (size_t)r0 * shape_.hc_lr, shape_.hc_lr,
          P.a + (size_t)r0 * shape_.hc_dim(), shape_.hc_dim(), true, 0, one, nullptr, 4, 2, nullptr, 4, nown, rows);
     const bool send = r1 - r0 < T;
     L.launch(q4("p_hc_mix"), {P.R, P.rr, Ly.hc_norm[i], P.a, pp, P.x16, P.xb, r0, r1, send ? peer->x16 : nullptr,
@@ -574,8 +609,8 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
       L.wait({(*pevents_)[pev(kNgram, 0, 0)]});
       // The rows as bf16, from host memory in one copy: a kernel reading them there is slow.
       L.copy(P.ub, pngram16_, (size_t)T * shape_.embd * 2);
-      gemm(true, card.ple_k, shape_.hc_dim(), shape_.embd, P.ub, shape_.embd, P.pk, shape_.hc_dim(), false, 0, one);
-      gemm(true, card.ple_v, shape_.embd, shape_.embd, P.ub, shape_.embd, P.pv, shape_.embd, false, 0, one);
+      gemm(idleB, card.ple_k, shape_.hc_dim(), shape_.embd, P.ub, shape_.embd, P.pk, shape_.hc_dim(), false, 0, one);
+      gemm(idleB, card.ple_v, shape_.embd, shape_.embd, P.ub, shape_.embd, P.pv, shape_.embd, false, 0, one);
       L.launch(q4("p_ple_gate"), {P.pk, P.R, card.ple_gk, card.ple_gq, pp, P.gates}, shape_.hc, T, 1, 256);
       L.launch(q4("p_ple_norm"), {P.pv, P.gates, card.ple_gc, pp, P.N}, shape_.hc, T, 1, 256);
       L.launch(q4("p_ple_conv"), {P.N, P.pv, P.gates, card.ple_conv, card.ple_hist, card.ple_stride, runs_p, P.R},
@@ -602,9 +637,10 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     auto sent = [&](uint32_t which) { return C > 1 ? (*pevents_)[pev(kEx, 2 * l + which, c)] : nullptr; };
     if (!Ly.attn) {
       const uint32_t nch = card.nch, nvo = card.nvh * shape_.gdn_d;
-      dense(Ly.qkv, P.x16, shape_.embd, P.m, nch, false);
-      dense(Ly.z, P.x16, shape_.embd, P.z, nvo, false);
-      gemm(true, Ly.ab, 2 * card.nvh, shape_.embd, P.xb, shape_.embd, P.ab, 2 * card.nvh, false, 0, one, nullptr, 4, 1);
+      dense(idleA, Ly.qkv, P.x16, shape_.embd, P.m, nch, false);
+      dense(idleA, Ly.z, P.x16, shape_.embd, P.z, nvo, false);
+      gemm(idleA, Ly.ab, 2 * card.nvh, shape_.embd, P.xb, shape_.embd, P.ab, 2 * card.nvh, false, 0, one, nullptr, 4,
+           1);
       L.launch(q4("p_gdn_conv"), {P.m, Ly.conv, Ly.conv_state, Ly.conv_stride, nch, runs_p, P.u}, (nch + 63) / 64, T,
                1, 64);
       L.launch(q4("p_gdn_conv_save"), {P.m, Ly.conv_state, Ly.conv_stride, nch, runs_p}, (nch + 63) / 64, 1, runs,
@@ -616,14 +652,14 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
                card.nvh * (shape_.gdn_d / Q_GDN_PROMPT_COLS), 1, runs, Q_GDN_PROMPT_GR * Q_GDN_PROMPT_COLS);
       L.launch(q4("p_gdn_out"), {P.raw, P.z, Ly.ssm_norm, card.nvh, pp, P.o16}, card.nvh, T, 1, shape_.gdn_d);
       uint16_t *p0_dst = peer_part(0);
-      dense(Ly.out, P.o16, nvo, P.part, shape_.embd, true, p0_dst, sent(0), p0_dst ? peer_r0 : zero,
+      dense(idleA, Ly.out, P.o16, nvo, P.part, shape_.embd, true, p0_dst, sent(0), p0_dst ? peer_r0 : zero,
             p0_dst ? peer_r1 : zero);
     } else {
       const uint32_t nqo = card.nq * shape_.att_key;
-      dense(Ly.q, P.x16, shape_.embd, P.Q, card.nq * 2 * shape_.att_key, false);
-      dense(Ly.k, P.x16, shape_.embd, P.K, card.nkv * shape_.att_key, false);
-      dense(Ly.v, P.x16, shape_.embd, P.V, card.nkv * shape_.att_key, false);
-      gemm(true, Ly.idx_w, (shape_.idx_h + 1) * shape_.idx_d, shape_.embd, P.xb, shape_.embd, P.iq,
+      dense(idleA, Ly.q, P.x16, shape_.embd, P.Q, card.nq * 2 * shape_.att_key, false);
+      dense(idleA, Ly.k, P.x16, shape_.embd, P.K, card.nkv * shape_.att_key, false);
+      dense(idleA, Ly.v, P.x16, shape_.embd, P.V, card.nkv * shape_.att_key, false);
+      gemm(idleA, Ly.idx_w, (shape_.idx_h + 1) * shape_.idx_d, shape_.embd, P.xb, shape_.embd, P.iq,
            (shape_.idx_h + 1) * shape_.idx_d, false, 0, one);
       L.launch(q4("p_attn_prep"), {P.Q, P.K, P.V, Ly.qn, Ly.kn, card.nq, card.nkv, Ly.kc, Ly.vc, card.ptab, npp_,
                                    runs_p, ppos_, pstride, P.qt, P.hp, kv_res_ ? P.kvst : nullptr,
@@ -712,21 +748,22 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
                  (T + pa.rows_per_wg - 1) / pa.rows_per_wg, 1, pa.local_x);
       }
       uint16_t *p0_dst = peer_part(0);
-      dense(Ly.o, P.o16, nqo, P.part, shape_.embd, true, p0_dst, sent(0), p0_dst ? peer_r0 : zero,
+      dense(idleA, Ly.o, P.o16, nqo, P.part, shape_.embd, true, p0_dst, sent(0), p0_dst ? peer_r0 : zero,
             p0_dst ? peer_r1 : zero);
     }
     exchange(l, 0, P.inj[0], Ly.hc_norm[1]);
 
     // The MoE block.
     hc_mix(Ly, 1, true, 2 * l + 1);
-    gemm(true, Ly.router, shape_.experts + 1, shape_.embd, P.xb, shape_.embd, P.rl, shape_.experts + 1, false, 0, one);
+    gemm(idleB, Ly.router, shape_.experts + 1, shape_.embd, P.xb, shape_.embd, P.rl, shape_.experts + 1, false, 0,
+         one);
     L.launch(q4("p_router"), {P.rl, pp, P.ids, P.w, shape_.experts}, (T + 3) / 4, 1, 1, 128);
     const uint32_t nasg = T * shape_.used;
     L.launch(q4("p_moe_count"), {P.ids, pp, P.cnt}, (nasg + 63) / 64, 1, 1, 64);
     if (fetch)
-      L.copy(P.routed + (size_t)l * shape_.experts, P.cnt, shape_.experts * 4, (*pevents_)[pev(kRouted, l, c)]);
+      L.copy(P.routed + banks_->offsets()[l], P.cnt, banks_->target()[l].experts * 4, (*pevents_)[pev(kRouted, l, c)]);
     L.launch(q4("p_moe_scan"), {P.cnt, Ly.slot_map, P.stage_map[l], P.base, P.cursor, P.tiles_c, P.ntiles_c,
-                                P.tiles_s, P.ntiles_s, P.prof ? P.prof + l * shape_.experts : nullptr,
+                                P.tiles_s, P.ntiles_s, P.prof ? P.prof + banks_->offsets()[l] : nullptr,
                                 cpu_rows, shape_.experts},
              1, 1, 1, MOE_SCAN_WG);
     L.launch(q4("p_moe_fill"), {P.ids, pp, P.base, P.cursor, P.inv}, (nasg + 63) / 64, 1, 1, 64);
@@ -752,10 +789,10 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
                {Ly.cache, Ly.slot_bytes, Ly.down_off, P.tiles_c, P.ntiles_c, E, dbpr, zero, P.hg, ff, P.yg, card.grids},
                E / 64, mt, 1, 64);
     }
-    dense(Ly.sh_gate, P.x16, shape_.embd, P.shg, ff, false);
-    dense(Ly.sh_up, P.x16, shape_.embd, P.shu, ff, false);
+    dense(idleB, Ly.sh_gate, P.x16, shape_.embd, P.shg, ff, false);
+    dense(idleB, Ly.sh_up, P.x16, shape_.embd, P.shu, ff, false);
     L.launch(q4("p_swiglu"), {P.shg, P.shu, ff, pp, P.shh}, (ff + 63) / 64, T, 1, 64);
-    dense(Ly.sh_down, P.shh, ff, P.s, shape_.embd, false);
+    dense(idleB, Ly.sh_down, P.shh, ff, P.s, shape_.embd, false);
     if (P.stage_slot) L.wait({(*pevents_)[pev(kStaged, l, c)]});
     if (cpu_rows) L.wait({(*pevents_)[pev(kCpu, l, c)]});
     if (!hl.pieces.empty())
@@ -810,6 +847,7 @@ std::vector<Candidate> Model::prompt(uint32_t slot, uint32_t pos0, const int32_t
 
 std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, uint32_t nruns, const int32_t *next,
                                                        uint32_t next_n) {
+  movement_.require_valid();
   if (ze::queue_stuck()) throw std::runtime_error("cannot run a prompt on a stuck queue");
   if (tmax_ == 0) throw std::runtime_error("the prompt path is off");
   if (nruns == 0 || nruns > PROMPT_MAX_RUNS) throw std::runtime_error("a prompt chunk takes 1 to 4 runs");
@@ -973,7 +1011,7 @@ std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, ui
   if (any_fetch) {
     order.resize(shape_.layers);
     for (uint32_t l = 0; l < shape_.layers; l++) {
-      const float *u = &use_[(size_t)l * shape_.experts];
+      const float *u = &use_[banks_->offsets()[l]];
       order[l] = host_layers_[l]->uncached;
       std::sort(order[l].begin(), order[l].end(),
                 [&](uint32_t a, uint32_t b) { return u[a] != u[b] ? u[a] > u[b] : a < b; });
@@ -1174,13 +1212,13 @@ std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, ui
 }
 
 std::vector<uint32_t> Model::routing_counts() const {
-  std::vector<uint32_t> v(shape_.layers * shape_.experts, 0);
+  std::vector<uint32_t> v(banks_->experts(), 0);
   for (uint32_t g = 0; g < ngroups(); g++) {
     const Card &card = group_card(g, 0);
     const PromptCard *P = card.pc.get();
     if (!P || !P->prof) continue;
-    const size_t off = (size_t)card.l0 * shape_.experts;
-    const size_t n = (size_t)(card.l1 - card.l0) * shape_.experts;
+    const size_t off = banks_->offsets()[card.l0];
+    const size_t n = banks_->offsets()[card.l1] - off;
     card.up->copy(v.data() + off, P->prof + off, n * 4);
     card.up->synchronize();
   }

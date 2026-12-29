@@ -52,6 +52,7 @@ struct MoeTimes {
 class Moe {
  public:
   static constexpr uint32_t max_capacity = 1u << 17;
+  static void check_banks(const shared::BankLayout &banks, uint32_t prompt_rows);
 
   Moe(ze::Runtime &rt, Router router, Residency &weights, uint32_t capacity, unsigned threads, bool rare_on_cpu = false);
   ~Moe();
@@ -105,7 +106,7 @@ class Moe {
   Products products() const;
 
   // At most eight sparse candidate exchanges in addition to the 73 mandatory rounds.
-  static constexpr uint32_t rounds = 81, layers = 28;
+  static constexpr uint32_t rounds = 81, layers = routed_layers;
   struct IO {
     const uint16_t *pre, *post;
     uint16_t *sum, *output;
@@ -123,12 +124,14 @@ class Moe {
   // and drains the split lists and releases both cards with one event per layer.
   double service(Pair &chain);
   MoeTimes result(uint32_t index) const;
-  // Borrow optional [plan row][expert] swap counters and [checkpoint layer][expert] prompt profile.
+  // Borrow optional swap counters and prompt profile. All three use the target bank rows.
   void enable_routing(std::vector<float> *use, std::vector<float> *prompt_use, std::vector<uint32_t> *profile = nullptr);
   // Choose replacements and read outgoing slots in the background. Keep placement fixed
   // until finish_swaps publishes up to limit choices between steps (zero discards them).
   void prepare_swaps(uint32_t limit);
   uint32_t finish_swaps(uint32_t limit);
+  // Throws if an upload could have overwritten part of an active slot.
+  void require_valid() const;
   bool swaps_ready() const;
   bool swaps_settled() const;
   // Mapped empty slots can receive host or disk experts in parallel with the current decode.

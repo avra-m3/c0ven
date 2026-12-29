@@ -18,17 +18,34 @@ void check(bool ok, const char *msg) {
 void refill_across_blocks() {
   engine::shared::KvShareVm<uint64_t> vm;
   vm.blk = 4;
-  vm.max_experts = 2;
+  const engine::shared::BankLayout banks({{0, 0, 3, 1, 8, 16, 8}, {1, 1, 2, 1, 8, 8, 8}}, {0, 1, 2});
+  vm.banks = banks;
   vm.slot_bytes = {7, 2};
   vm.cards.resize(1);
-  uint8_t wide[16]{}, narrow[4]{};
+  uint8_t wide[24]{}, narrow[4]{};
   vm.cards[0].cache = {{wide, 0, {}}, {narrow, 0, {}}};
   vm.cards[0].spare = {1, 2, 3};
-  std::vector<int32_t> a = {-1, -1}, b = {-1, -1};
-  std::vector<uint32_t> ua = {0, 1}, ub = {0, 1};
+  std::vector<int32_t> a = {-1, -1, -1}, b = {-1, -1};
+  std::vector<uint32_t> ua = {0, 1, 2}, ub = {0, 1};
   std::vector<std::span<const int32_t>> slots = {a, b};
   std::vector<std::span<const uint32_t>> uncached = {ua, ub};
-  const std::vector<float> use = {9, 8, 7, 6};
+  const std::vector<float> use = {9, 8, 0, 7, 6};
+
+  check(vm.cache_slots(0, 7) == 3 && vm.cache_slots(1, 7) == 2, "capacity stops at each bank's width");
+  try {
+    vm.map_cache_for_slot(1, 2);
+    check(false, "accepted a slot outside the bank");
+  } catch (const std::invalid_argument &) {
+  }
+  vm.cards.push_back(vm.cards.front());
+  vm.cards.back().spare.resize(1);
+  try {
+    vm.map_cache_for_slot(0, 0);
+    check(false, "accepted a mapping beyond the second rank's spare blocks");
+  } catch (const std::logic_error &) {
+    check(vm.cards.front().spare.size() == 3 && vm.remapper.empty(), "partial mapping on a short rank");
+  }
+  vm.cards.pop_back();
 
   const auto first = vm.plan_refills(use, slots, uncached, 2);
   check(first.size() == 2 && first[0].layer == 0 && first[0].expert == 0 && first[0].slot == 0,
@@ -57,7 +74,7 @@ int main() {
 
   KvShareVm<uint64_t> vm;
   vm.blk = kBlk;
-  vm.max_experts = kExperts;
+  vm.banks = {kLayers, kExperts};
   vm.slot_bytes = {1ull << 20, 1ull << 20};  // 2 experts per 2 MiB block
   // 2 KV regions, 1 MiB per page (div 1): fixed backs 2 pages (2 MiB = 1 block), dynamic holds up to 126 more.
   vm.kv_specs = {{1ull << 20, 1, kCap}, {1ull << 20, 1, kCap}};

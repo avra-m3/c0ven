@@ -8,6 +8,7 @@
 #include <functional>
 #include <iterator>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -127,7 +128,8 @@ std::vector<float> run_many(CpuExperts &cpu, const ExpertShape &s, const std::ve
     jobs.push_back({ew, job.tok, w[j++]});
   }
   std::vector<float> y((size_t)kTokens * s.n_embd);
-  cpu.compute_many(s, jobs, kTokens, x.data(), s.n_embd, y.data(), s.n_embd);
+  const CpuProduct product(ExpertProduct::swiglu(s));
+  cpu.compute_many(product, jobs, kTokens, x.data(), s.n_embd, y.data(), s.n_embd);
   return y;
 }
 
@@ -314,8 +316,65 @@ void check_job_tiles(CpuExperts &cpu) {
     cpu.compute_many(mx, {{packed, 0, 1}}, 1, x.data() + t * xs, xs, want.data() + scatter.back() * ys,
                      ys, {&first, 1});
   }
-  EXPECT(cpu.compute_many(mx, jobs, n, x.data(), xs, got.data(), ys, scatter) == 2, "lost a scatter group");
+  const CpuProduct product(ExpertProduct::relu2(E, F, ExpertOutput::rank_scatter));
+  EXPECT(cpu.compute_many(product, jobs, n, x.data(), xs, got.data(), ys, scatter) == 2, "lost a scatter group");
   EXPECT(differing(got, want) == 0, "scatter changed a product or wrote outside its rows");
+}
+
+void check_bindings(CpuExperts &cpu, Pool &pool) {
+  auto reject = [](auto fn) {
+    try {
+      fn();
+      EXPECT(false, "accepted an unsupported expert product");
+    } catch (const std::invalid_argument &) {
+    }
+  };
+  const auto before = pool.runs_started();
+  auto gated = ExpertProduct::swiglu({QT_Q4_K, QT_Q6_K, 2048, 512});
+  const CpuProduct q(gated);
+  EXPECT(q.bytes().gate == 144 * 8 * 512 && q.bytes().gate == q.bytes().up && q.bytes().down == 210 * 2 * 2048,
+         "gated matrix extents");
+  auto bad = gated;
+  bad.gate_type = bad.down_type = QT_MXFP4;
+  reject([&] { (void)CpuProduct(bad); });
+  bad = gated;
+  bad.output = ExpertOutput::rank_scatter;
+  reject([&] { (void)CpuProduct(bad); });
+  bad = gated;
+  bad.outputs = 1024;
+  reject([&] { (void)CpuProduct(bad); });
+  bad = gated;
+  bad.inputs = 2047;
+  bad.outputs = 2047;
+  reject([&] { (void)CpuProduct(bad); });
+  bad = gated;
+  bad.down_type = UINT32_MAX;
+  reject([&] { (void)CpuProduct(bad); });
+  auto planes = ExpertProduct::relu2(768, 4096, ExpertOutput::rank_scatter);
+  const CpuProduct nano(planes);
+  EXPECT(nano.bytes().gate == 1572864 && !nano.bytes().up && nano.bytes().down_scales == 98304,
+         "separate code and scale extents");
+  planes.limit = 0;
+  reject([&] { (void)CpuProduct(planes); });
+  uint8_t bytes[4]{};
+  ExpertWeights view{bytes, bytes + 1, bytes + 2, 2};
+  q.validate(view);
+  view.down_blocks[0] = 2;
+  reject([&] { q.validate(view); });
+  view.down_parts = 1;
+  view.down_blocks[0] = 0;
+  view.up = nullptr;
+  reject([&] { q.validate(view); });
+  view.gate_scales = bytes + 1;
+  reject([&] { nano.validate(view); });
+  view.down_scales = bytes + 3;
+  nano.validate(view);
+  float x[768]{}, y[768]{};
+  const size_t row = 0;
+  reject([&] { cpu.compute_many(nano, {{view, 0}}, 1, x, 768, y, 768); });
+  reject([&] { cpu.compute_many(nano, {{view, 1}}, 1, x, 768, y, 768, {&row, 1}); });
+  reject([&] { cpu.compute_many(nano, {{view, 0}}, 1, x, 768, y, 767, {&row, 1}); });
+  EXPECT(pool.runs_started() == before, "an invalid product reached the pool");
 }
 
 }  // namespace
@@ -332,6 +391,7 @@ int main() {
   ggml_cpu_init();
   Pool pool(7);
   CpuExperts cpu(pool);
+  check_bindings(cpu, pool);
   check_file_down_types(cpu);
   for (const ggml_type t : kBlockTypes) {
     check_shape(cpu, pool, t, t, 5120, 2304, 256, true, false);

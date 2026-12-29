@@ -83,7 +83,7 @@ tokens, while the reference has 4,159.
 
 ### NemoChonk Nano
 
-C0ven `b053f8c1` runs the BF16 path on two B60s limited to 22 GiB each, with one slot at 8,192 tokens.
+C0ven `b053f8c1` runs the BF16 path on two B60s with the cache sizes below, one slot and a context of 8,192 tokens.
 Each of six fresh servers per setting handles one uncached greedy request. The server times 2,509
 prompt tokens and the last 95 of 96 output tokens.
 

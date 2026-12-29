@@ -17,6 +17,14 @@ int main() try {
   if (expert_order<uint64_t>(6, 2, 1, {}) != Order{0, 1, 2, 3, 4, 5})
     throw std::runtime_error("missing profile must cache the first IDs");
 
+  if (expert_order(3, 1, std::span(profile).last(3)) != Order{2, 0, 1})
+    throw std::runtime_error("row with independent expert count");
+  try {
+    expert_order(3, 1, std::span(profile));
+    throw std::runtime_error("accepted oversized bank profile");
+  } catch (const std::out_of_range &) {
+  }
+
   // The second layer already has decode counts. A prompt adds to them, with 20 rows per decode token.
   std::vector<float> use{1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 0, 0, 2};
   const std::array<uint32_t, 16> prompt{1, 0, 0, 0, 0, 0, 0, 0, 0, 20, 0, 0, 20, 20, 0, 20};

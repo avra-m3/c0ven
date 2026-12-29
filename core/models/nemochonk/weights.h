@@ -15,6 +15,8 @@ struct Json;
 
 namespace nemochonk {
 
+inline constexpr uint32_t routed_layers = 28;
+
 enum class Transform { direct, updates, read, write, retention, decay };
 
 enum class SplitAxis { whole, rows, columns };

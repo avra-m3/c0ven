@@ -43,11 +43,11 @@ void Model::run_decode(uint32_t key, bool kvs, const StepIn *rows, uint32_t n, S
   };
 
   std::vector<CpuExperts::Job> jobs;
-  qwen_family::ExpertLeases leases{cold_.get(), {}};
+  qwen_family::ExpertLeases leases(cold_.get());
   std::vector<float> xs(size_t(n) * E);
   auto compute = [&](uint32_t l) {
     jobs.clear();
-    leases.held.clear();
+    leases.retire();
     HostLayer &hl = *host_layers_[l];
     for (uint32_t r = 0; r < n; r++) {
       MissJob &J = jobs_[size_t(l) * STEP_MAX_ROWS + r];
@@ -61,7 +61,7 @@ void Model::run_decode(uint32_t key, bool kvs, const StepIn *rows, uint32_t n, S
     stats_.misses += (uint32_t)jobs.size();
     stats_.layers_missed++;
     stats_.distinct_misses +=
-        cpu_->compute_many(hl.shape, jobs, n, xs.data(), E, cpu_y_ + size_t(l) * STEP_MAX_ROWS * E, E);
+        cpu_->compute_many(hl.product, jobs, n, xs.data(), E, cpu_y_ + size_t(l) * STEP_MAX_ROWS * E, E);
     if (host_poll_)
       std::atomic_ref<uint32_t>(ans_seq_[16 * l]).store(step, std::memory_order_release);
     else

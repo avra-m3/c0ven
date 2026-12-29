@@ -201,6 +201,9 @@ struct NgramStats {
 };
 
 class Drafter;
+namespace shared {
+class BankLayout;
+}
 
 // The calls the C ABI's code makes on an open model. They run on one thread at a time: the engine thread, or a C ABI
 // call's while the engine thread waits idle (docs/adr/0077-one-thread-uses-the-cards.md). "Between steps" means no
@@ -324,6 +327,9 @@ class Model {
   // Prompt routing counts by checkpoint layer and expert, or empty when unavailable. Read between steps.
   virtual uint32_t routing_width() const { return 0; }  // experts per checkpoint layer
   virtual std::vector<uint32_t> routing_counts() const { return {}; }
+  // Target rows in execution order, with no padding for non-routed layers. The layout lives with the model.
+  virtual const shared::BankLayout *expert_banks() const { return nullptr; }
+  virtual std::vector<uint32_t> bank_routing_counts() const { return routing_counts(); }
 
   // Adaptive swaps of the cached experts: note_prompt_routing adds the last prompt chunk's routing to the counts, or
   // with add false drops it;

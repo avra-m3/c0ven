@@ -47,15 +47,35 @@ The tests that exist ([DEVELOPING.md](DEVELOPING.md#tests) describes each):
 | 2 | `ze_smoke_test`, `topk_test`, `gemm_test`'s DPAS layout check | some builtins |
 | 3 | `matvec_test`, `moe_test`, `step_rows_test`, `gemm_test`, `qgemm_test`, `swiglu_limit_test`, `attn_test`, `kv16_test`, `vision_test`, `pixtral_gpu_test`, `nemochonk_kernels_test` | |
 | 4 | `encoder_test` | a text layer |
-| 5 | `kl_test`, `api_test`, the tokenizer check in `tests/end_to_end/`, `nemochonk_slots` (run by hand) | free-running |
+| 5 | `kl_test`, `api_test`, the tokenizer check in `tests/end_to_end/`, [Nano checks](#nano-checks) | free-running |
 | 6 | `batch_test`, `pack_test`, `hugetlb_kv_ckpt_test`, `qwen4exp_hugetlb_kv_ckpt_test`, `api_test`'s drafting and swap cases | two runs, worker counts |
 
-To check Nano DFlash 2, run `nemochonk_slots MODEL_DIR PROFILE CARDS dflash DRAFT_DIR`.
-Use an indexed Nano checkpoint, a target-only routing profile, [one to eight cards](OPTIONS.md#card-groups) and the
-[Nano DFlash 2 directory](MODEL_FILES.md#nemochonk-nano). The test accepts zero or three of seven proposals
-and compares the committed recurrent state and KV with a serial replay of the same inputs. It repeats
-after sleep and wake. `NANO_TEST_STREAM=1` uses eight resident KV cells per slot. With a
-[vocabulary map](MODEL_FILES.md#a-smaller-dflash-output-vocabulary) the test also checks the draft IDs.
+### Nano checks
+
+`tools.check_nano` verifies the [pinned files](MODEL_FILES.md#nemochonk-nano) and plans a placement on the
+selected cards. Run one case at a time. The default is one card. To hash the files outside a card reservation,
+write an identity cache and reuse it only on the same trusted machine:
+
+```sh
+python -m tools.check_nano --offline --model "$FLASH_NANO_DIR" --write-identities checked.json
+python -m tools.check_nano --model "$FLASH_NANO_DIR" --identities checked.json --dump before.bin
+python -m tools.check_nano --model "$FLASH_NANO_DIR" --identities checked.json --before before.bin --dump after.bin
+```
+
+The default case scores the target alone, from the indexed checkpoint or the MXFP4 GGUF. It reports each
+segment and the four text segments together. The [Nano reference](measurements/REFERENCE_OUTPUTS.md)
+has no absolute gate. `--before` compares matched positions and requires an identical dump, including
+the agent segment. `--prefix N` consumes the first N tokens through the prompt path and scores the suffix.
+Use the same prefix and placement on both runs.
+
+For indexed checkpoints, `--case slots` checks replay, checkpoints and page reuse. `--case mtp` exercises
+the embedded NextN head. `--case share` fills the KV pool, lends the released blocks to experts and
+checks the cache after sleep and wake. It needs a whole KV pool and enough host experts to lend blocks.
+`--case dflash --dflash DIR` accepts zero or three of seven proposals and checks
+the committed recurrent state and KV against serial replay, including after sleep and wake. With a
+[vocabulary map](MODEL_FILES.md#a-smaller-dflash-output-vocabulary) it also checks the draft IDs.
+`--streamed` keeps eight KV cells per slot for slots, MTP or DFlash. Pass `--cards N` for a
+[larger group](OPTIONS.md#card-groups).
 
 ## Tolerances
 
@@ -74,6 +94,19 @@ says otherwise.
 | The same for Qwen4 (`qwen4_kl_test`) | mean KL at most 0.120, top-1 agreement at least 88.5% | set for UD-Q4_K_XL, which gives 0.106 and 89.7% in the engine and 0.108 and 89.2% in llama.cpp ([record](measurements/MEASUREMENTS.md#2026-12-24-kl-qwen4-llamacpp)). UD-Q6_K_XL is held to the same gate |
 
 ## Test data
+
+`qwen4_api_test` selects its greedy tokens from GGUF metadata and the first routed gate's encoding.
+The check runner verifies the shards and passes the expected quant as `QWEN4_API_QUANT`.
+A mismatch fails before the first device load.
+
+The token IDs in `core/tests/api_test.c` use llama.cpp
+[b13597](https://github.com/ggml-org/llama.cpp/commit/cbaade73f34790b5c1df0127cb878bc1bc81e974),
+CPU greedy sampling on each pinned UD-Q4_K_XL and UD-Q6_K_XL file. Use the rendered prompt IDs
+there, a fresh 512-token context for each prompt, no extra BOS, and no eager mmap prefetch.
+The code prompt checks the common 13-token prefix. At the next token the reference branches
+differ. Feed each quant's first 14 tokens to check its remaining 18, both whole and in windows.
+The arithmetic prompt checks all 16 reference tokens. Replays compare all 32 code tokens from
+the same placement.
 
 From a clean checkout, choose a model directory on a filesystem that supports direct reads
 ([MODEL_FILES.md](MODEL_FILES.md)). These commands need no GPU. The download includes both Qwen4

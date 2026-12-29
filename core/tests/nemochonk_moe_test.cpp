@@ -22,6 +22,8 @@ const uint8_t *decode_cache[2]{};
 bool stuck, probe_timeout, fail_free, lose_stage;
 void *stage;
 bool reject_recording, fail_upload;
+int fail_copy_rank = -1;
+const ResidentExpert *check_before_wait;
 unsigned gates;
 std::map<const ze::List *, std::vector<uint32_t *>> requests;
 unsigned poll_mask = 3, joins, signals;
@@ -86,6 +88,8 @@ void borrowed_slots(ze::Runtime &rt, Router router, Residency &w) {
     for (unsigned id : {0, 2, 3})
       EXPECT(w.experts[id].tier == Tier::disk && !w.experts[id].data, "lost disk position");
   };
+  const shared::RefillChoice duplicate[] = {{0, 0, 0}, {0, 2, 0}};
+  invalid([&] { moe.prepare_refills(duplicate); }, "duplicate slot");
   fail_upload = true;
   moe.prepare_refills(batch);
   try {
@@ -106,6 +110,21 @@ void borrowed_slots(ze::Runtime &rt, Router router, Residency &w) {
   EXPECT(e.data[0] == 0x51 && e.data1[half - 1] == 0x18, "wrong rank offset");
   std::fill(host.begin(), host.end(), 0);
   const shared::LayerEvict evict{0, 0, {3, 2, 1, 0}, {}};
+  const shared::LayerEvict bad{0, 0, {3, 3}, {}};
+  try {
+    moe.prepare_evictions({&bad, 1});
+    EXPECT(false, "duplicate victim");
+  } catch (const std::logic_error &) {
+  }
+  fail_copy_rank = 1;
+  moe.prepare_evictions({&evict, 1});
+  try {
+    moe.finish_evictions();
+    EXPECT(false, "ignored failed victim download");
+  } catch (const std::runtime_error &) {
+  }
+  moe.finish_evictions();
+  EXPECT(moe.swaps_settled(), "failed eviction pending");
   moe.prepare_evictions({&evict, 1});
   for (uint32_t i = 0; i < 4; ++i)
     EXPECT(w.experts[i].tier == Tier::gpu && w.experts[i].slot == i, "early eviction");
@@ -113,6 +132,55 @@ void borrowed_slots(ze::Runtime &rt, Router router, Residency &w) {
   check_old();
   EXPECT(host[0] == 0x51 && host.back() == 0x18, "host expert not restored");
   w.experts[1] = saved;
+}
+
+void exchanges(ze::Runtime &rt, Router router, Residency &w) {
+  std::vector<float> use(w.banks.experts());
+  std::vector<uint8_t> host(Experts::slot_bytes, 0x36);
+  const std::vector<ResidentExpert> saved(w.experts.begin(), w.experts.begin() + 4);
+  Moe moe(rt, router, w, 1, 1);
+  auto row = w.row(0);
+  row[1].tier = Tier::host;
+  row[1].data = host.data();
+  const shared::RefillChoice seed{0, 0, 0};
+  moe.prepare_refills({&seed, 1});
+  EXPECT(moe.finish_swaps(1) == 1, "seed slot");
+  const shared::RefillChoice occupied{0, 3, 0};
+  invalid([&] { moe.prepare_refills({&occupied, 1}); }, "live slot");
+  moe.enable_routing(&use, nullptr);
+  use[2] = 10;
+  moe.prepare_swaps(1);
+  EXPECT(moe.finish_swaps(0) == 0 && row[0].tier == Tier::gpu, "canceled promotion");
+  check_before_wait = &row[0];
+  moe.prepare_swaps(1);
+  EXPECT(moe.finish_swaps(1) == 1 && row[2].tier == Tier::gpu && row[0].tier == Tier::disk, "disk to GPU");
+  check_before_wait = &row[2];
+  use[1] = 100;
+  moe.prepare_swaps(1);
+  EXPECT(moe.finish_swaps(1) == 1 && row[1].tier == Tier::gpu && row[2].tier == Tier::host &&
+             row[1].data[0] == 0x36 && row[1].data1[0] == 0x36, "RAM to GPU");
+  check_before_wait = &row[1];
+  use[3] = 50;
+  moe.prepare_swaps(1);
+  EXPECT(moe.finish_swaps(1) == 1 && row[3].tier == Tier::host && row[2].tier == Tier::disk, "disk to RAM");
+  moe.finish_swaps(0);
+  EXPECT(row[3].data == host.data() && host[0] == 0, "retire promotion buffer");
+  use[2] = 500;
+  fail_copy_rank = 1;
+  moe.prepare_swaps(1);
+  try {
+    moe.finish_swaps(1);
+    EXPECT(false, "ignored split upload failure");
+  } catch (const std::runtime_error &) {
+  }
+  check_before_wait = nullptr;
+  EXPECT(row[1].tier == Tier::gpu && row[2].tier == Tier::disk, "published partial upload");
+  try {
+    moe.require_valid();
+    EXPECT(false, "read half overwritten slot");
+  } catch (const std::runtime_error &) {
+  }
+  std::copy(saved.begin(), saved.end(), row.begin());
 }
 
 void capacity(ze::Runtime &rt, Router router, Residency &w) {
@@ -235,7 +303,10 @@ void prefetch_cards(ze::Runtime &rt, Router router, Residency &w) {
   Moe moe(rt, router, w, 1, 1);
   EXPECT(moe.can_prefetch(), "expected whole-layer prefetch");
   std::vector<float> counts(Moe::layers * Router::experts);
-  moe.enable_routing(nullptr, &counts);
+  std::vector<uint32_t> profile(counts.size() - 1);
+  invalid([&] { moe.enable_routing(nullptr, &counts, &profile); }, "truncated routing profile");
+  profile.resize(counts.size());
+  moe.enable_routing(nullptr, &counts, &profile);
   Pair pair(rt, router.hc.lib, 1);
   pair.begin();
   for (unsigned c : {0, 1}) moe.prefetch_gate(pair.list(c), c, 0, 1, nullptr);
@@ -248,7 +319,7 @@ void prefetch_cards(ze::Runtime &rt, Router router, Residency &w) {
   moe.run_pair(0, 1, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, true);
   EXPECT(gates == recorded, "invalid call consumed the prefetched gate");
   // The recording driver leaves the router output at zero.
-  EXPECT(counts[0] == Router::used, "prefetched prompt did not count each route once");
+  EXPECT(counts[0] == Router::used && profile[0] == Router::used, "prefetched prompt did not count each route once");
   for (auto &e : w.experts) {
     e.tier = Tier::disk;
     e.slot = UINT32_MAX;
@@ -419,7 +490,10 @@ void List::close() {}
 void List::execute() {
   for (auto *word : requests[this]) *word = 1;
 }
-void List::synchronize() {}
+void List::synchronize() {
+  if (check_before_wait)
+    EXPECT(check_before_wait->tier == Tier::gpu && check_before_wait->slot == 0, "published before rank %u", card_);
+}
 void List::split() { parts_.push_back({}); }
 void List::execute_part(uint32_t part) {
   if (!part) executed[card_] = drained[card_] = 0;
@@ -442,7 +516,8 @@ void List::copy_rows(void *, size_t, const void *, size_t, size_t, size_t) {
   EXPECT(false, "unexpected pitched copy");
 }
 void List::copy(void *dst, const void *src, size_t bytes, ze_event_handle_t, std::initializer_list<ze_event_handle_t>) {
-  if (fail_upload) {
+  if (fail_upload || fail_copy_rank == int(card_)) {
+    fail_copy_rank = -1;
     fail_upload = false;
     throw std::runtime_error("injected trunk copy failure");
   }
@@ -486,6 +561,7 @@ void exercise(uint32_t cards = 2) {
   if (poll_mask == 3) {
     capacity(rt, router, w);
     borrowed_slots(rt, router, w);
+    exchanges(rt, router, w);
     decode_norms(rt, router, w);
     projection_failure(rt, router, w);
     prefetch_cards(rt, router, w);

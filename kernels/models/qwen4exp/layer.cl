@@ -141,6 +141,20 @@ REQD_XMX_SG __kernel void hc_up_mix_xmx(__global const ushort *W, __global const
     xmx_a8_store(xs[m], xa + (ulong)m * (Q_EMBD + Q_EMBD / 8), Q_EMBD, get_group_id(0));
 }
 
+#ifdef ENGINE_HPG
+#include "qwen-family/hc_up_mix_hpg.h"
+
+// Same 7-argument contract as hc_up_mix_xmx. Groups (Q_HC_DIM / 128), 256 (16 sub-groups of 16 lanes).
+REQD_SG __kernel void hc_up_mix_hpg(__global const ushort *W, __global const ushort *lrb, __global const float *n,
+                                    __global const StepPlan *plan, __global float *x, __global uchar *xa,
+                                    __global ushort *xb) {
+  __local uint lru[HC_UP_HPG_TILE][Q_HC_LR / 2];
+  __local float ns[HC_UP_HPG_TILE][Q_HC][32];
+  __local float xs[HC_UP_HPG_TILE][32];
+  hc_up_mix_hpg_impl(W, lrb, n, plan, x, xa, xb, lru, ns, xs);
+}
+#endif
+
 // Keep the Xe2 expansion identical to the standalone combine.
 #define HC_INJECT(y)                                                                                         \
   for (uint s = 0; s < Q_HC; s++)                                                                            \

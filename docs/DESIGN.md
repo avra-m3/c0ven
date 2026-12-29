@@ -762,8 +762,8 @@ low, and back to the cache, with the most used uncached experts, when many are f
 exactly from run to run only with `--deterministic`, which turns swaps off
 ([ADR-0029](adr/0029-the-engine-process-drafts-and-swaps.md)), and the CPU's part in a short chunk
 ([ADR-0072](adr/0072-on-one-card-the-cpu-computes-a-short-chunks-rarest-experts.md)).
-A round holds the engine thread only to append the halves' copies, switch the maps and wait for the cards' copies,
-about 3 ms; the swap thread chooses the next round's swaps and builds their halves from the arena behind the steps
+The engine thread submits the copies and [publishes the maps](adr/0137-expert-lifetimes.md)
+after every rank finishes. The swap thread chooses the next swaps and packs the halves behind the steps
 ([the record](measurements/MEASUREMENTS.md#2026-10-20-swap-round-behind-the-steps)).
 Once no plan has come for 100 ms, the engine thread keeps running rounds on the counts as they stand, without decaying
 them, one each time the swap thread is done, until a round chooses nothing: the cache catches up with the routing,

@@ -1,0 +1,5 @@
+role	id	layer	experts	used	inputs	hidden	outputs	cut
+target	17	2	64	4	768	4096	768	0
+target	21	2	256	8	2048	512	2048	4
+target	33	6	160	5	1024	256	512	8
+draft	40	0	96	4	512	256	512	0

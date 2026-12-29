@@ -20,7 +20,11 @@
 
 static inline float silu(float x) { return x / (1.0f + exp(-x)); }
 
-#ifndef HAS_UNIT_RAW
+#if defined(ENGINE_HPG) && !defined(LAYOUT_FILE) && QG_WIDTH == 64
+#define PACK_DENSE
+#endif
+
+#if !defined(HAS_UNIT_RAW) || defined(PACK_DENSE)
 // The 32 values of a unit as 16 pairs of fp16 in their own order: b0 for values 0-15, b1 for 16-31.
 static inline void unit_to_f16(const uint w[8], float lo, float hi, float mn, float mh, int8 *b0, int8 *b1) {
   uint p[16];
@@ -41,6 +45,22 @@ static inline void decode_pairs_own(__global const uchar *W, ulong n, ulong k, u
   float lo, hi, mn, mh;
   decode_unit(W, n, k, s, w, &lo, &hi, &mn, &mh GRID_ARG);
   unit_to_f16(w, lo, hi, mn, mh, &b[0], &b[1]);
+}
+#endif
+
+#ifdef PACK_DENSE
+// Rows come in full groups of eight. Each lane writes one row of two successive DPAS B tiles.
+REQD_XMX_SG __kernel void dequant_packed(__global const uchar *W, uint rows, uint bpr, uint units,
+                                        __global uint *out, __global const uchar *grids) {
+  LOAD_GRID(grids)
+  const uint u = get_group_id(0) * QG_SG + sg_id();
+  if (u >= units) return;
+  const uint group = get_group_id(1), r = group * 8 + sg_lane();
+  int8 b[2];
+  decode_pairs_own(W, (ulong)rows * bpr, (ulong)r * bpr + u / UNITS_PER_BLOCK, u % UNITS_PER_BLOCK, b GRID_ARG);
+  __global uint *dst = out + ((ulong)group * units + u) * 128;
+  xmx_pack_tile(dst, b[0]);
+  xmx_pack_tile(dst + 64, b[1]);
 }
 #endif
 

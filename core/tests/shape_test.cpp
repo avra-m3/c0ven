@@ -9,6 +9,7 @@
 #include "models/qwen4exp/kernel_sizes.h"
 #include "models/qwen4exp/layout.h"
 #include "models/qwen4exp/shape.h"
+#include "models/shared/qwen-family/banks.h"
 #include "test_util.h"
 
 using engine::GgufTensor;
@@ -174,6 +175,14 @@ int main() {
     Tensors t = tensors_for(kExperts, 24);
     t["output.weight"].shape[1] = 1000;
     const auto s = read_shape(m, t);
+    const auto banks = engine::qwen_family::bank_layout(s);
+    const auto &last = banks.target().back();
+    EXPECT(last.id == s.layers - 1 && last.layer == last.id && last.experts == kExperts && last.used == Q_USED,
+           "target bank IDs and routing width");
+    EXPECT(last.inputs == Q_EMBD && last.hidden == kFF && last.outputs == Q_EMBD && banks.draft().empty(),
+           "expert dimensions");
+    EXPECT(banks.experts() == s.layers * kExperts && banks.blocks(1, s.layers) == std::make_pair(1u, s.layers),
+           "target expert rows and cuts");
     EXPECT(shape_mismatches(s, t).empty(), "24 layers: '%s'", shape_mismatches(s, t).at(0).c_str());
     EXPECT(s.layers == 24 && s.vocab == 1000, "the file's sizes");
     EXPECT(s.attn(3) && !s.attn(4) && s.attn(23) && s.attn_layers() == 6, "which layers are attention");
