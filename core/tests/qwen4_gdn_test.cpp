@@ -74,5 +74,23 @@ int main() {
       EXPECT(!std::memcmp(state[0], state[t], slots * stride * sizeof(float)), "mode %u variant %d: state differs",
              mode, t);
     }
+    if (plan->window) {
+      // Replay just the accepted rows as ordinary single-token steps, including the gap between runs.
+      std::copy_n(initial, slots * stride, state[1]);
+      plan->window = 0;
+      plan->apart = 1;
+      plan->nrows = 1;
+      auto recur = lib.get(0, "qwen4_35b", "gdn_recur");
+      for (uint32_t i = 0; i < cp->nruns; i++) {
+        const auto &run = cp->runs[i];
+        plan->rows[0].slot = run.slot;
+        for (uint32_t r = run.row0; r < run.row0 + run.n; r++) {
+          list.launch(recur, {u + r * nch, nch, ab + r * 2 * H, A, dt, gb[1], z + r * K, state[1], stride,
+                              norm, KH, H, plan, out[1], oa[1]}, H, 1, 1, D * GDN_PARTS);
+          list.synchronize();
+        }
+      }
+      EXPECT(!std::memcmp(state[0], state[1], slots * stride * sizeof(float)), "commit differs from decode");
+    }
   }
 }
