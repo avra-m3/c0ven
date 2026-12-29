@@ -66,12 +66,13 @@ size_t Runtime::kv_blocks_for(uint32_t x, uint32_t pages) const {
 // The slots layer l's cache holds with its fixed part and `blocks` blocks.
 uint32_t Runtime::cache_slots(uint32_t l, size_t blocks) const {
   const auto &group = groups_[layer_group_[l]];
-  uint32_t n = banks_->target()[l].experts;
-  for (uint32_t r = 0; r < group.w; ++r) {
+  auto capacity = [&](uint32_t r, uint32_t cap) {
     const auto &card = group_card(group.g, r);
-    n = shared::vm_cache_slots(card.cache[l].fixed, blk_, card.layers[l].slot_bytes, n, blocks);
-  }
-  return n;
+    return shared::vm_cache_slots(card.cache[l].fixed, blk_, card.layers[l].slot_bytes, cap, blocks);
+  };
+  // Equal cuts have identical slot sizes and fixed backing. Only a mixed pair needs the second division.
+  const auto n = capacity(0, banks_->target()[l].experts);
+  return group.ff_cut ? capacity(1, n) : n;
 }
 
 // The fixed part is sized independently. A movable block is lent by every rank at once;

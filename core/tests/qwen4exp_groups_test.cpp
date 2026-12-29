@@ -165,6 +165,12 @@ void test_rank_ranges() {
     } catch (const std::invalid_argument &) {
     }
   }
+  ranks[0].ff = ranks[1].ff = 320;
+  bind_ranges(groups, ranks, 640, 64, 16);
+  EXPECT(!g.ff_cut && g.key_cut == 10, "unequal recurrent groups changed the equal expert layout");
+  ranks[0].keys = ranks[1].keys = 8;
+  bind_ranges(groups, ranks, 640, 64, 16);
+  EXPECT(!g.key_cut && original == checkpoint_layout_of(groups), "explicit halves changed the checkpoint layout");
 }
 
 void test_group_membership() {
