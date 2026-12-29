@@ -162,8 +162,12 @@ class Leases:
             try:
                 await engine.reshard(target, report)
             except (EngineUnavailable, ConnectionError) as exc:
-                self._change.update(phase="failed", error=str(exc))
+                self._change.update(phase="failed", error=str(exc), released=[])
+            except Exception:
+                log.exception("GPU control failed")
             finally:
+                if self._change["phase"] in ("planning", "draining"):
+                    self._change.update(phase="failed", error="no final placement reply", released=[])
                 self._change["elapsed_ms"] = round(1000 * (time.monotonic() - started), 2)
                 self._lock.release()
 

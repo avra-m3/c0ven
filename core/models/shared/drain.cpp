@@ -121,7 +121,9 @@ void Drain::range(ze::Runtime &rt, uint32_t card, ze::List &up, Bank &region, ui
 }
 
 void Drain::spare(ze::Runtime &rt, uint32_t card, Block &block, uint64_t bytes) {
-  auto &c = cards_.at(rt.cards().at(card).pci);
+  // Both backends register unused blocks before source() so we yield them before
+  // parking the binding or a live KV range. This may be the first frame on a card.
+  auto &c = cards_[rt.cards().at(card).pci];
   c.frames.push_back({&rt, nullptr, fixed, {{nullptr, card, bytes, block}}, {&block, 1}, 0, 0, {}});
 }
 
@@ -147,9 +149,12 @@ void Drain::host(size_t bytes) {
 void Drain::device(ze::Runtime &rt, uint32_t card, size_t bytes) {
   const auto &pci = rt.cards().at(card).pci;
   Card &c = cards_.at(pci);
-  if (c.next != &rt || bytes + rt.device_bytes(card) > c.limit)
+  // A shrinking card may use the old limit for overlap, but the replacement alone
+  // must leave the driver's reserve free under its own, smaller limit.
+  const uint64_t target = c.limit - std::min(c.limit, c.reserve);
+  if (c.next != &rt || bytes > target || rt.device_bytes(card) > target - bytes)
     throw std::invalid_argument("device allocation exceeds target budget on " + pci);
-  while (c.used() + bytes > c.ceiling()) {
+  while (c.used() > c.ceiling() - bytes) {
     if (auto s = scratch_.find(c.old); s != scratch_.end() && s->second.release) {
       std::erase_if(transfer.exchanges_, [&](const auto &x) { return &x.owner->runtime() == c.old; });
       auto release = std::exchange(s->second.release, {});

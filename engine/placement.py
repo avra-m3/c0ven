@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import time
@@ -142,17 +143,27 @@ def overlap(
 ) -> tuple[int, int]:
     """Estimate additional ordinary and pinned bytes at the moving frontier, without double-counting shared slabs.
 
-    Count the retained cards' non-expert allocations as recovery images. Retiring cards need none. A bank
-    can straddle a reused arena piece and the two layouts can disagree about which slots are resident.
-    The native ledger checks actual bytes before allocating, including extra overlaps and driver rounding.
+    On a retained card, allow for the original non-cache image and for a wider replacement to displace
+    unread banks before its cache starts to fill. Removed cards need no parking. The native ledger checks
+    actual bytes before allocating, including extra overlaps and driver rounding.
     """
-    targets = {r.pci: r for r in ranks}
+    targets = {r.pci: (i, r.limit) for i, r in enumerate(ranks)}
     images = 0
     for i, rank in enumerate(source.ranks):
         if rank.pci in targets and facts.placement:
+            j, limit = targets[rank.pci]
+            used = facts.vram_used[i]
             resident = facts.placement[i].get("expert_bytes", 0)
-            if isinstance(resident, int):
-                images += max(0, facts.vram_used[i] - resident)
+            if not isinstance(resident, int) or resident < 0:
+                raise PlanError(f"invalid resident weight count for {rank.pci}")
+            # card_free excludes the driver's reserve. The two layouts share that reserve during a drain.
+            fixed = limit - (plan.card_free[j] if plan.card_free else plan.free_per_card)
+            images += max(0, used - resident, used + fixed - max(rank.limit, limit))
+    # A bank moving out of the resident tiers cannot use its disk copy as an undo record.
+    if plan.tiers:
+        old = prior.tiers.ssd if prior.tiers else (0,) * len(plan.tiers.ssd)
+        displaced = tuple(max(0, n - m) for n, m in zip(plan.tiers.ssd, old, strict=True))
+        images += plan.tiers.bytes_of(displaced)
 
     def ordinary(payload: int, huge: int, per_piece: int) -> int:
         return max(0, -(-payload // per_piece) - huge // GIB) * GIB
@@ -262,6 +273,11 @@ class Controller:
             plan = replan(options)
             ranks = bind(cards, plan)
             estimate, pinned = overlap(prior, facts, source, plan, ranks)
+            # The second encoder is live alongside the first. Keep its model-specific allowance,
+            # but don't charge the process-wide working set again.
+            encoder = max(0, plan.options.host_working - self.options.host_working)
+            estimate += encoder
+            pinned += encoder
             need = max(estimate, plan.host_bytes - prior.host_bytes)
             if need > room:
                 raise PlanError(f"estimated transition peak needs {need:,} additional host bytes, {room:,} available")
@@ -284,6 +300,10 @@ class Controller:
             return Prepared(source, config, plan, room, estimate, pinned)
         except (ValueError, OSError, MemoryError, OverflowError, KeyError, IndexError) as exc:
             return protocol.Placement("failed", {"error": str(exc) or type(exc).__name__})
+        except Exception:
+            # A backend sizing error must not kill the one reader of all requests and cancellations.
+            logging.getLogger(__name__).exception("GPU planning failed")
+            return protocol.Placement("failed", {"error": "GPU planning failed"})
 
     def change(self, scheduler: Scheduler, prepared: Prepared, report: Callable[[protocol.Placement], None]) -> None:
         """Recheck the live page graph and move it at a committed boundary, retaining the original on failure."""

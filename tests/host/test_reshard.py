@@ -15,9 +15,9 @@ from starlette.testclient import TestClient
 import protocol
 from engine import host
 from engine.api.interface import PageOp
-from engine.memory_plan import GIB, MemoryPlan, PlanOptions
+from engine.memory_plan import GIB, MemoryPlan, PlanOptions, Tiers
 from engine.models.qwen4exp.setup import open_config
-from engine.placement import Controller, Inventory, bind, members
+from engine.placement import Controller, Inventory, bind, members, overlap
 from engine.seqstate.manager import SeqState
 from engine.seqstate.pages import PoolExhausted
 from frontend.admin import Admin, routes
@@ -94,6 +94,44 @@ def test_refuse_peak_even_when_both_endpoints_fit():
     assert control.config is config
     assert control.active is facts
     assert control.plan is plan
+
+
+def test_peak_covers_a_widening_rank_and_new_disk_slots():
+    cards = [host.Card("test", d, 24 * GIB, 0, 0, 0, -1, -1, -1) for d in (A, B)]
+    options = plan_options(cards=2, usable_vram=24 * GIB, card_vram=(24 * GIB,) * 2)
+    config, plan = open_config(None, options)
+    config = replace(config, ranks=bind(cards, plan))
+    facts = replace(
+        facts_of(config),
+        host_pinned=plan.arena_bytes,
+        vram_used=(23 * GIB, 23 * GIB),
+        placement=({"expert_bytes": 20 * GIB}, {"expert_bytes": 20 * GIB}),
+    )
+    # B becomes a full-width rank before the first new expert bank can supply undo data.
+    target = replace(plan, card_free=(12 * GIB,))
+    ranks = config.ranks[1:]
+    estimated, pinned = overlap(plan, facts, config, target, ranks)
+    assert estimated >= pinned + 11 * GIB
+    # Never count a file as backup for displaced resident weights.
+    disk = Tiers((GIB,), (2,), (6,), (3,), (1,))
+    peak, _ = overlap(replace(plan, tiers=None), facts, config, replace(target, tiers=disk), ranks)
+    base, _ = overlap(replace(plan, tiers=None), facts, config, replace(target, tiers=None), ranks)
+    assert peak - base == 3 * GIB
+
+
+def test_planner_failure_leaves_the_control_reader_usable():
+    def broken(options: PlanOptions) -> MemoryPlan:
+        raise RuntimeError("backend sizing error")
+
+    cards = [host.Card("test", d, 24 * GIB, 0, 0, 0, -1, -1, -1) for d in (A, B)]
+    options = plan_options(cards=2, usable_vram=24 * GIB, card_vram=(24 * GIB,) * 2)
+    config, plan = open_config(None, options)
+    config = replace(config, ranks=bind(cards, plan), replan=broken)
+    control = Controller(Inventory.read(cards, None), options, config, plan, False, facts_of(config))
+    refusal = control.prepare(protocol.Reshard((B, A)))
+    assert isinstance(refusal, protocol.Placement)
+    assert refusal.phase == "failed"
+    assert not isinstance(control.prepare(protocol.Reshard((A, B))), protocol.Placement)
 
 
 def test_reshard_preserves_shared_refs_reservations_and_pending_copy():
@@ -198,6 +236,22 @@ def test_admin_never_releases_on_accept_or_failure():
                 assert final["current"] == [{"pci": A}]
             if d == B:
                 assert final["current"] == [{"pci": A}, {"pci": B}]
+
+
+def test_admin_closes_incomplete_changes_without_acknowledgement():
+    class Interrupted(Held):
+        async def reshard(self, target: protocol.Reshard, report: Callable[[protocol.Placement], None]) -> None:
+            report(protocol.Placement("draining", {}))
+            if target.devices == (A,):
+                raise RuntimeError("no reply")
+
+    handlers, _ = routes(Interrupted(), Admin())
+    with TestClient(Starlette(routes=handlers)) as client:
+        for d in (A, B):
+            assert client.post("/admin/gpus", json={"devices": [d]}).status_code == 202
+            final = client.get("/admin/gpus").json()
+            assert final["phase"] == "failed"
+            assert final["released"] == []
 
 
 def test_live_control_with_active_and_waiting_streams(monkeypatch: pytest.MonkeyPatch):
