@@ -18,9 +18,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import itertools
+import json
 import logging
 import os
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 
@@ -190,6 +191,31 @@ class EngineClient:
             finally:
                 self._sleeping = False
 
+    async def reshard(self, target: protocol.Reshard, report: Callable[[protocol.Placement], None]) -> None:
+        """Wait for a terminal placement reply. Forward each phase to report; never restart the engine."""
+        async with self._lock:
+            if not self.alive or self.asleep:
+                raise EngineUnavailable("the engine is not awake")
+            self._drain_control()
+            await self._send(target.encode())
+            while True:
+                event = await self._control.get()
+                if isinstance(event, protocol.Error):
+                    raise EngineUnavailable(event.message)
+                if not isinstance(event, protocol.Placement):
+                    continue
+                if event.phase == "committed":
+                    layout = event.data["current"]
+                    self.state.info.update(
+                        placement=json.dumps(layout, separators=(",", ":")),
+                        cards=str(len(target.devices)),
+                        pages=str(event.data["pages"]),
+                        experts_cached=str(event.data["experts_cached"]),
+                    )
+                report(event)
+                if event.phase != "draining":
+                    return
+
     async def _sleep_child(self, drain_ms: int) -> float:
         self._drain_control()
         exit_after = self.mode is SleepMode.EXIT
@@ -283,7 +309,7 @@ class EngineClient:
                     break
                 if isinstance(event, protocol.StatsReport):
                     self._stats.put_nowait(event)
-                elif isinstance(event, (protocol.Info, protocol.Ready, protocol.Asleep)):
+                elif isinstance(event, (protocol.Info, protocol.Ready, protocol.Asleep, protocol.Placement)):
                     self._control.put_nowait(event)
                 elif isinstance(rid, int) and (q := self._queues.get(rid)) is not None:
                     q.put_nowait(event)
@@ -382,7 +408,8 @@ class EngineClient:
             return
         if self._stopping:
             await asyncio.gather(*self._stopping)
-        await self._quit()
+        async with self._lock:
+            await self._quit()
 
     async def _quit(self) -> None:
         process = self._process

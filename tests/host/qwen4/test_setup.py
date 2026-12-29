@@ -98,6 +98,27 @@ def test_qwen4_plan_counts_only_the_backbone(cards: int):
     assert plan.draft_per_card == 0
 
 
+def test_replan_uses_the_open_table_and_preserves_indivisible_blocks(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("ENGINE_EQUAL_SPLIT", raising=False)
+    opts = plan_options(cards=2, card_vram=(24 << 30, 12 << 30), usable_vram=12 << 30, slots=2, context=8192)
+    _, plan = setup.open_config(None, opts)
+    a, b = plan.ranks
+    assert a.ff == b.ff == 256  # One down-projection block each.
+    assert a.keys > b.keys
+    assert a.vocab > b.vocab
+    assert plan.replan
+
+    def unexpected(*args: object) -> None:
+        pytest.fail(f"tried to reopen a model: {args}")
+
+    monkeypatch.setattr(setup, "table_of", unexpected)
+    reverse = plan.replan(replace(opts, card_vram=opts.card_vram[::-1]))
+    assert reverse.ranks == (b, a)
+    assert reverse.experts_cached == plan.experts_cached
+    assert plan.experts_cached > plan.replan(replace(opts, equal=True)).experts_cached
+    assert not plan.replan(replace(opts, cards=1, card_vram=(24 << 30,), usable_vram=24 << 30)).ranks
+
+
 def test_native_context_uses_all_four_cards():
     def cached(cards: int) -> int:
         memory = 16 << 30

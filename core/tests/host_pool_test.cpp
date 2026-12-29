@@ -42,6 +42,31 @@ struct FakeAllocator {
   }
 };
 
+void test_borrowed_piece() {
+  constexpr size_t page = 2 << 20;
+  FakeAllocator fake;
+  {
+    HostPool kept(fake.hooks(page));
+    cpu::Arena output(page, cpu::Arena::Policy::ordinary, 0, &kept);
+    {
+      HostPool original(fake.hooks(page));
+      cpu::Arena input(page, cpu::Arena::Policy::ordinary, page, &original);
+      auto *at = input.allocate(page);
+      {
+        HostPool scratch(fake.hooks(page));
+        cpu::Arena aborted(page, cpu::Arena::Policy::ordinary, 0, &scratch);
+        (void)aborted.borrow(input, 0);
+        EXPECT(aborted.allocate(page) == at, "new mapping for a borrowed piece");
+      }
+      EXPECT(fake.unmap_calls == 0, "aborted loan unmapped live bytes");
+      output.borrow(input, 0)();
+      EXPECT(output.allocate(page) == at, "committed loan changed the address");
+    }
+    EXPECT(!fake.unmap_calls && kept.mapped_bytes(HostPoolTag::arena) == page, "caller lost the adopted piece");
+  }
+  EXPECT(fake.map_calls == 1 && fake.unmap_calls == 1, "shared piece lifetime");
+}
+
 void test_kv_cache_line_packing() {
   FakeAllocator fake;
   constexpr size_t page = 2 << 20;
@@ -231,6 +256,7 @@ void test_multi_tag_accounting() {
 }  // namespace
 
 int main() {
+  test_borrowed_piece();
   test_kv_cache_line_packing();
   test_padding();
   test_slab_rounding_and_carve(2ull << 20);

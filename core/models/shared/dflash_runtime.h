@@ -162,6 +162,55 @@ DflashSelector df_load_selector(const std::string &dir, const DflashShape &s, ui
           static_cast<float *>(rt.alloc_host(size_t(STEP_MAX_ROWS) * s.selector_rank * sizeof(float)))};
 }
 
+inline void df_dimensions(DflashCardBuffers &D, const DflashShape &s, uint32_t c, uint32_t C, uint32_t slots) {
+  s.validate();
+  s.validate_cards(C);
+  if (c >= C) throw std::runtime_error("DFlash 2 card rank out of range");
+  if (!slots) throw std::runtime_error("DFlash 2 slot count out of range");
+  D.layers.resize(s.layers);
+  D.nq = s.heads / C;
+  D.nkv = s.kv_heads / C;
+  D.ff = s.ff / C;
+  const size_t kd = size_t(D.nkv) * s.head_dim;
+  const uint64_t part_stride = uint64_t(D.nq) * (s.head_dim + 2);
+  if (s.splits() > SIZE_MAX / (STEP_MAX_ROWS * sizeof(float)) / part_stride ||
+      s.ring_len() > SIZE_MAX / (slots * sizeof(uint16_t)) / kd)
+    throw std::runtime_error("DFlash 2 attention buffers exceed address space");
+}
+
+template <class Upload>
+void df_scratch(DflashCardBuffers &D, const DflashShape &s, Upload &&upload) {
+  const uint32_t E = s.embd, feat_dim = s.feat_dim(), kp_dim = s.kp_dim();
+  const size_t qd = size_t(D.nq) * s.head_dim, kd = size_t(D.nkv) * s.head_dim;
+  const size_t part_floats = size_t(D.nq) * (s.head_dim + 2) * s.splits();
+  constexpr size_t W = STEP_MAX_ROWS;
+  auto fbuf = [&](size_t n) { return static_cast<float *>(upload(nullptr, W * n * sizeof(float))); };
+  // Zeroed once: mv_xmx_bf16 reads whole tiles of 8 rows, also past a pass's active rows.
+  auto bbuf = [&](size_t n) {
+    std::vector<uint16_t> z(W * n, 0);
+    return static_cast<uint16_t *>(upload(z.data(), z.size() * sizeof(uint16_t)));
+  };
+  D.feat = bbuf(feat_dim);
+  D.ctx = fbuf(E);
+  D.ctxb = bbuf(E);
+  D.h = fbuf(E);
+  D.x = fbuf(E);
+  D.xb = bbuf(E);
+  D.xc = fbuf(E);
+  D.xcb = bbuf(E);
+  D.dyn = fbuf(kp_dim);
+  D.qkv = fbuf(qd + 2 * kd);
+  D.q = fbuf(qd);
+  D.part = fbuf(part_floats);
+  D.o = fbuf(qd);
+  D.ob = bbuf(qd);
+  D.gu = fbuf(2 * D.ff);
+  D.gub = bbuf(D.ff);
+  D.hn = fbuf(E);
+  D.cplan = static_cast<DraftPlan *>(upload(nullptr, sizeof(DraftPlan)));
+  D.bplan = static_cast<DraftPlan *>(upload(nullptr, sizeof(DraftPlan)));
+}
+
 // Load and shard DFlash 2 BF16 weights, norm weights, K/V ring buffers and scratch buffers onto one card.
 // Upload contract: `upload(src, bytes)` returns device-accessible memory owned by the caller with at least
 // natural alignment for float/uint16_t/DraftPlan. If `src` is null, memory is left uninitialized. If `src`
@@ -169,18 +218,11 @@ DflashSelector df_load_selector(const std::string &dir, const DflashShape &s, ui
 template <class Upload>
 void df_load_card(DflashCardBuffers &D, const DflashFile &file, const DflashShape &s, uint32_t c,
                   uint32_t C, uint32_t slots, Upload &&upload) {
-  s.validate();
-  s.validate_cards(C);
-  if (c >= C) throw std::runtime_error("DFlash 2 card rank out of range");
-  if (!slots) throw std::runtime_error("DFlash 2 slot count out of range");
-  D.layers.resize(s.layers);
+  df_dimensions(D, s, c, C, slots);
   const uint32_t E = s.embd;
   const uint32_t feat_dim = s.feat_dim();
   const uint32_t kp_dim = s.kp_dim();
   const uint32_t conv_base = s.conv_base_elements();
-  D.nq = s.heads / C;
-  D.nkv = s.kv_heads / C;
-  D.ff = s.ff / C;
   auto dev16 = [&](const std::vector<uint16_t> &v) {
     return static_cast<uint16_t *>(upload(v.data(), v.size() * sizeof(uint16_t)));
   };
@@ -189,11 +231,6 @@ void df_load_card(DflashCardBuffers &D, const DflashFile &file, const DflashShap
     return static_cast<float *>(upload(f.data(), f.size() * sizeof(float)));
   };
   const size_t qd = (size_t)D.nq * s.head_dim, kd = (size_t)D.nkv * s.head_dim;
-  const uint64_t part_stride = uint64_t(D.nq) * (s.head_dim + 2);
-  if (s.splits() > SIZE_MAX / (STEP_MAX_ROWS * sizeof(float)) / part_stride ||
-      s.ring_len() > SIZE_MAX / (slots * sizeof(uint16_t)) / kd)
-    throw std::runtime_error("DFlash 2 attention buffers exceed address space");
-  const size_t part_floats = part_stride * s.splits();
   const size_t ring = (size_t)slots * s.ring_len() * kd * sizeof(uint16_t);
   if (!c && s.selector_rank)
     D.projection = dev16(file.tensor("candidate_selector.hidden_projection.weight", size_t(s.selector_rank) * E));
@@ -225,32 +262,7 @@ void df_load_card(DflashCardBuffers &D, const DflashFile &file, const DflashShap
     Ly.rk = static_cast<uint16_t *>(upload(nullptr, ring));
     Ly.rv = static_cast<uint16_t *>(upload(nullptr, ring));
   }
-  constexpr size_t W = STEP_MAX_ROWS;
-  auto fbuf = [&](size_t n) { return static_cast<float *>(upload(nullptr, W * n * sizeof(float))); };
-  // Zeroed once: mv_xmx_bf16 reads whole tiles of 8 rows, also past a pass's active rows.
-  auto bbuf = [&](size_t n) {
-    std::vector<uint16_t> z(W * n, 0);
-    return static_cast<uint16_t *>(upload(z.data(), z.size() * sizeof(uint16_t)));
-  };
-  D.feat = bbuf(feat_dim);
-  D.ctx = fbuf(E);
-  D.ctxb = bbuf(E);
-  D.h = fbuf(E);
-  D.x = fbuf(E);
-  D.xb = bbuf(E);
-  D.xc = fbuf(E);
-  D.xcb = bbuf(E);
-  D.dyn = fbuf(kp_dim);
-  D.qkv = fbuf(qd + 2 * kd);
-  D.q = fbuf(qd);
-  D.part = fbuf(part_floats);
-  D.o = fbuf(qd);
-  D.ob = bbuf(qd);
-  D.gu = fbuf(2 * D.ff);
-  D.gub = bbuf(D.ff);
-  D.hn = fbuf(E);
-  D.cplan = static_cast<DraftPlan *>(upload(nullptr, sizeof(DraftPlan)));
-  D.bplan = static_cast<DraftPlan *>(upload(nullptr, sizeof(DraftPlan)));
+  df_scratch(D, s, upload);
 }
 
 // End-to-end cross-family DFlash pass submission: validate blocks, build plan + embeddings (skipped for context-only

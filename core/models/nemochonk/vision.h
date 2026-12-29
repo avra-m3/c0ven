@@ -25,7 +25,7 @@ namespace engine::nemochonk {
 
 // Header-only load plan. Each destination points into tower, which must remain in place until load completes.
 struct VisionPlan {
-  explicit VisionPlan(const std::string &path, Pixtral &tower);
+  explicit VisionPlan(const std::string &path, Pixtral &tower, bool resident = false);
   std::vector<std::string> paths;
   std::vector<std::pair<Pixtral::Weight *, Weight>> tensors;
   std::vector<uint64_t> stages;  // patch projection, one per attention block, then merger and adapter
@@ -46,7 +46,8 @@ class Vision {
   static constexpr ImageShape shape{10, kNoToken, Pixtral::pixels, 2, 12, 13, 110};
   static constexpr uint32_t limit = Pixtral::limit;
 
-  Vision(ze::Runtime &rt, ze::Library &lib, HostPool &pool, const Options &opt, uint64_t slot_bytes);
+  Vision(ze::Runtime &rt, ze::Library &lib, HostPool &pool, const Options &opt, uint64_t slot_bytes,
+         const Vision *old = nullptr);
   // A pre-bound tower borrows its weights and staging storage for the encoder's lifetime.
   Vision(Pixtral tower, std::span<uint16_t> stage, uint32_t slots)
       : tower_(std::move(tower)), workers_(0), stage_(stage), images_(slots) {}

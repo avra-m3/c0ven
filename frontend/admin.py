@@ -7,6 +7,8 @@ put the engine to sleep.
 | --- | --- |
 | `POST /admin/wake` | loads the engine; answers with its INFO once it is READY, or 503 with why not |
 | `POST /admin/sleep[?drain_ms=n]` | drains, gives the cards back, ends every lease; answers with the engine's ms |
+| `GET /admin/gpus` | current placement and most recent transition |
+| `POST /admin/gpus` | accept an ordered target, without acknowledging release |
 | `POST /admin/lease` | wakes the engine, then holds the response open, one line every few seconds |
 
 A lease fails closed: once the last lease's connection ends, for whatever reason, the front end sleeps on its own,
@@ -19,15 +21,18 @@ import asyncio
 import contextlib
 import json
 import logging
+import time
+import uuid
 from collections.abc import AsyncIterator, Callable, Coroutine
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Protocol, cast, runtime_checkable
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
+import protocol
 from frontend.engine_client import EngineUnavailable
 
 log = logging.getLogger("frontend.admin")
@@ -42,6 +47,35 @@ class SleepingEngine(Protocol):
     async def wake(self) -> dict[str, str]: ...
 
     async def sleep(self, drain_ms: int) -> float: ...
+
+
+@runtime_checkable
+class PlacementEngine(SleepingEngine, Protocol):
+    @property
+    def info(self) -> dict[str, str]: ...
+
+    @property
+    def status(self) -> str: ...
+
+    async def reshard(self, target: protocol.Reshard, report: Callable[[protocol.Placement], None]) -> None: ...
+
+
+def _target(data: object) -> protocol.Reshard:
+    if not isinstance(data, dict) or set(cast(dict[str, object], data)) - {"devices", "limits"}:
+        raise ValueError("expected an object with devices and optional limits")
+    fields = cast(dict[str, object], data)
+    devices = fields.get("devices")
+    limits = fields.get("limits", {})
+    if not isinstance(devices, list) or not isinstance(limits, dict):
+        raise ValueError("expected a device list and a map of byte limits")
+    if any(not isinstance(d, str) for d in cast(list[object], devices)):
+        raise ValueError("expected a list of PCI addresses")
+    ids = tuple(cast(list[str], devices))
+    caps = cast(dict[str, int], limits)
+    target = protocol.Reshard(ids, tuple(caps.get(d, 0) for d in ids))
+    if set(caps) - set(ids) or any(v == 0 for v in caps.values()):
+        raise ValueError("limits must name requested GPUs and be positive")
+    return target
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +111,65 @@ class Leases:
         """One per lease; set when a sleep ends it."""
         self._lock = asyncio.Lock()
         self._lapses: set[asyncio.Task[None]] = set()
+        self._change: dict[str, object] = {}
+        self._transition: asyncio.Task[None] | None = None
+
+    def placement(self) -> dict[str, object]:
+        """Only committed changes name released devices. Never report a stale result for a new process."""
+        engine = self._engine
+        if not isinstance(engine, PlacementEngine) or engine.status != "ready":
+            return {"phase": "unavailable", "current": [], "released": []}
+        info = engine.info
+        if self._change.get("pid") == info.get("pid") and self._change:
+            return self._change
+        return {
+            "phase": "idle",
+            "visible": json.loads(info.get("visible_gpus", "[]")),
+            "current": json.loads(info.get("placement", "[]")),
+            "released": [],
+        }
+
+    async def begin(self, target: protocol.Reshard) -> Response:
+        """Reserve the control lock before returning 202. Client disconnects do not cancel the drain."""
+        if self._lock.locked():
+            return JSONResponse({"error": "a control operation is in progress"}, status_code=409)
+        engine = self._engine
+        if not isinstance(engine, PlacementEngine) or engine.status != "ready" or not engine.info.get("placement"):
+            raise EngineUnavailable("GPU control needs a running engine with PCI identifiers")
+        before = json.loads(engine.info["placement"])
+        self._change = {
+            "id": uuid.uuid4().hex,
+            "pid": engine.info.get("pid"),
+            "phase": "planning",
+            "requested": target.devices,
+            "limits": {d: n for d, n in zip(target.devices, target.limits, strict=False) if n},
+            "visible": json.loads(engine.info.get("visible_gpus", "[]")),
+            "current": before,
+            "released": [],
+        }
+        started = time.monotonic()
+
+        def report(event: protocol.Placement) -> None:
+            self._change.update(event.data, phase=event.phase)
+            if event.phase == "committed":
+                removed = [d["pci"] for d in before if d["pci"] not in target.devices]
+                if event.data.get("release_confirmed") is True:
+                    self._change["released"] = removed
+                elif removed:
+                    self._change["error"] = "new layout active, old context release unconfirmed; do not reuse cards"
+
+        async def run() -> None:
+            try:
+                await engine.reshard(target, report)
+            except (EngineUnavailable, ConnectionError) as exc:
+                self._change.update(phase="failed", error=str(exc))
+            finally:
+                self._change["elapsed_ms"] = round(1000 * (time.monotonic() - started), 2)
+                self._lock.release()
+
+        await self._lock.acquire()
+        self._transition = asyncio.create_task(run(), name="gpu-reshard")
+        return JSONResponse(self._change, status_code=202, headers={"Location": "/admin/gpus"})
 
     @property
     def count(self) -> int:
@@ -155,6 +248,15 @@ def routes(engine: SleepingEngine, admin: Admin) -> tuple[list[Route], Leases]:
         ms = await leases.sleep(drain_ms)
         return JSONResponse({"status": "asleep", "ms": round(ms, 1)})
 
+    async def gpus(request: Request) -> Response:
+        if request.method != "POST":
+            return JSONResponse(leases.placement(), headers={"Cache-Control": "no-store"})
+        try:
+            target = _target(await request.json())
+        except (ValueError, RecursionError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return await leases.begin(target)
+
     async def lease(_: Request) -> Response:
         ended = leases.take()
         try:
@@ -165,6 +267,7 @@ def routes(engine: SleepingEngine, admin: Admin) -> tuple[list[Route], Leases]:
         return _Held(leases.lines(ended, info), lambda: leases.release(ended))
 
     return [
+        Route("/admin/gpus", admin_only(gpus), methods=["GET", "POST"]),
         Route("/admin/wake", admin_only(wake), methods=["POST"]),
         Route("/admin/sleep", admin_only(sleep), methods=["POST"]),
         Route("/admin/lease", admin_only(lease), methods=["POST"]),

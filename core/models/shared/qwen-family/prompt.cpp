@@ -37,7 +37,7 @@ void Runtime::record_prompt_copy(Card &card) {
   const HostLayer *warm_hl = nullptr;
   for (uint32_t l = card.l0; l < card.l1; l++) {
     const HostLayer &hl = *host_layers_[l];
-    P.stage_slot = std::max<uint64_t>(P.stage_slot, hl.pieces.size() * hl.stg_bytes);
+    P.stage_slot = std::max<uint64_t>(P.stage_slot, hl.pieces.size() * hl.slices[card.c].layout.slot_bytes);
     if (!warm_hl && !hl.pieces.empty()) warm_hl = &hl;
   }
   if (P.stage_slot)
@@ -50,7 +50,7 @@ void Runtime::record_prompt_copy(Card &card) {
     P.routed = static_cast<uint32_t *>(rt_->alloc_host(size_t(banks_->experts()) * 4));
     if (!P.stage_cpu) {
       uint64_t bytes = 0;
-      for (uint32_t l = card.l0; l < card.l1; ++l) bytes = std::max(bytes, host_layers_[l]->stg_bytes);
+      for (uint32_t l = card.l0; l < card.l1; ++l) bytes = std::max(bytes, host_layers_[l]->slices[card.c].layout.slot_bytes);
       P.stage_upload = static_cast<uint8_t *>(rt_->alloc_host(bytes));
     }
     return;
@@ -64,7 +64,7 @@ void Runtime::record_prompt_copy(Card &card) {
     // before the runtime's first copy into them fault again after it (ADR-0065), so that copy comes first.
     ze::List warm(*rt_, card.dev, ze::List::immediate, true);
     const HostLayer &hl = *warm_hl;
-    const uint64_t piece = hl.stg_up_off;
+    const uint64_t piece = hl.slices[card.c].layout.up_off;
     for (uint64_t off = 0; off < 2 * P.stage_slot; off += piece)
       warm.copy(P.stage + off, hl.pieces[0], std::min(piece, 2 * P.stage_slot - off));
     warm.synchronize();
@@ -123,15 +123,15 @@ void Runtime::fetch_experts(uint32_t dev, const std::vector<std::vector<uint32_t
   std::optional<ze::List> copy;
   if (!P.stage_cpu) copy.emplace(*rt_, dev, ze::List::immediate, true);
   auto one = [&](const HostLayer &hl, uint8_t *slot, uint32_t e) {
-    const auto offset = (slot - P.stage) + uint64_t(hl.stage_of[e]) * hl.stg_bytes;
+    const auto offset = (slot - P.stage) + uint64_t(hl.stage_of[e]) * hl.slices[card.c].layout.slot_bytes;
     uint8_t *to = P.stage_cpu ? P.stage_cpu + offset : P.stage_upload;
     qwen_family::ExpertLeases lease(cold_.get());
     hl.stage(to, c, lease.get(hl, e));
     if (copy) {
-      copy->copy(P.stage + offset, to, hl.stg_bytes);
+      copy->copy(P.stage + offset, to, hl.slices[card.c].layout.slot_bytes);
       copy->synchronize();
     } else if (wb) {
-      ze::flush_cpu_writes(to, hl.stg_bytes);
+      ze::flush_cpu_writes(to, hl.slices[card.c].layout.slot_bytes);
     }
   };
   // Bounded as ze::List::synchronize is: a list whose engine was reset never signals.
@@ -242,7 +242,7 @@ Runtime::Staging Runtime::staging_now() const {
       // until its move into this one is settled (settle_moves).
       const HostLayer &hl = *host_layers_[l];
       uint8_t *p = hl.arena[e];
-      st[l].push_back({p, p + hl.gate_bytes, p + 2 * hl.gate_bytes, hl.down_parts});
+      st[l].push_back(hl.view(p));
     }
   return st;
 }
@@ -254,15 +254,15 @@ std::unique_ptr<ze::List> Runtime::prompt_copies(Card &card, const Staging &st, 
   PromptCard &P = *card.pc;
   auto list = std::make_unique<ze::List>(*rt_, card.dev, ze::List::regular, true);
   ze::List &L = *list;
-  const uint64_t f0 = (uint64_t)card.c * card.ff;
+  const uint64_t f0 = card.ff0;
   copies = 0;
   for (uint32_t l = card.l0; l < card.l1; l++) {
     const HostLayer &hl = *host_layers_[l];
     const std::vector<ExpertWeights> &sw = st[l];
     if (l >= card.l0 + 2) L.wait({(*pevents_)[pev(kFree, l - 2, card.c)]});
     uint8_t *slot = P.stage + ((l - card.l0) % 2) * P.stage_slot;
-    const uint64_t half = card.ff * hl.gate_row_bytes, dpart = hl.down_bytes / hl.down_parts;
-    const uint64_t d0 = hl.down_parts > 1 ? card.c * dpart : 0;
+    const uint64_t half = card.ff * hl.gate_row_bytes, dpart = hl.slices[card.c].down;
+    const uint64_t d0 = hl.slices[card.c].down0;
     // Experts adjacent in the arena (load lays them out so) take one region copy a matrix: each copy has a fixed
     // cost, higher from the anonymous arena (docs/measurements/MEASUREMENTS.md#2026-10-17-anon-arena-default). A run ends at a
     // piece's end or where a swap put an expert in a spare piece.
@@ -270,10 +270,10 @@ std::unique_ptr<ze::List> Runtime::prompt_copies(Card &card, const Staging &st, 
     if (!rt_->cards()[card.dev].copy_2d_arena) {
       for (size_t i = 0; i < sw.size(); i++) {
         const ExpertWeights &w = sw[i];
-        uint8_t *dst = slot + i * hl.stg_bytes;
+        uint8_t *dst = slot + i * hl.slices[card.c].layout.slot_bytes;
         L.copy(dst, w.gate + f0 * hl.gate_row_bytes, half);
-        L.copy(dst + hl.stg_up_off, w.up + f0 * hl.gate_row_bytes, half);
-        L.copy(dst + hl.stg_down_off, w.down + d0, dpart);
+        L.copy(dst + hl.slices[card.c].layout.up_off, w.up + f0 * hl.gate_row_bytes, half);
+        L.copy(dst + hl.slices[card.c].layout.down_off, w.down + d0, dpart);
         copies += 3;
       }
     } else {
@@ -283,10 +283,10 @@ std::unique_ptr<ze::List> Runtime::prompt_copies(Card &card, const Staging &st, 
           const ExpertWeights &x = sw[i + n];
           if (x.gate != w.gate + n * stride || x.up != w.up + n * stride || x.down != w.down + n * stride) break;
         }
-        uint8_t *dst = slot + i * hl.stg_bytes;
-        L.copy_rows(dst, hl.stg_bytes, w.gate + f0 * hl.gate_row_bytes, stride, half, n);
-        L.copy_rows(dst + hl.stg_up_off, hl.stg_bytes, w.up + f0 * hl.gate_row_bytes, stride, half, n);
-        L.copy_rows(dst + hl.stg_down_off, hl.stg_bytes, w.down + d0, stride, dpart, n);
+        uint8_t *dst = slot + i * hl.slices[card.c].layout.slot_bytes;
+        L.copy_rows(dst, hl.slices[card.c].layout.slot_bytes, w.gate + f0 * hl.gate_row_bytes, stride, half, n);
+        L.copy_rows(dst + hl.slices[card.c].layout.up_off, hl.slices[card.c].layout.slot_bytes, w.up + f0 * hl.gate_row_bytes, stride, half, n);
+        L.copy_rows(dst + hl.slices[card.c].layout.down_off, hl.slices[card.c].layout.slot_bytes, w.down + d0, stride, dpart, n);
         copies += 3;
       }
     }

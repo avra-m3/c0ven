@@ -1,5 +1,5 @@
 // Bind the model's prompt regions to the Qwen encoder and place its rows at image positions.
-#include "models/shared/qwen-family/card.h"
+#include "models/shared/qwen-family/migration.h"
 
 namespace engine::qwen_family {
 
@@ -20,7 +20,7 @@ void Runtime::set_rope(uint32_t slot, uint32_t cell, bool check) {
   rope_[slot] = {mrope_delta(blocks, cell), blk, p[0], p[1], p[2], {0, 0, 0}};
 }
 
-void Runtime::load_vision() {
+void Runtime::load_vision(Transition *tx) {
   if (opt_.vision_path.empty()) return;
   qwen_family::check_vision_input(tmax_, shape_.embd);
 
@@ -30,7 +30,15 @@ void Runtime::load_vision() {
     card.vc = std::make_unique<VisionCard>();
     bindings.push_back({card.dev, *card.vc, *card.up, card.pc->reg, card.pc->reg_bytes});
   }
-  vision_.load(opt_, tmax_, shape_.embd, image_shape_, groups_.front().p2p, vision_module_, *rt_, bindings);
+  std::optional<Vision::Resident> old;
+  if (tx) old.emplace(tx->source.vision_, *tx->source.rt_, tx->transfer);
+  vision_.load(opt_, tmax_, shape_.embd, image_shape_, groups_.front().p2p, vision_module_, *rt_, bindings,
+               old ? &*old : nullptr);
+  if (tx)
+    for (size_t i = 0; i < tx->source.blocks_.size(); ++i)
+      for (auto &b : tx->source.blocks_[i])
+        if (b.tokens() > vision_.limit() && tx->move.positions[i] != UINT32_MAX)
+          throw std::invalid_argument("the target prompt buffers cannot hold an active image");
 }
 
 void Runtime::vision_slots() {

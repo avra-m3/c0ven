@@ -26,7 +26,8 @@ struct TierCounts {
 class ExpertResidency {
  public:
   ExpertResidency(const std::vector<std::string> &files, size_t foreground, size_t background,
-                  uint64_t slot_bytes, DiskBacking::Unpack unpack = nullptr, unsigned threads = DirectReader::kThreads);
+                  uint64_t slot_bytes, DiskBacking::Unpack unpack = nullptr, unsigned threads = DirectReader::kThreads,
+                  DirectReader::Handles handles = {});
   DirectReader &reader() { return reader_; }
   DiskBacking &backing() { return foreground_; }
   const DiskBacking &backing() const { return foreground_; }

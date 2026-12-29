@@ -11,6 +11,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <memory>
 #include <string>
@@ -141,6 +142,113 @@ void test_fixed_work_trace() {
   };
   trace(0);
   EXPECT(trace(ENGINE_CONFIG_FIXED_WORK) == trace(ENGINE_CONFIG_FIXED_WORK), "plan hash depends on timing");
+}
+
+void test_live_placement() {
+  static std::vector<StepIn> history;
+  static uint32_t opened, active, pinned, restored;
+  static bool fail;
+  struct Moving final : FakeModel {
+    Options opts;
+    Moving(const Options &o, uint32_t cards) : FakeModel(o, cards), opts(o) { ++active; }
+    ~Moving() override { --active; }
+    std::vector<std::vector<Candidate>> step(const StepIn *rows, uint32_t n, bool w, StepInput input) override {
+      history.insert(history.end(), rows, rows + n);
+      return FakeModel::step(rows, n, w, input);
+    }
+    void *alloc_pinned(size_t n) override {
+      ++pinned;
+      return FakeModel::alloc_pinned(n);
+    }
+    void free_pinned(void *p) override {
+      --pinned;
+      FakeModel::free_pinned(p);
+    }
+    void load_slot(uint32_t, const uint8_t *data) override {
+      EXPECT(data[0] == 1 && data[state_bytes - 1] == 1, "checkpoint bytes");
+      ++restored;
+    }
+    std::unique_ptr<Model> replace(Migration &move) override {
+      EXPECT(!overlap && move.positions[0] == history.size() && move.positions[1] == UINT32_MAX, "not drained");
+      EXPECT(move.tables[0].size() == 3 && move.tables[1].empty(), "live page counts");
+      EXPECT(move.tables[0][0] == (move.target.cards == 2 ? 2u : 0u), "old page order survived");
+      auto next = std::make_unique<Moving>(move.options(opts), move.target.cards);
+      if (fail) throw std::runtime_error("transfer failed");
+      next->layout = move.target.cards;
+      next->alloc_checkpoints(move.checkpoints.size(), state_bytes, move.converted);
+      for (size_t i = 0; i < move.checkpoints.size(); ++i)
+        if (move.checkpoints[i]) std::memcpy(move.converted[i], move.checkpoints[i], state_bytes);
+      return next;
+    }
+  };
+  engine_config c{};
+  c.model_path = "resident";
+  c.slots = 2;
+  c.max_ctx = 64;
+  c.checkpoints = 2;
+  engine_ctx *e = nullptr;
+  engine_info info{};
+  auto opener = [](const std::string &, const Options &o) -> std::unique_ptr<Model> {
+    ++opened;
+    return std::make_unique<Moving>(o, 1);
+  };
+  EXPECT(open_engine(&c, &info, &e, opener) == ENGINE_OK, "open: %s", engine_last_error(nullptr));
+  engine_rank ranks[2]{};
+  std::strcpy(ranks[0].pci, "0000:02:00.0");
+  std::strcpy(ranks[1].pci, "0000:01:00.0");
+  std::vector<uint32_t> ids(info.kv_pages, ENGINE_NO_PAGE);
+  engine_target t{};
+  t.ranks = ranks;
+  t.pages = t.old_pages = info.kv_pages;
+  t.page_map = ids.data();
+  t.workspace = 64u << 20;
+  EXPECT(engine_reshard(e, &t, &info) == ENGINE_BAD_ARGUMENT, "removed the last device");
+  admit(e, 0, {1, 2, 3}, 5);
+  submit(e, 0, 3);
+  t.cards = t.classes = 2;
+  ids[0] = 2;
+  ids[1] = 3;
+  ids[2] = 4;
+  EXPECT(engine_reshard(e, &t, &info) == ENGINE_OK, "pair: %s", engine_last_error(e));
+  EXPECT(info.cards == 2 && info.checkpoint_layout == 2 && active == 1 && pinned == 2, "pair ownership");
+  EXPECT(engine_checkpoint(e, 0, 0) == ENGINE_OK, "save");
+  submit(e, 0);
+  t.cards = t.classes = 1;
+  std::fill(ids.begin(), ids.end(), ENGINE_NO_PAGE);
+  ids[2] = ids[3] = 0;
+  ids[4] = 2;
+  EXPECT(engine_reshard(e, &t, &info) == ENGINE_BAD_ARGUMENT, "accepted overlapping pages");
+  ids[3] = 1;
+  fail = true;
+  EXPECT(engine_reshard(e, &t, &info) == ENGINE_ERROR, "accepted a failed transfer");
+  EXPECT(active == 1 && info.cards == 2 && pinned == 2, "failure changed active graph");
+  fail = false;
+  submit(e, 0);
+  EXPECT(engine_reshard(e, &t, &info) == ENGINE_OK, "single: %s", engine_last_error(e));
+  EXPECT(info.cards == 1 && !info.device_bytes[1] && active == 1 && pinned == 2, "release was premature");
+  for (uint32_t i = 3; i < 7; ++i) submit(e, 0);
+  EXPECT(engine_checkpoint(e, 0, 1) == ENGINE_OK, "drain");
+  engine_event events[64]{};
+  uint32_t got = 0, tokens = 0, steps = 0, done = 0;
+  EXPECT(engine_poll(e, events, 64, &got) == ENGINE_OK, "poll");
+  for (uint32_t i = 0; i < got; ++i) {
+    const auto &ev = events[i];
+    EXPECT(ev.kind != ENGINE_EVENT_ERROR, "plan failed: %s", engine_last_error(e));
+    if (ev.kind == ENGINE_EVENT_TOKEN) {
+      EXPECT(ev.token == 7 && ev.value == 3 + tokens, "token order");
+      ++tokens;
+    }
+    if (ev.kind == ENGINE_EVENT_STEP) ++steps;
+    if (ev.kind == ENGINE_EVENT_DONE) ++done;
+  }
+  EXPECT(tokens == 5 && done == 1 && steps == 7 && history.size() == 7,
+         "events: %u tokens %u done %u steps %zu positions", tokens, done, steps, history.size());
+  for (size_t i = 0; i < history.size(); ++i)
+    EXPECT(history[i].pos == i && history[i].token == (i < 3 ? int(i + 1) : 7), "history at %zu", i);
+  admit(e, 1, {1, 2, 9}, 1);
+  EXPECT(engine_restore(e, 1, 0) == ENGINE_OK && restored == 1, "lost checkpoint");
+  engine_close(e);
+  EXPECT(!active && opened == 1 && !pinned, "reopened the model or leaked memory");
 }
 
 // Admit hands the reset to the engine thread, which does it, then the images, before the slot's first step.
@@ -469,6 +577,7 @@ int main() {
     std::printf("SKIP: this CPU lacks %s, which the tests' ggml build uses\n", missing.c_str());
     return 77;
   }
+  test_live_placement();
   test_reset_before_first_plan();
   test_fixed_work_trace();
   test_reset_error_is_an_event();

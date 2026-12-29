@@ -292,16 +292,16 @@ void Runtime::start_round(std::vector<float> use, uint32_t max_swaps) {
       // has them, and down as one region per rank in the group (write_down).
       const GgufTensor &gt = gguf_.tensor(blk(w.l, "ffn_gate_exps.weight")),
                        &dt = gguf_.tensor(blk(w.l, "ffn_down_exps.weight"));
-      const uint64_t ed = hl.down_bytes;
       Card &card = group_card(g, k);
       Layer &L = card.layers[w.l];
       const ExpertWeights x = hl.arena[w.in] ? hl.weights[w.in] : hl.view(w.piece);
-      const uint32_t f0 = card.c * card.ff, dqk = quant_block_values(dt.type);
-      const uint64_t gbpr = shape_.embd / quant_block_values(gt.type), part = ed / x.down_parts;
+      const uint32_t f0 = card.ff0, dqk = quant_block_values(dt.type);
+      const uint64_t gbpr = shape_.embd / quant_block_values(gt.type);
+      const auto &slice = hl.slices[k];
       uint8_t *buf = swap_buf_ + (idx * max_w + k) * slot_max;
       to_runs(gt.type, {{x.gate, gt.row_bytes(), f0, card.ff, 0, gbpr}}, buf);
       to_runs(gt.type, {{x.up, gt.row_bytes(), f0, card.ff, 0, gbpr}}, buf + L.up_off);
-      to_runs(dt.type, {{x.down + card.c * part, dt.row_bytes() / x.down_parts, 0, shape_.embd, 0, card.ff / dqk}},
+      to_runs(dt.type, {{x.down + slice.down0, slice.down / shape_.embd, 0, shape_.embd, 0, card.ff / dqk}},
               buf + L.down_off);
     });
     // The file's pages the round read, back to the host: a long session's swaps would otherwise refill the page
@@ -327,8 +327,7 @@ void Runtime::fill_piece(uint32_t l, uint32_t e, uint8_t *piece) {
     const auto lease = cold_->promote(hl.spans(e));
     std::memcpy(piece, lease.part(0).data(), hl.gate_bytes);
     std::memcpy(piece + hl.gate_bytes, lease.part(1).data(), hl.gate_bytes);
-    write_down(piece + 2 * hl.gate_bytes, lease.part(2).data(), shape_.embd,
-               hl.down_bytes / shape_.embd, hl.down_parts);
+    hl.store_down(piece + 2 * hl.gate_bytes, lease.part(2).data());
     return;
   }
   const GgufTensor &g = gguf_.tensor(blk(l, "ffn_gate_exps.weight")), &u = gguf_.tensor(blk(l, "ffn_up_exps.weight")),
@@ -336,7 +335,7 @@ void Runtime::fill_piece(uint32_t l, uint32_t e, uint8_t *piece) {
   const uint64_t eg = host_layers_[l]->gate_bytes, ed = host_layers_[l]->down_bytes;
   std::memcpy(piece, g.data + e * eg, eg);
   std::memcpy(piece + eg, u.data + e * eg, eg);
-  write_down(piece + 2 * eg, d.data + e * ed, shape_.embd, d.row_bytes(), host_layers_[l]->down_parts);
+  host_layers_[l]->store_down(piece + 2 * eg, d.data + e * ed);
 }
 
 void Runtime::release_expert(uint32_t l, uint32_t e) {
@@ -355,7 +354,7 @@ void Runtime::settle_moves() {
   movement_.join_move();
   for (const SwapMove &m : moves_) {
     HostLayer &hl = *host_layers_[m.l];
-    hl.weights[m.e] = {m.to, m.to + hl.gate_bytes, m.to + 2 * hl.gate_bytes, hl.down_parts};
+    hl.weights[m.e] = hl.view(m.to);
     spares_[cold_ ? 0 : align256(2 * hl.gate_bytes + hl.down_bytes)].push_back(m.from);
   }
   moves_.clear();

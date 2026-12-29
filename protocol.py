@@ -48,10 +48,12 @@ the start. `QUIT` ends the engine immediately, awake or asleep.
 
 from __future__ import annotations
 
+import json
 import math
+import re
 from dataclasses import dataclass, field, fields, replace
 from enum import StrEnum
-from typing import ClassVar
+from typing import ClassVar, cast
 
 TOP_K_MAX = 64
 """The largest top-k the cards sample from (Strata's limit, kept: the cards exchange top-k candidates)."""
@@ -294,12 +296,37 @@ class Wake:
 
 
 @dataclass(frozen=True, slots=True)
+class Reshard:
+    """An ordered target of distinct PCI addresses with optional byte limits (0 uses the startup cap)."""
+
+    devices: tuple[str, ...]
+    limits: tuple[int, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not 1 <= len(self.devices) <= 8 or any(
+            not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]", d) for d in self.devices
+        ):
+            raise ProtocolError("expected 1..8 PCI addresses in dddd:bb:dd.f format")
+        if len(set(self.devices)) != len(self.devices):
+            raise ProtocolError("duplicate PCI address")
+        if self.limits and (
+            len(self.limits) != len(self.devices) or any(type(n) is not int or not 0 <= n < 2**64 for n in self.limits)
+        ):
+            raise ProtocolError("invalid per-device byte limit")
+
+    def encode(self) -> str:
+        if not self.limits:
+            return "RESHARD " + " ".join(self.devices)
+        return "RESHARD " + " ".join(f"{d}={n}" for d, n in zip(self.devices, self.limits, strict=True))
+
+
+@dataclass(frozen=True, slots=True)
 class Quit:
     def encode(self) -> str:
         return "QUIT"
 
 
-type Command = Img | Gen | Stop | Stats | Sleep | Wake | Quit
+type Command = Img | Gen | Stop | Stats | Sleep | Wake | Reshard | Quit
 
 
 def parse_command(line: str) -> Command:
@@ -330,6 +357,11 @@ def parse_command(line: str) -> Command:
             return Sleep(_int(drain_ms, "drain_ms"), exit_after=True)
         case ["WAKE"]:
             return Wake()
+        case ["RESHARD", *args]:
+            if any("=" in a for a in args):
+                pairs = [a.partition("=") for a in args]
+                return Reshard(tuple(p[0] for p in pairs), tuple(_int(p[2], "limit") for p in pairs))
+            return Reshard(tuple(args))
         case ["QUIT"]:
             return Quit()
         case _:
@@ -337,6 +369,17 @@ def parse_command(line: str) -> Command:
 
 
 # Engine to front end.
+
+
+@dataclass(frozen=True, slots=True)
+class Placement:
+    """A control reply, never a terminal error for the engine or any of its requests."""
+
+    phase: str
+    data: dict[str, object]
+
+    def encode(self) -> str:
+        return f"PLACEMENT {self.phase} " + json.dumps(self.data, separators=(",", ":"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -479,7 +522,7 @@ class Error:
         return f"ERR {'-' if self.rid is None else self.rid} {_one_line(self.message)}"
 
 
-type Event = Info | Ready | Asleep | Resume | Progress | Tokens | Done | StatsReport | Error
+type Event = Info | Ready | Asleep | Resume | Progress | Tokens | Done | StatsReport | Error | Placement
 
 
 def parse_event(line: str) -> Event:
@@ -493,6 +536,14 @@ def parse_event(line: str) -> Event:
             return StatsReport(_pairs(pairs, "STATS"))
         case ["READY", max_context, slots]:
             return Ready(_int(max_context, "max_context"), _int(slots, "slots"))
+        case ["PLACEMENT", phase, *_] if phase in ("draining", "committed", "failed"):
+            try:
+                payload = json.loads(line.split(None, 2)[2])
+                if isinstance(payload, dict):
+                    return Placement(phase, cast(dict[str, object], payload))
+            except ValueError, IndexError:
+                pass
+            raise ProtocolError("invalid placement reply")
         case ["ASLEEP", ms]:
             return Asleep(_float(ms, "ms"))
         case ["RESUME", rid, reused]:

@@ -30,6 +30,7 @@ Version 29 reports the model's `private_prefix_tail` in `engine_info`.
 Version 30 reports the encoder's `image_patch_bytes` and `image_merge`.
 Version 31 adds `card_memory_bytes` to `engine_config` to cap each device separately.
 Version 32 reports VM block bytes per card and accepts arena piece and per-layer host expert caps.
+Version 33 adds PCI selection and explicit rank widths.
 """
 
 from __future__ import annotations
@@ -38,7 +39,7 @@ import ctypes
 from dataclasses import dataclass
 from enum import IntEnum
 
-ABI_VERSION = 32
+ABI_VERSION = 33
 
 MAX_CARDS = 8
 MAX_STOP = 8
@@ -109,6 +110,19 @@ class CTimingKind(IntEnum):
     DRAFT = 4
 
 
+class CRank(ctypes.Structure):
+    """One selected GPU and its local widths."""
+
+    _fields_ = (
+        ("pci", ctypes.c_char * 16),
+        ("limit", ctypes.c_uint64),
+        ("ff", ctypes.c_uint32),
+        ("keys", ctypes.c_uint32),
+        ("vocab", ctypes.c_uint32),
+        ("group_id", ctypes.c_uint32),
+    )
+
+
 class CConfig(ctypes.Structure):
     _fields_ = (
         ("model_path", ctypes.c_char_p),
@@ -136,6 +150,61 @@ class CConfig(ctypes.Structure):
         ("host_experts", ctypes.POINTER(ctypes.c_uint32)),
         ("host_expert_layers", ctypes.c_uint32),
         ("arena_huge_pieces", ctypes.c_uint32),
+        ("ranks", ctypes.POINTER(CRank)),
+    )
+
+
+class CMigration(ctypes.Structure):
+    _fields_ = (
+        ("device_bytes", ctypes.c_uint64 * MAX_CARDS),
+        ("host_bytes", ctypes.c_uint64),
+        ("pinned_bytes", ctypes.c_uint64),
+        ("direct_bytes", ctypes.c_uint64),
+        ("bounced_bytes", ctypes.c_uint64),
+    )
+
+
+class CTarget(ctypes.Structure):
+    _fields_ = (
+        ("ranks", ctypes.POINTER(CRank)),
+        ("cards", ctypes.c_uint32),
+        ("pages", ctypes.c_uint32),
+        ("classes", ctypes.c_uint32),
+        ("resident", ctypes.c_uint32),
+        ("page_map", ctypes.POINTER(ctypes.c_uint32)),
+        ("old_pages", ctypes.c_uint32),
+        ("banks", ctypes.c_uint32),
+        ("gpu", ctypes.POINTER(ctypes.c_uint32)),
+        ("host", ctypes.POINTER(ctypes.c_uint32)),
+        ("arena_huge_pieces", ctypes.c_uint32),
+        ("workspace", ctypes.c_uint64),
+        ("kv_huge_bytes", ctypes.c_uint64),
+        ("checkpoint_huge_bytes", ctypes.c_uint64),
+        ("huge_fallback_bytes", ctypes.c_uint64),
+        ("stats", ctypes.POINTER(CMigration)),
+    )
+
+
+class CPartition(ctypes.Structure):
+    _fields_ = (
+        ("group", ctypes.c_uint32),
+        ("rank", ctypes.c_uint32),
+        ("layers_first", ctypes.c_uint32),
+        ("layers_end", ctypes.c_uint32),
+        ("ff_first", ctypes.c_uint32),
+        ("ff_end", ctypes.c_uint32),
+        ("keys_first", ctypes.c_uint32),
+        ("keys_end", ctypes.c_uint32),
+        ("q_first", ctypes.c_uint32),
+        ("q_end", ctypes.c_uint32),
+        ("kv_first", ctypes.c_uint32),
+        ("kv_end", ctypes.c_uint32),
+        ("vocab_first", ctypes.c_uint32),
+        ("vocab_end", ctypes.c_uint32),
+        ("peer", ctypes.c_uint32),
+        ("cached_experts", ctypes.c_uint32),
+        ("expert_bytes", ctypes.c_uint64),
+        ("host_expert_bytes", ctypes.c_uint64),
     )
 
 
@@ -177,6 +246,8 @@ class CInfo(ctypes.Structure):
         ("huge_pages_mapped_bytes", ctypes.c_uint64),
         ("image_patch_bytes", ctypes.c_uint32),
         ("image_merge", ctypes.c_uint32),
+        ("placement", CPartition * MAX_CARDS),
+        ("release_confirmed", ctypes.c_uint32),
     )
 
 
@@ -347,6 +418,7 @@ class CCard(ctypes.Structure):
         ("host_flag_polling", ctypes.c_uint32),
         ("pcie_bytes_per_s", ctypes.c_int64),
         ("vm_block_bytes", ctypes.c_uint64),
+        ("peer_mask", ctypes.c_uint32),
     )
 
 
@@ -362,6 +434,10 @@ class CAbiRow(ctypes.Structure):
 
 
 STRUCTS: dict[str, type[ctypes.Structure]] = {
+    "engine_rank": CRank,
+    "engine_target": CTarget,
+    "engine_migration": CMigration,
+    "engine_partition": CPartition,
     "engine_config": CConfig,
     "engine_info": CInfo,
     "engine_settings": CSettings,

@@ -19,7 +19,7 @@ from __future__ import annotations
 import logging
 from collections import abc
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from engine.api.interface import PAGE_CELLS, PageChange, PageOp
 from engine.seqstate.checkpoints import Checkpoint, CheckpointPool
@@ -89,6 +89,63 @@ class SeqState:
     @property
     def free_slots(self) -> int:
         return len(self._free_slots)
+
+    def remap(self, pages: int, classes: int) -> tuple[tuple[int, ...], Callable[[], None]]:
+        """Prepare a KV pool for a new placement without mutating the current one.
+
+        Return one destination ID per source page (-1 for free) and a no-allocation commit.
+        Call it only after the core has moved the pages. Raise PoolExhausted if the live
+        references and promises cannot fit, including an imbalance between page classes.
+        """
+        old = self.pool
+        if old.size == pages and old.classes == classes:
+            return tuple(i if old.refs(i) else -1 for i in range(old.size)), lambda: None
+        pool = PagePool(pages, classes)
+        mapping = [-1] * old.size
+
+        def translate(ids: abc.Sequence[int]) -> list[int]:
+            out: list[int] = []
+            for logical, src in enumerate(ids):
+                dst = mapping[src]
+                if dst < 0:
+                    pool.reserve(pool.split(logical, logical + 1))
+                    dst = mapping[src] = pool.take(logical)
+                else:
+                    if (logical - dst) % classes:
+                        raise ValueError("shared KV page has conflicting logical classes")
+                    pool.incref(dst)
+                out.append(dst)
+            return out
+
+        checkpoints = [(ck, tuple(translate(ck.pages))) for ck in self.checkpoints]
+        slots: list[tuple[Sequence, list[int], list[int]]] = []
+        for seq in self.sequences.values():
+            ids = translate(seq.pages)
+            reserved = list(pool.split(len(ids), len(ids) + sum(seq.reserved)))
+            pool.reserve(reserved)
+            slots.append((seq, ids, reserved))
+        if any((pool.refs(dst) if dst >= 0 else 0) != old.refs(src) for src, dst in enumerate(mapping)):
+            raise ValueError("unaccounted KV page reference")
+        changes = [
+            change
+            if change.op == PageOp.UNASSIGN
+            else replace(
+                change,
+                physical=mapping[change.physical],
+                source=mapping[change.source] if change.op == PageOp.COPY else change.source,
+            )
+            for change in self._changes
+        ]
+
+        def commit() -> None:
+            self.pool = pool
+            self.checkpoints.rebind(pool, checkpoints)
+            for seq, ids, reserved in slots:
+                seq.pages = ids
+                seq.reserved = reserved
+            self._changes = changes
+
+        return tuple(mapping), commit
 
     def plan_admission(self, prompt: tuple[int, ...], max_new: int, ahead: int = 0) -> Admission | None:
         """Whether a request fits now, evicting checkpoints for room if it must (`_make_room`), never the one it

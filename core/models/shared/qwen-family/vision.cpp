@@ -99,7 +99,7 @@ ImageShape image_shape_of(const std::map<std::string, GgufValue> &meta) {
 
 void Vision::load(const Options &opt, uint32_t chunk, uint32_t width, ImageShape &image, bool p2p,
                   const std::string &module, ze::Runtime &rt,
-                  std::span<const VisionBinding> bindings) {
+                  std::span<const VisionBinding> bindings, const Resident *old) {
   check_vision_input(chunk, width);
   if (bindings.empty() || bindings.size() > 2) throw std::runtime_error("vision needs one or two cards");
   const bool first = !vgguf_;
@@ -108,7 +108,7 @@ void Vision::load(const Options &opt, uint32_t chunk, uint32_t width, ImageShape
   attention_ = module + "_attn";
   cards_.clear();
   for (const auto &b : bindings) cards_.push_back(&b.card);
-  if (first) vgguf_ = std::make_unique<GgufModel>(opt.vision_path);
+  if (first) vgguf_ = old ? old->source.vgguf_ : std::make_shared<GgufModel>(opt.vision_path);
   const GgufModel &g = *vgguf_;
   shape_ = projector_shape(g, width);
   const VisionShape &s = shape_;
@@ -134,6 +134,11 @@ void Vision::load(const Options &opt, uint32_t chunk, uint32_t width, ImageShape
     vmax_tokens_ = W;
     vpix_ = static_cast<uint8_t *>(rt.alloc_host((size_t)s.patches() * W * s.patch_bytes() * kFramesMax));
     venc_ = static_cast<float *>(rt.alloc_host((size_t)W * s.out * 4));
+    if (old && old->source.venc_slot_ >= 0) {
+      venc_slot_ = old->source.venc_slot_;
+      venc_index_ = old->source.venc_index_;
+      std::memcpy(venc_, old->source.venc_, size_t(std::min(W, old->source.limit())) * s.out * 4);
+    }
     vcount_ = static_cast<uint32_t *>(rt.alloc_host(64 * C));
     if (C > 1 && !p2p_) {
       const size_t kv_bytes = (size_t)s.patches() * W * s.qkv_stride() * 2;
@@ -145,7 +150,7 @@ void Vision::load(const Options &opt, uint32_t chunk, uint32_t width, ImageShape
 
   // Transpose to [patch bytes][embedding]: sum the filters for a still, keep them in frame order for video.
   std::vector<float> wt((size_t)s.patch_bytes() * s.d), wt2((size_t)kFramesMax * s.patch_bytes() * s.d);
-  {
+  if (!old) {
     const size_t f1 = (size_t)s.patch_bytes() * s.d;
     for (uint32_t o = 0; o < s.d; o++)
       for (uint32_t k = 0; k < s.patch_bytes(); k++) {
@@ -161,30 +166,52 @@ void Vision::load(const Options &opt, uint32_t chunk, uint32_t width, ImageShape
   for (const auto &b : bindings) {
     VisionCard &V = b.card;
     V.dev = b.dev;
-    auto upload = [&](const void *p, size_t bytes) {
-      void *dst = rt.alloc_device(b.dev, bytes);
-      b.upload.copy(dst, p, bytes);
-      b.upload.synchronize();
-      return dst;
-    };
-    auto f32 = [&](const std::string &name, uint64_t n) {
-      return static_cast<float *>(upload(tensor(name, QT_F32, {n}).data, n * 4));
-    };
-    V.wt = static_cast<float *>(upload(wt.data(), wt.size() * 4));
-    V.wt2 = static_cast<float *>(upload(wt2.data(), wt2.size() * 4));
-    V.gelu = static_cast<uint16_t *>(upload(gelu.data(), gelu.size() * 2));
-    V.pbias = f32("v.patch_embd.bias", s.d);
-    const auto &pos = tensor("v.position_embd.weight", QT_F32, {s.d, s.grid * s.grid});
-    V.pos = static_cast<float *>(upload(pos.data, pos.bytes));
-    for (uint32_t l = 0; l < s.layers; l++)
-      V.layers.push_back({f32(vblk(l, "ln1.weight"), s.d), f32(vblk(l, "ln1.bias"), s.d),
-                          f32(vblk(l, "attn_qkv.bias"), 3 * s.d), f32(vblk(l, "attn_out.bias"), s.d),
-                          f32(vblk(l, "ln2.weight"), s.d), f32(vblk(l, "ln2.bias"), s.d),
-                          f32(vblk(l, "ffn_up.bias"), s.ff), f32(vblk(l, "ffn_down.bias"), s.d)});
-    V.post_w = f32("v.post_ln.weight", s.d);
-    V.post_b = f32("v.post_ln.bias", s.d);
-    V.b0 = f32("mm.0.bias", s.merged());
-    V.b2 = f32("mm.2.bias", s.out);
+    if (old) {
+      const auto &a = *old->source.cards_.front();
+      auto clone = [&]<typename T>(T *p) {
+        const size_t bytes = old->rt.allocation_size(p);
+        auto *dst = static_cast<T *>(rt.alloc_device(b.dev, bytes));
+        old->transfer.copy({&b.upload, dst}, {a.list.get(), p}, bytes);
+        return dst;
+      };
+      V.wt = clone(a.wt);
+      V.wt2 = clone(a.wt2);
+      V.gelu = clone(a.gelu);
+      V.pbias = clone(a.pbias);
+      V.pos = clone(a.pos);
+      for (const auto &l : a.layers)
+        V.layers.push_back({clone(l.ln1w), clone(l.ln1b), clone(l.bqkv), clone(l.bout), clone(l.ln2w),
+                            clone(l.ln2b), clone(l.bup), clone(l.bdown)});
+      V.post_w = clone(a.post_w);
+      V.post_b = clone(a.post_b);
+      V.b0 = clone(a.b0);
+      V.b2 = clone(a.b2);
+    } else {
+      auto upload = [&](const void *p, size_t bytes) {
+        void *dst = rt.alloc_device(b.dev, bytes);
+        b.upload.copy(dst, p, bytes);
+        b.upload.synchronize();
+        return dst;
+      };
+      auto f32 = [&](const std::string &name, uint64_t n) {
+        return static_cast<float *>(upload(tensor(name, QT_F32, {n}).data, n * 4));
+      };
+      V.wt = static_cast<float *>(upload(wt.data(), wt.size() * 4));
+      V.wt2 = static_cast<float *>(upload(wt2.data(), wt2.size() * 4));
+      V.gelu = static_cast<uint16_t *>(upload(gelu.data(), gelu.size() * 2));
+      V.pbias = f32("v.patch_embd.bias", s.d);
+      const auto &pos = tensor("v.position_embd.weight", QT_F32, {s.d, s.grid * s.grid});
+      V.pos = static_cast<float *>(upload(pos.data, pos.bytes));
+      for (uint32_t l = 0; l < s.layers; l++)
+        V.layers.push_back({f32(vblk(l, "ln1.weight"), s.d), f32(vblk(l, "ln1.bias"), s.d),
+                            f32(vblk(l, "attn_qkv.bias"), 3 * s.d), f32(vblk(l, "attn_out.bias"), s.d),
+                            f32(vblk(l, "ln2.weight"), s.d), f32(vblk(l, "ln2.bias"), s.d),
+                            f32(vblk(l, "ffn_up.bias"), s.ff), f32(vblk(l, "ffn_down.bias"), s.d)});
+      V.post_w = f32("v.post_ln.weight", s.d);
+      V.post_b = f32("v.post_ln.bias", s.d);
+      V.b0 = f32("mm.0.bias", s.merged());
+      V.b2 = f32("mm.2.bias", s.out);
+    }
     std::array<void **, 9> at = {(void **)&V.y, (void **)&V.h, (void **)&V.k, (void **)&V.v,  (void **)&V.x,
                                  (void **)&V.q, (void **)&V.a, (void **)&V.o, (void **)&V.pix};
     if (!carve(act_bytes(s, vmax_tokens_, C), b.regions, b.sizes, &at))
@@ -203,7 +230,7 @@ const GgufTensor &Vision::tensor(const std::string &name, uint32_t type, const s
 }
 
 void Vision::pack(ze::Runtime &rt, HostPool &host, [[maybe_unused]] const Options &opt,
-                  [[maybe_unused]] uint64_t slot_bytes) {
+                  [[maybe_unused]] uint64_t slot_bytes, const Vision *old) {
   const VisionShape &s = shape_;
   // Pack once. The slab and driver allocations survive sleep.
   const LayerOffsets lo = layer_offsets(s);
@@ -229,6 +256,11 @@ void Vision::pack(ze::Runtime &rt, HostPool &host, [[maybe_unused]] const Option
   budget = shared::vision_budget(host, opt, slot_bytes, 1ull << 30);
 #endif
   weights_.allocate(rt, host, budget, sizes);
+  if (old) {
+    if (weights_.size() != old->weights_.size()) throw std::logic_error("changed image projector shape");
+    std::memcpy(weights_.at(0), old->weights_.at(0), weights_.size());
+    return;
+  }
   std::memset(weights_.at(0), 0, weights_.size());
   for (uint32_t l = 0; l < s.layers; l++) {
     uint8_t *st = weights_.at(l);

@@ -16,7 +16,9 @@ from engine.memory_plan import GIB, plan, working_file
 from engine.models import qwen_family
 from engine.models.qwen4exp.groups import default_group_widths, page_classes_of, parse_group_widths, plan_groups
 from engine.models.qwen4exp.memory import model_memory, ple_history_bytes
+from engine.models.qwen4exp.setup import memory_plan
 from engine.models.qwen4exp.tensors import from_tsv
+from engine.models.shared.groups import rank_widths, split_width
 from engine.scheduler import Scheduler
 from tests.helpers import plan_options
 
@@ -117,6 +119,73 @@ def test_heterogeneous_vram_plan_and_fit_rows() -> None:
     assert by_key["card0"].plan == "24.00GiB"
     assert by_key["card1"].plan == "24.00GiB"
     assert by_key["card2"].plan == "16.00GiB"
+
+
+@pytest.mark.parametrize(("small", "large"), [(16, 24), (12, 24), (24, 32)])
+def test_coupled_experts_gain_capacity_in_both_orders(monkeypatch: pytest.MonkeyPatch, small: int, large: int):
+    first = None
+    for a, b in ((large, small), (small, large)):
+        vram = a * GIB, b * GIB
+        opts = plan_options(cards=2, usable_vram=min(vram), card_vram=vram, slots=1, context=32768)
+        monkeypatch.setenv("ENGINE_EQUAL_SPLIT", "1")
+        equal = plan(model_memory(TABLE, cards=2, card_vram=vram), opts)
+        assert not equal.ranks
+        monkeypatch.delenv("ENGINE_EQUAL_SPLIT")
+        mixed = model_memory(TABLE, cards=2, card_vram=vram)
+        p = plan(mixed, opts)
+        assert p.experts_cached > equal.experts_cached
+        assert p.arena_bytes < equal.arena_bytes
+        assert mixed.groups == ((0, 1),)
+        assert len(p.ranks) == 2
+        x, y = p.ranks
+        assert (x.ff > y.ff) == (a > b)
+        assert x.ff + y.ff == mixed.banks.target[0].hidden
+        assert not (x.ff % 64)
+        assert not (y.ff % 64)
+        assert x.keys + y.keys == 16
+        assert x.keys % 2 == y.keys % 2 == 0
+        assert x.vocab + y.vocab == 248320
+        assert x.vocab % 256 == y.vocab % 256 == 0
+        for row, size in zip(mixed.rank_slot_bytes, mixed.expert_sizes, strict=True):
+            assert sum(row) == size
+            assert row[0] * y.ff == row[1] * x.ff
+        if first:
+            assert p.ranks == first.ranks[::-1]
+            assert p.experts_cached == first.experts_cached
+        first = p
+
+
+def test_balance_when_extra_capacity_would_be_idle(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("ENGINE_EQUAL_SPLIT", raising=False)
+    for a, b in ((24, 16), (16, 24)):
+        vram = a * GIB, b * GIB
+        options = plan_options(cards=2, usable_vram=min(vram), card_vram=vram, slots=1, context=32768)
+        chosen = memory_plan(TABLE, options)
+        balanced = memory_plan(TABLE, replace(options, equal=True))
+        assert chosen.ranks
+        assert not balanced.ranks
+        assert (chosen.ranks[0].ff > chosen.ranks[1].ff) == (a > b)
+        assert chosen.experts_cached > balanced.experts_cached
+        assert chosen.arena_bytes < balanced.arena_bytes
+        assert not memory_plan(TABLE, replace(options, experts_per_layer=8)).ranks
+
+    plenty = replace(options, usable_vram=48 * GIB, card_vram=(64 * GIB, 48 * GIB))
+    full = memory_plan(TABLE, plenty)
+    assert full.experts_cached == TABLE.layers * TABLE.experts_per_layer
+    assert not full.ranks
+
+
+def test_alignment_and_narrow_activation_limit(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("ENGINE_EQUAL_SPLIT", raising=False)
+    assert split_width(2, 1, 30, 1) == 1
+    assert split_width(5, 1, 3, 2) == 3
+    for total, tile in [(1, 1), (9, 2), (32, 0)]:
+        with pytest.raises(ValueError, match="cannot split"):
+            split_width(total, tile, 30, 20)
+    groups = plan_groups(2, [24, 8], 28)
+    assert not rank_widths(groups, [24, 24], [6], 4096, [128], min_hidden=768)
+    ranks = rank_widths(groups, [24, 8], [7], 4096, [128], min_hidden=768)
+    assert [r.ff for r in ranks] == [3328, 768]
 
 
 def test_working_file_separates_card_vram_and_groups(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

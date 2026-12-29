@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import TextIO
 
 import protocol
-from engine import fit, host
+from engine import fit, host, placement
 from engine.api import abi
 from engine.api.interface import Engine, EngineError, EngineFacts, Image, OpenConfig
 from engine.memory_plan import (
@@ -329,7 +329,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def _reader(stream: TextIO, commands: queue.Queue[protocol.Command]) -> None:
+type _Command = protocol.Command | placement.Prepared | protocol.Placement
+
+
+def _reader(stream: TextIO, commands: queue.Queue[_Command], controller: placement.Controller | None = None) -> None:
     """A line that does not parse is the front end's bug, not a request's: it is logged and skipped."""
     exiting = False
     for line in stream:
@@ -337,7 +340,9 @@ def _reader(stream: TextIO, commands: queue.Queue[protocol.Command]) -> None:
             continue
         try:
             command = protocol.parse_command(line)
-            commands.put(command)
+            commands.put(
+                controller.prepare(command) if controller and isinstance(command, protocol.Reshard) else command
+            )
             if isinstance(command, protocol.Sleep) and command.exit_after:
                 exiting = True  # Still accept STOP, but EOF must not cut the drain short.
         except protocol.ProtocolError as exc:
@@ -411,6 +416,7 @@ def serve(
     swap_watch: SwapWatch | None = None,
     disk: Callable[[EngineFacts], DiskTier] | None = None,
     check_loaded: Callable[[EngineFacts], str | None] | None = None,
+    controller: placement.Controller | None = None,
 ) -> int:
     """`disk` makes the disk tier for the loaded engine; it outlives each sleep's scheduler."""
     if config.fixed_work:
@@ -418,7 +424,7 @@ def serve(
         options = dataclasses.replace(options, fixed_work=True)
     swap_watch = swap_watch or SwapWatch()
     events: queue.Queue[protocol.Event | None] = queue.Queue()
-    commands: queue.Queue[protocol.Command] = queue.Queue()
+    commands: queue.Queue[_Command] = queue.Queue()
     writer = threading.Thread(target=_writer, args=(stdout, events), name="protocol-writer", daemon=True)
     writer.start()
 
@@ -451,6 +457,10 @@ def serve(
             **info(),
             **fit.info(rows),
         }
+        if controller is not None:
+            controller.active = facts
+            facts_info["placement"] = json.dumps(controller.current(facts), separators=(",", ":"))
+            facts_info["visible_gpus"] = json.dumps(controller.inventory.visible(), separators=(",", ":"))
         events.put(protocol.Info(facts_info))
         events.put(protocol.Ready(facts.max_context, facts.slots))
         return None
@@ -469,7 +479,7 @@ def serve(
         events.put(None)
         writer.join()
         return 1
-    reader = threading.Thread(target=_reader, args=(stdin, commands), name="protocol-reader", daemon=True)
+    reader = threading.Thread(target=_reader, args=(stdin, commands, controller), name="protocol-reader", daemon=True)
     reader.start()
     tier = disk(facts) if disk is not None else None
     scheduler = Scheduler(engine, facts, options, rule, cost=read_cost(cost_file), disk=tier)
@@ -524,6 +534,19 @@ def serve(
                         if swap_watch.pages is not None:
                             report["swapped_out_pages"] = str(swap_watch.pages)
                         events.put(protocol.StatsReport(report))
+                    case protocol.Placement():
+                        events.put(command)
+                    case protocol.Reshard():
+                        events.put(protocol.Placement("failed", {"error": "GPU control is not available"}))
+                    case placement.Prepared():
+                        if state is not State.AWAKE or controller is None:
+                            events.put(protocol.Placement("failed", {"error": "GPU control is not available"}))
+                        else:
+                            controller.change(scheduler, command, events.put)
+                            if scheduler.facts is not facts:
+                                facts, tier = scheduler.facts, scheduler.disk
+                                # Startup timings and fit checks are keyed by the original placement only.
+                                cost_file = fit_report = check_loaded = None
                     case protocol.Sleep(drain_ms=drain_ms) if state is State.AWAKE:
                         state, sleep_t0, cancelled, wake_after = State.DRAINING, time.monotonic(), False, False
                         exit_after = command.exit_after
@@ -650,10 +673,24 @@ def main(argv: list[str] | None = None) -> int:
         card_size = CARD_MEMORY
     limit_bytes = round(args.card_memory * GIB) if args.card_memory is not None else None
     per_card_vram = tuple(min(c.memory, limit_bytes) if limit_bytes is not None else c.memory for c in cards)
+    inventory = None
+    try:
+        if not native and args.backend == "mock" and os.environ.get("ENGINE_GPUS"):
+            # The mock uses explicit, simulated devices for exercising the control protocol.
+            cards = [host.Card("mock", f"0000:{i:02x}:00.0", card_size or 0, 0, 0, 0, -1, -1, -1) for i in range(1, 9)]
+        if cards and (all(c.pci for c in cards) or "ENGINE_GPUS" in os.environ or "ENGINE_GPU_LIMITS" in os.environ):
+            inventory = placement.Inventory.read(cards, args.card_memory)
+            cards, per_card_vram = inventory.select(inventory.initial())
+            card_size = min(per_card_vram)
+        devices = placement.members(cards, per_card_vram) if inventory else ()
+    except ValueError as exc:
+        print(protocol.Error(None, f"cards: {exc}").encode(), flush=True)
+        return 1
     options = PlanOptions(
         cards=len(cards) or 2,
         usable_vram=card_size,
         card_vram=per_card_vram,
+        devices=devices,
         experts_per_layer=args.experts,
         prompt_chunk=args.prompt_chunk,
         kv_resident=args.kv_resident,
@@ -813,6 +850,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     rule: CheckpointRule = model.checkpoint_rule(args.model if native else None, args.table_cache)
     engine = make_engine(args.backend, args.realtime, arch)
+    controller = None
+    if inventory is not None and plan.replan is not None:
+        config = dataclasses.replace(config, ranks=placement.bind(cards, plan))
+        controller = placement.Controller(inventory, options, config, plan, native)
     status = serve(
         engine,
         config,
@@ -839,6 +880,7 @@ def main(argv: list[str] | None = None) -> int:
             else None
         ),
         check_loaded=check_hugetlb_fallback if native else None,
+        controller=controller,
     )
     # A stuck queue makes the driver's teardown at a normal exit wait forever, so the process skips it. serve has
     # flushed the protocol's lines by now. Otherwise the process exits normally: the teardown stops the driver's loop on

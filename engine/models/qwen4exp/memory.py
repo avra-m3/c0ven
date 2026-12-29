@@ -24,6 +24,8 @@ def model_memory(
     *,
     card_vram: Sequence[int] = (),
     widths: Sequence[int] = (),
+    devices: tuple[tuple[int, ...], ...] = (),
+    equal: bool = False,
     mtp_expert_bytes: tuple[int, int] | None = None,
 ) -> ModelMemory:
     """The sizes on 1..MAX_CARDS cards. One or two cards in a single group hold every layer; more cards (or an
@@ -39,6 +41,8 @@ def model_memory(
         WORKING_BY_CARDS,
         card_vram=card_vram,
         widths=widths,
+        devices=devices,
+        equal=equal,
         mtp_expert_bytes=mtp_expert_bytes,
     )
     # The native prompt path needs one 64-token tile. The indexer reads blocks of four tokens.

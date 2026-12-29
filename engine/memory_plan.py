@@ -10,13 +10,13 @@ import hashlib
 import json
 import os
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from engine.api.abi import MAX_CARDS
-from engine.api.interface import PAGE_CELLS
+from engine.api.interface import PAGE_CELLS, Rank
 from engine.gguf_files import shard_identity, shard_paths
 from engine.safetensors import checkpoint_files, is_safetensors
 
@@ -168,6 +168,8 @@ class ModelMemory:
     """Recurrent bytes per slot by physical card, for nonuniform device pools."""
     rank_slot_bytes: tuple[tuple[int, ...], ...] = ()
     """Bytes per expert by target bank then group rank, for nonuniform splits. Replaces cache_slot_bytes."""
+    ranks: tuple[Rank, ...] = ()
+    """Local tensor widths in device order; empty for the default split."""
     packed_cache: bool = False
     """Budget the initial placement in packed bytes. The loader accounts for VM padding when it lends KV."""
 
@@ -191,10 +193,10 @@ class ModelMemory:
             raise ValueError("expected one positive slot size per bank")
         if self.rank_slot_bytes and (self.cache_slot_bytes or len(self.rank_slot_bytes) != self.layers):
             raise ValueError("expected one rank-slot vector per bank instead of cache_slot_bytes")
-        if (self.uniform_cache or self.staging_per_uncached) and (
-            self.rank_slot_bytes or len(set(self.expert_counts)) != 1
-        ):
-            raise ValueError("coupled prompt staging requires uniform bank counts and symmetric ranks")
+        if self.ranks and len(self.ranks) != self.cards:
+            raise ValueError("expected one rank per card")
+        if (self.uniform_cache or self.staging_per_uncached) and len(set(self.expert_counts)) != 1:
+            raise ValueError("coupled prompt staging requires uniform bank counts")
         if self.groups:
             start = 0
             for lo, hi in self.group_layers:
@@ -260,6 +262,10 @@ class PlanOptions:
     read. None: not known, which `plan` refuses."""
     card_vram: tuple[int, ...] = ()
     """Per-card usable memory, bytes, when cards differ in size; empty: every card has `usable_vram`."""
+    devices: tuple[tuple[int, ...], ...] = ()
+    """Pinned groups of selected device indices in layer order. Empty uses automatic grouping."""
+    equal: bool = False
+    """Size an equal-tensor alternative on the same devices, keeping per-card limits."""
     draft: bool = True
     """The draft layer is loaded, and takes its share of each card."""
     working_per_card: int | None = None
@@ -458,6 +464,10 @@ class MemoryPlan:
     """As ModelMemory.arena_piece_payload."""
     page_classes: int = 1
     """Number of physical KV page classes in the plan."""
+    ranks: tuple[Rank, ...] = ()
+    """Local tensor widths in device order; empty for the default split."""
+    replan: Callable[[PlanOptions], MemoryPlan] | None = field(default=None, compare=False, repr=False)
+    """Size a new target from the opened model's dimensions, without touching a model file."""
     grouped: bool = False
     """Cards own different layer ranges, so one working-memory figure cannot describe the load."""
 
@@ -736,12 +746,53 @@ def reserve_per_sequence(m: ModelMemory, context: int) -> int:
     )
 
 
+def choose_split(
+    memory: ModelMemory,
+    options: PlanOptions,
+    resize: Callable[[PlanOptions], ModelMemory] | None,
+    measure: Callable[[ModelMemory, PlanOptions], MemoryPlan],
+) -> MemoryPlan:
+    """Compare equal and capacity-weighted cuts on identical devices and request settings.
+
+    resize sizes another cut from the same tensor metadata. measure includes KV, checkpoint, vision and
+    draft policy. Prefer balanced compute when skew would not buy residency. Propagate the original
+    placement error if neither candidate fits.
+    """
+    if not memory.ranks or options.equal or resize is None:
+        return measure(memory, options)
+
+    def balanced() -> MemoryPlan:
+        base = replace(options, equal=True)
+        return measure(resize(base), base)
+
+    try:
+        candidate = measure(memory, options)
+    except PlanError as error:
+        try:
+            return balanced()
+        except PlanError:
+            raise error from None
+    try:
+        even = balanced()
+    except PlanError:
+        return candidate
+    if (
+        even.experts_cached >= candidate.experts_cached
+        and even.arena_bytes <= candidate.arena_bytes
+        and even.streamed_kv_bytes <= candidate.streamed_kv_bytes
+        and even.options.context >= candidate.options.context
+        and even.pages >= candidate.pages
+    ):
+        return even
+    return candidate
+
+
 def plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
     """The plan for the options. Raises PlanError, with options that fit where there are some, when the cards or the
     host's memory are too small, or when a reserved slab budget cannot hold its payload."""
     if o.context == 0:
         o = replace(o, context=m.trained_context)
-    if len(m.groups) > 1 and o.working_per_card is not None:
+    if (len(m.groups) > 1 or m.ranks) and o.working_per_card is not None:
         o = replace(o, working_per_card=None)
     try:
         p = _plan(m, o)
@@ -1093,6 +1144,28 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         on_cards, tiers = _layer_experts(m, o, card_free, pinned)
         cached = sum(tiers.vram)
         arena = tiers.bytes_of(tiers.arena)
+    elif m.rank_slot_bytes:
+        # One GPU slot represents an expert on every rank. Charge the larger of that rank's
+        # staging layers, then choose the largest common count that fits all rank budgets.
+        cached = 0
+        blocks = _vm_blocks(m, o) if o.experts_per_layer is None else (1,) * m.cards
+        for devs, (lo, hi) in _groups(m):
+            n = largest if o.experts_per_layer is None else min(o.experts_per_layer, largest)
+            for rank, d in enumerate(devs):
+                sizes = m.slots_for(lo, hi, rank, len(devs))
+                stage = m.card_staging_per_uncached[d]
+                block = blocks[d]
+                while n >= 0:
+                    cost = sum(-(-(n * size) // block) * block for size in sizes) + (largest - n) * stage
+                    if cost <= card_free[d]:
+                        break
+                    n -= 1
+                if n < 0:
+                    raise PlanError(f"card {d}: insufficient memory for aligned experts and prompt staging")
+            vram_layers.extend([n] * (hi - lo))
+            cached += n * (hi - lo)
+            staging_per_card = max(staging_per_card, max(m.card_staging_per_uncached[d] for d in devs) * (largest - n))
+        arena = sum((largest - n) * size for n, size in zip(vram_layers, m.expert_sizes, strict=True))
     elif m.groups:
         in_layer = largest
         cached = 0
@@ -1187,7 +1260,8 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         ssd_headroom=m.ssd_headroom,
         arena_piece_payload=m.arena_piece_payload,
         page_classes=classes,
-        grouped=len(m.groups) > 1,
+        grouped=len(m.groups) > 1 or bool(m.ranks),
+        ranks=m.ranks,
     )
     if o.kv_hugetlb or o.checkpoint_hugetlb:
         # A caller can reuse the probe's budgets after changing the context, slots or checkpoint count.

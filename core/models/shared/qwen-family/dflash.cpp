@@ -6,7 +6,8 @@
 #include <vector>
 
 #include "ggml-cpu.h"
-#include "models/shared/qwen-family/card.h"
+#include "models/shared/qwen-family/migration.h"
+#include "models/shared/dflash_migration.h"
 #include "models/shared/dflash_loader.h"
 #include "models/shared/dflash_record.h"
 
@@ -35,9 +36,9 @@ void DfConfig::check_target_layers(uint32_t layers) const {
   }
 }
 
-void Runtime::init_dflash(shared::DfFeature feature) {
-  dfc_ = read_df_config(opt_.draft_dir, feature);
-  df_vocab_ = shared::DraftVocab::read(opt_.draft_dir, shape_.vocab);
+void Runtime::init_dflash(shared::DfFeature feature, Transition *tx) {
+  dfc_ = tx ? tx->source.dfc_ : read_df_config(opt_.draft_dir, feature);
+  df_vocab_ = tx ? tx->source.df_vocab_ : shared::DraftVocab::read(opt_.draft_dir, shape_.vocab);
   if (shape_.embd != dfc_.shape.embd)
     throw std::runtime_error("DFlash 2 reads hidden states of " + std::to_string(dfc_.shape.embd) +
                              " values; the model's are " + std::to_string(shape_.embd));
@@ -46,7 +47,7 @@ void Runtime::init_dflash(shared::DfFeature feature) {
   dfc_.check_target_layers(shape_.layers);
   if ((uint32_t)dfc_.mask_token >= shape_.vocab)
     throw std::runtime_error("DFlash 2's mask token is outside the model's vocabulary");
-  selector = shared::df_load_selector(opt_.draft_dir, dfc_.shape, shape_.vocab, *rt_);
+  selector = tx ? shared::df_rebind_selector(tx->source.selector, *rt_) : shared::df_load_selector(opt_.draft_dir, dfc_.shape, shape_.vocab, *rt_);
   df_on_ = true;
   if (ngroups() > 1) {
     df_feat_host_ = static_cast<uint16_t *>(rt_->alloc_host((size_t)STEP_MAX_ROWS * dfc_.shape.feat_dim() * 2));
@@ -70,16 +71,25 @@ void Runtime::init_dflash(shared::DfFeature feature) {
   dffirst_.assign(opt_.slots, 0);
 }
 
-void Runtime::load_dflash(Card &card) {
+void Runtime::load_dflash(Card &card, Transition *tx) {
   card.df = std::make_unique<DfCard>();
   DfCard &D = *card.df;
   D.projected = selector.projected;
   D.load_vocab(df_vocab_, card.vocab0, card.vocab_n,
                [&](const void *src, size_t bytes) { return upload<uint32_t>(card, src, bytes); });
-  const shared::DflashFile file(opt_.draft_dir, dfc_.shape);
-  shared::df_load_card(
-      D, file, dfc_.shape, card.c, card.C, opt_.slots,
-      [&](const void *src, size_t bytes) -> void * { return upload<uint8_t>(card, src, bytes); });
+  auto put = [&](const void *src, size_t bytes) -> void * { return upload<uint8_t>(card, src, bytes); };
+  if (tx) {
+    std::vector<shared::DraftOwner> old;
+    Runtime &source = tx->source;
+    for (uint32_t c = 0; c < source.last_width(); ++c) {
+      auto &a = source.group_card(source.ngroups() - 1, c);
+      old.push_back({*a.df, a.up.get()});
+    }
+    shared::df_rebind(D, dfc_.shape, card.c, card.C, opt_.slots, put, *card.up, old, tx->transfer);
+  } else {
+    const shared::DflashFile file(opt_.draft_dir, dfc_.shape);
+    shared::df_load_card(D, file, dfc_.shape, card.c, card.C, opt_.slots, put);
+  }
 }
 
 // A context pass of W rows (the last decode step's features into each slot's ring) or, with block, a block pass of W

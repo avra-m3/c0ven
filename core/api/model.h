@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "engine_api.h"
 #include "step.h"
 
 namespace engine {
@@ -25,6 +26,12 @@ inline std::string too_many_cards_error(uint32_t cards) {
          " GPUs, you have outgrown C0ven: please go use a production-grade inference engine like vLLM or SGLang "
          "(or narrow the cards with ZE_AFFINITY_MASK).";
 }
+
+struct Rank {
+  std::string pci;
+  uint64_t limit = 0;
+  uint32_t ff = 0, keys = 0, vocab = 0, group_id = 0;
+};
 
 struct Options {
   uint32_t slots = 1;                       // sequences resident at once
@@ -76,7 +83,18 @@ struct Options {
   uint32_t checkpoints = 0;  // count to reserve before optional host allocations
   uint64_t card_memory_bytes = 0;  // ceiling on each card's memory before reserve_bytes; 0: no cap
 
-  uint64_t card_memory(uint64_t reported) const {
+  std::vector<Rank> ranks;
+
+  std::vector<std::string> devices() const {
+    std::vector<std::string> ids;
+    for (const auto &rank : ranks)
+      if (!rank.pci.empty()) ids.push_back(rank.pci);
+    if (!ids.empty() && ids.size() != ranks.size()) throw std::invalid_argument("missing card PCI address");
+    return ids;
+  }
+  uint64_t card_memory(uint64_t reported, uint32_t d = 0) const {
+    const uint64_t limit = ranks.empty() ? 0 : ranks.at(d).limit;
+    if (limit) reported = std::min(reported, limit);
     return card_memory_bytes ? std::min(reported, card_memory_bytes) : reported;
   }
 };
@@ -98,6 +116,7 @@ struct LoadInfo {
   uint32_t experts_per_layer = 0;
   uint32_t vocab = 0;
   uint64_t device_bytes[kMaxCards]{};
+  engine_partition placement[kMaxCards]{};
   uint64_t arena_bytes = 0;  // host memory holding the experts not on the cards
   uint64_t expert_budget[kMaxCards]{};  // device memory each card had left for the expert cache with the whole KV pool
                                         // backed
@@ -200,6 +219,43 @@ struct NgramStats {
   uint64_t reads = 0;   // read from the SSD
 };
 
+// Built only for a requested change. Page tables name the new physical pages, while
+// full checkpoint pointers belong to the old model until replace() publishes their copies.
+namespace shared { class Drain; }
+
+struct Migration {
+  const engine_target &target;
+  std::vector<Rank> ranks;
+  std::vector<std::vector<uint32_t>> tables;
+  std::vector<uint32_t> positions;
+  std::vector<const uint8_t *> checkpoints;
+  std::vector<uint8_t *> converted;
+  shared::Drain &drain;
+
+  // A VA reserved for a dynamic pool is not necessarily a mapped source.
+  void require_backing(uint32_t pages) const {
+    for (uint32_t i = pages; i < target.old_pages; ++i)
+      if (target.page_map[i] != ENGINE_NO_PAGE)
+        throw std::invalid_argument("live page outside the backed KV pool: " + std::to_string(i));
+  }
+
+  Options options(const Options &old) const {
+    Options o = old;
+    o.max_cards = target.cards;
+    o.ranks = ranks;
+    o.kv_pages = target.pages;
+    o.kv_resident = target.resident;
+    o.hugetlb_arena = target.arena_huge_pieces != 0;
+    o.arena_huge_pieces = target.arena_huge_pieces;
+    o.kv_huge_bytes = target.kv_huge_bytes;
+    o.checkpoint_huge_bytes = target.checkpoint_huge_bytes;
+    o.huge_fallback_bytes = target.huge_fallback_bytes;
+    o.host_experts.clear();
+    if (target.host) o.host_experts.assign(target.host, target.host + target.banks);
+    return o;
+  }
+};
+
 class Drafter;
 namespace shared {
 class BankLayout;
@@ -211,6 +267,12 @@ class BankLayout;
 class Model {
  public:
   virtual ~Model() = default;
+
+  // Drained, with the caller holding the control lock. On success return the complete new
+  // execution state and pinned checkpoint buffers. On failure leave this model usable.
+  virtual std::unique_ptr<Model> replace(Migration &) {
+    throw std::invalid_argument("this model cannot change placement");
+  }
 
   // Zeroes a slot's state, before a new sequence, and forgets its images.
   virtual void reset_slot(uint32_t slot) = 0;

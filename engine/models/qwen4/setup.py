@@ -5,7 +5,7 @@ from pathlib import Path
 
 from engine.api.abi import MAX_STEP_SLOTS
 from engine.api.interface import OpenConfig
-from engine.memory_plan import MemoryPlan, PlanError, PlanOptions
+from engine.memory_plan import MemoryPlan, ModelMemory, PlanError, PlanOptions
 from engine.models.qwen4.tensors import split_of, table_of
 from engine.models.qwen4exp.turns import ChatTokens
 from engine.models.qwen4exp.turns import checkpoint_rule as rule_of
@@ -54,24 +54,29 @@ def open_config(
             raise PlanError(f"DFlash hidden_size {hidden!r} does not match Qwen4 embedding width {width}")
     shapes, mtp_expert_bytes = read_draft_shapes(draft, model, table_cache) if draft is not None else ({}, None)
     # The native prompt needs a full 64-token tile; the indexer addresses context in four-token blocks.
-    memory = replace(
-        model_memory(
-            table,
-            options.cards,
-            shapes,
-            split_of,
-            _WORKING,
-            card_vram=options.group_vram,
-            working_experts=256,
-            kv_tail_claims=1,
-            dflash_attention_input=True,
-            mtp_expert_bytes=mtp_expert_bytes,
-        ),
-        min_context=64,
-        context_multiple=4,
-        max_slots=MAX_STEP_SLOTS,
-    )
-    mp = plan_with_vision(memory, options, table)
+
+    def size(o: PlanOptions) -> ModelMemory:
+        return replace(
+            model_memory(
+                table,
+                o.cards,
+                shapes,
+                split_of,
+                _WORKING,
+                card_vram=o.group_vram,
+                devices=o.devices,
+                equal=o.equal,
+                working_experts=256,
+                kv_tail_claims=1,
+                dflash_attention_input=True,
+                mtp_expert_bytes=mtp_expert_bytes,
+            ),
+            min_context=64,
+            context_multiple=4,
+            max_slots=MAX_STEP_SLOTS,
+        )
+
+    mp = plan_with_vision(size(options), options, table, size)
     return open_from_plan(
         table,
         options,

@@ -1,4 +1,5 @@
 #include "models/nemochonk/residency.h"
+#include "models/nemochonk/migration.h"
 
 #include <algorithm>
 #include <bitset>
@@ -97,15 +98,16 @@ ExpertWeights ResidentExpert::cpu_weights(const DiskBacking::Lease *lease) const
   return result;
 }
 
-ExpertWeights ResidentExpert::cpu_weights_half(uint32_t card) const {
+ExpertWeights ResidentExpert::cpu_weights_half(uint32_t card, ExpertPartition parts) const {
   if (tier != Tier::host || !data || card >= 2)
     throw std::invalid_argument("expected pre-split two-card host expert");
-  const uint8_t *base = data + card * (packed / 2);
+  const uint8_t *base = data + parts.offset(card);
+  const auto plane = parts.part(codes, card);
   ExpertWeights result;
   result.gate = base;
-  result.gate_scales = base + codes / 2;
-  result.down = base + codes / 2 + scales / 2;
-  result.down_scales = base + codes + scales / 2;
+  result.gate_scales = base + plane;
+  result.down = base + parts.bytes(card) / 2;
+  result.down_scales = result.down + plane;
   return result;
 }
 
@@ -250,35 +252,36 @@ void load_trunk(DirectReader &reader, const Copies &copy, uint8_t *scratch, uint
 }
 
 void pack_card(const ResidentExpert &e, const DiskBacking::Lease &lease, const ExpertLayout &strides,
-               uint32_t cards, uint32_t card, uint8_t *dst) {
+               ExpertPartition parts, uint32_t card, uint8_t *dst) {
   for (size_t j = 0; j < e.spans.size(); ++j) {
     const auto part = e.plane(lease, j);
-    const auto n = part.size() / cards;
-    if (cards == 2 && strides[j])
-      gather_columns(dst, part, strides[j], card);
+    const auto n = parts.part(part.size(), card);
+    if (const auto stride = strides[j])
+      split::gather({dst, n}, part, stride, {{0, part.size() / stride}},
+                    {{parts.start(stride, card), parts.part(stride, card)}});
     else
-      std::memcpy(dst, part.data() + card * n, n);
+      std::memcpy(dst, part.data() + parts.start(part.size(), card), n);
     dst += n;
   }
 }
 
 void load_batch(DirectReader &reader, DiskBacking &backing, const Copies &copy, uint8_t *stage,
-                std::span<const ResidentExpert> batch, const ExpertLayout &strides) {
+                std::span<const ResidentExpert> batch, const ExpertLayout &strides, ExpertPartition parts) {
   const bool gpu = batch.front().tier == Tier::gpu;
   const auto cards = copy.size();
-  const auto card_bytes = packed / cards;
   reader.pool().run(batch.size(), [&](uint64_t i) {
     const auto &e = batch[i];
     const auto lease = backing.acquire(e.reads());
     for (uint32_t card = 0; card < cards; ++card) {
-      auto *dst = gpu ? stage + (card * batch.size() + i) * card_bytes : e.data + card * card_bytes;
-      pack_card(e, lease, strides, cards, card, dst);
+      auto *dst = gpu ? stage + batch.size() * parts.offset(card) + i * parts.bytes(card)
+                      : e.data + parts.offset(card);
+      pack_card(e, lease, strides, parts, card, dst);
     }
   });
   if (gpu) {
-    const auto n = batch.size() * card_bytes;
     for (uint32_t card = 0; card < cards; ++card) {
-      copy[card]->copy(card ? batch.front().data1 : batch.front().data, stage + card * n, n);
+      copy[card]->copy(card ? batch.front().data1 : batch.front().data,
+                       stage + batch.size() * parts.offset(card), batch.size() * parts.bytes(card));
       copy[card]->synchronize();
     }
   }
@@ -297,9 +300,10 @@ void Residency::report_huge_pages(LoadInfo &info) const {
 
 Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerPlan> &plan,
                      std::span<const SplitTensor> split, bool hugetlb_arena, bool share_kv,
-                     std::shared_ptr<ExpertArena> shared_arena, shared::BankRows rows)
+                     std::shared_ptr<ExpertArena> shared_arena, shared::BankRows rows, uint32_t cut,
+                     DirectReader::Handles files, bool deferred)
     : banks(rows.size() ? rows : shared::BankRows(plan.size(), per_layer)),
-      dense_width(w.shape.hidden_dim), split_host(rt.ncards() == 2),
+      dense_width(w.shape.hidden_dim), parts(rt.ncards() == 2, cut), split_host(rt.ncards() == 2),
       host_(std::move(shared_arena)),
       pool_([&]() -> HostPool & {
         const auto budget = host_budget(rt, plan, banks, !split.empty(), hugetlb_arena);
@@ -307,7 +311,7 @@ Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerP
         return host_->pool;
       }()),
       arena_(host_->pieces),
-      storage_(w.paths, slots, 1, slot_bytes, w.gguf ? unpack_expert : nullptr) {
+      storage_(w.paths, slots, 1, slot_bytes, w.gguf ? unpack_expert : nullptr, DirectReader::kThreads, std::move(files)) {
   const auto cards = rt.ncards();
   Descriptors descriptors;
   descriptors.reserve(split.size());
@@ -381,9 +385,9 @@ Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerP
   payload_bytes_ = payload;
   expert_strides_ = strides;
   layer_plans_ = plan;
-  weight_tensors_ = w.tensors;
+  metadata_ = w;
   for (const auto &[name, part] : parts) trunk_parts_.emplace(name, TrunkLayout{part.bytes, part.stride});
-  load_device(rt, true);
+  if (!deferred) load_device(rt, true);
 }
 
 shared::SwapTables Residency::swap_tables() const {
@@ -396,7 +400,7 @@ shared::SwapTables Residency::swap_tables() const {
 void Residency::promote(const ResidentExpert &expert, uint8_t *slot) {
   const auto lease = storage_.promote(expert.reads());
   for (uint32_t c = 0; c < cards_; ++c)
-    pack_card(expert, lease, expert_strides_, cards_, c, slot + c * (packed / cards_));
+    pack_card(expert, lease, expert_strides_, parts, c, slot + parts.offset(c));
 }
 
 void Residency::release_device(ze::Runtime &) {
@@ -432,7 +436,11 @@ void Residency::reload_device(ze::Runtime &rt) {
   }
 }
 
-void Residency::load_device(ze::Runtime &rt, bool first) {
+void Residency::bind(ze::Runtime &rt, Rebind *tx) {
+  load_device(rt, true, tx);
+}
+
+void Residency::load_device(ze::Runtime &rt, bool first, Rebind *tx) {
   const auto cards = cards_;
   auto allocate = [&](uint32_t card, uint64_t bytes) {
     Allocation block(static_cast<uint8_t *>(rt.alloc_device(card, bytes, alignment)), Free{rt});
@@ -443,8 +451,8 @@ void Residency::load_device(ze::Runtime &rt, bool first) {
   };
   std::array<uint64_t, 2> before{};
   // O_DIRECT needs pinnable process pages. The driver's host mapping can reject pread with EFAULT.
-  auto scratch = aligned_buffer(scratch_bytes);
-  Allocation stage(static_cast<uint8_t *>(rt.alloc_host(slice)), Free{rt});
+  auto scratch = tx ? AlignedBuffer{} : aligned_buffer(scratch_bytes);
+  Allocation stage(tx ? nullptr : static_cast<uint8_t *>(rt.alloc_host(slice)), Free{rt});
   Copies copy;
   for (uint32_t card = 0; card < cards; ++card) {
     before[card] = rt.device_bytes(card);
@@ -467,16 +475,19 @@ void Residency::load_device(ze::Runtime &rt, bool first) {
       const auto &[name, part] = *it;
       trunk.emplace(name, dst[0]);
       if (cards == 2) trunk1.emplace(name, dst[1]);
-      load_trunk(reader(), copy, scratch.get(), stage.get(), weight_tensors_.at(name), Layout{part.bytes, part.stride},
-                 dst);
+      if (tx) tx->trunk(name, metadata_.tensors.at(name), dst);
+      else load_trunk(reader(), copy, scratch.get(), stage.get(), metadata_.tensors.at(name),
+                      Layout{part.bytes, part.stride}, dst);
       for (uint32_t card = 0; card < cards; ++card) dst[card] += padded(part.bytes);
     }
   }
   for (uint32_t card = 0; card < cards; ++card)
-    if (rt.device_bytes(card) - before[card] != allocated) throw std::runtime_error("Nano trunk allocation mismatch");
+    if (!rt.binding(card).base && rt.device_bytes(card) - before[card] != allocated)
+      throw std::runtime_error("Nano trunk allocation mismatch");
   scratch.reset();
 
-  if (share_kv_) {
+  const bool paged = share_kv_ || rt.binding(0).base;
+  if (paged) {
     vm_blk_ = rt.vm_block(0);
     if (!vm_blk_) throw std::runtime_error("Nano share_kv needs nonzero VM block size");
     for (uint32_t card = 1; card < cards; ++card)
@@ -485,25 +496,29 @@ void Residency::load_device(ze::Runtime &rt, bool first) {
   }
   uint64_t used_before = 0;
   for (const auto &piece : arena_.pieces()) used_before += piece.used;
-  uint64_t gpu = 0, gpu_alloc = 0, host = 0, disk = 0;
+  uint64_t gpu = 0, host = 0, disk = 0;
+  uint64_t gpu_alloc[2]{};
   auto load_layer = [&](std::span<ResidentExpert> layer, const LayerPlan &p, bool is_target) {
-    const auto card_bytes = packed / cards;
+    const auto card_bytes = parts.bytes(0);
     uint8_t *cache = nullptr, *cache1 = nullptr;
-    if (share_kv_ && is_target) {
-      const uint64_t whole = shared::vm_cdiv(layer.size() * card_bytes, vm_blk_) * vm_blk_;
-      const uint64_t fixed = p.gpu ? shared::vm_cdiv(uint64_t(p.gpu) * card_bytes, vm_blk_) * vm_blk_ : 0;
+    if (paged && is_target) {
+      // Both ranks can borrow the same number of KV blocks, but their floors differ.
+      const auto largest = std::max(parts.bytes(0), parts.bytes(1));
+      const auto extra = share_kv_ ? shared::vm_cdiv((layer.size() - p.gpu) * largest, vm_blk_) * vm_blk_ : 0;
       for (uint32_t card = 0; card < cards; ++card) {
-        auto *va = static_cast<uint8_t *>(rt.vm_reserve(card, whole));
+        const auto fixed = shared::vm_cdiv(uint64_t(p.gpu) * parts.bytes(card), vm_blk_) * vm_blk_;
+        const auto whole = fixed + extra;
+        gpu_alloc[card] += fixed;
+        auto *va = whole ? static_cast<uint8_t *>(rt.vm_reserve(card, whole)) : nullptr;
         if (fixed) rt.vm_map(va, fixed, rt.vm_create(card, fixed));
         vm_cache_floor_[card].push_back({va, fixed, {}});
         if (card == 0) cache = va;
         else cache1 = va;
       }
-      gpu_alloc += fixed;
     } else {
       cache = p.gpu ? allocate(0, p.gpu * card_bytes) : nullptr;
-      cache1 = p.gpu && cards == 2 ? allocate(1, p.gpu * card_bytes) : nullptr;
-      gpu_alloc += p.gpu * card_bytes;
+      cache1 = p.gpu && cards == 2 ? allocate(1, p.gpu * parts.bytes(1)) : nullptr;
+      for (uint32_t c = 0; c < cards; ++c) gpu_alloc[c] += p.gpu * parts.bytes(c);
     }
     if (first) {
       for (auto &e : layer) {
@@ -513,19 +528,19 @@ void Residency::load_device(ze::Runtime &rt, bool first) {
         }
         if (e.tier == Tier::gpu) {
           e.data = cache + e.slot * card_bytes;
-          if (cache1) e.data1 = cache1 + e.slot * card_bytes;
-          gpu += card_bytes;
+          if (cache1) e.data1 = cache1 + e.slot * parts.bytes(1);
+          gpu += packed;
         } else {
-          e.data = arena_.allocate(packed);
+          e.data = tx ? tx->piece() : arena_.allocate(packed);
           host += packed;
         }
         if (!e.data || reinterpret_cast<uintptr_t>(e.data) % alignment)
           throw std::runtime_error("invalid Nano expert address");
       }
-      for (auto range : {layer.first(p.gpu), layer.subspan(p.gpu, p.host)}) {
+      if (!tx) for (auto range : {layer.first(p.gpu), layer.subspan(p.gpu, p.host)}) {
         while (!range.empty()) {
           const auto n = std::min<size_t>(slots, range.size());
-          load_batch(reader(), backing(), copy, stage.get(), range.first(n), expert_strides_);
+          load_batch(reader(), backing(), copy, stage.get(), range.first(n), expert_strides_, parts);
           range = range.subspan(n);
         }
       }
@@ -538,20 +553,23 @@ void Residency::load_device(ze::Runtime &rt, bool first) {
       for (auto &e : layer) {
         if (e.tier != Tier::gpu) continue;
         e.data = cache + e.slot * card_bytes;
-        if (cache1) e.data1 = cache1 + e.slot * card_bytes;
-        gpu += card_bytes;
+        if (cache1) e.data1 = cache1 + e.slot * parts.bytes(1);
+        gpu += packed;
         gpu_slots.push_back(e);
       }
       std::sort(gpu_slots.begin(), gpu_slots.end(), [](const auto &a, const auto &b) { return a.slot < b.slot; });
       std::span<const ResidentExpert> range(gpu_slots);
       while (!range.empty()) {
         const auto n = std::min<size_t>(slots, range.size());
-        load_batch(reader(), backing(), copy, stage.get(), range.first(n), expert_strides_);
+        load_batch(reader(), backing(), copy, stage.get(), range.first(n), expert_strides_, parts);
         range = range.subspan(n);
       }
     }
   };
-  if (!draft_experts.empty()) load_layer(draft_experts, {0, per_layer, 0, 0}, false);
+  if (!draft_experts.empty()) {
+    load_layer(draft_experts, {0, per_layer, 0, 0}, false);
+    if (tx) tx->draft();
+  }
   uint64_t count = draft_experts.size();
   for (uint32_t i = 0; i < layer_plans_.size(); ++i) {
     const auto &p = layer_plans_[i];
@@ -559,28 +577,29 @@ void Residency::load_device(ze::Runtime &rt, bool first) {
       const auto entries = row(i);
       count += entries.size();
       load_layer(entries, p, true);
-    } else if (share_kv_) {
+      if (tx) tx->bank(i);
+    } else if (paged) {
       // Cache and routing tables use global MoE ordinals even on a group that owns a suffix.
       for (uint32_t c = 0; c < cards; ++c) vm_cache_floor_[c].emplace_back();
     }
   }
   // Loading continues on this context, so a failed free must abort it.
-  rt.free(stage.release());
+  if (stage) rt.free(stage.release());
   if (first) {
     uint64_t used = 0;
     for (const auto &piece : arena_.pieces()) used += piece.used;
-    if (used != host + used_before || gpu * cards + host + disk != count * packed)
+    if (used != host + used_before || gpu + host + disk != count * packed)
       throw std::runtime_error("Nano expert residency byte mismatch");
     if (layer_plans_.back().owned) arena_.settle();
     trunk_allocated_ = allocated;
     gpu_bytes_ = gpu;
   }
   for (uint32_t card = 0; card < cards; ++card) {
-    if (rt.device_bytes(card) - before[card] != allocated + gpu_alloc)
+    if (!rt.binding(card).base && rt.device_bytes(card) - before[card] != allocated + gpu_alloc[card])
       throw std::runtime_error("Nano GPU residency byte mismatch");
     std::fprintf(stderr, "engine: Nano card %u bytes: trunk payload %" PRIu64 ", padding %" PRIu64
                          ", allocated %" PRIu64 "; packed experts GPU %" PRIu64 "\n",
-                 card, payload_bytes_, allocated - payload_bytes_, allocated, gpu);
+                 card, payload_bytes_, allocated - payload_bytes_, allocated, parts.part(gpu, card));
   }
   if (first)
     std::fprintf(stderr, "engine: Nano packed experts host %" PRIu64 ", disk %" PRIu64 "; arena mapped %" PRIu64 "\n",

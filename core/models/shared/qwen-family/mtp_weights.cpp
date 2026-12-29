@@ -11,7 +11,7 @@
 
 #include "ggml.h"
 #include "load/runs.h"
-#include "models/shared/qwen-family/card.h"
+#include "models/shared/qwen-family/migration.h"
 #include "util/cache_dir.h"
 
 namespace engine::qwen_family {
@@ -136,13 +136,13 @@ static std::vector<uint16_t> mtp_tensor(const std::string &dir, const std::strin
   return v;
 }
 
-void Runtime::load_mtp(Card &card) {
-  const std::string dir = opt_.draft_dir;
+void Runtime::load_mtp_weights(Card &card) {
   const auto &s = *mtp_shape_;
-  const auto &split = mtp_split_;
-  card.mtp = std::make_unique<MtpCard>();
+  const uint32_t E = s.target.embd;
   MtpCard &M = *card.mtp;
-  const uint32_t c = card.c, C = card.C, E = s.target.embd, ff = split.ff, f0 = c * ff;
+  const auto &split = mtp_split_;
+  const std::string dir = opt_.draft_dir;
+  const uint32_t c = card.c, C = card.C, ff = split.ff, f0 = c * ff;
   const uint32_t q0 = c * split.nq, kv0 = c * split.nkv;
   auto dev16 = [&](const std::vector<uint16_t> &v) { return upload<uint16_t>(card, v.data(), v.size() * 2); };
   auto devf = [&](const std::vector<float> &v) { return upload<float>(card, v.data(), v.size() * 4); };
@@ -402,6 +402,18 @@ void Runtime::load_mtp(Card &card) {
   M.kv_stride = (uint64_t)opt_.max_ctx * split.kv_cell_bytes;
   M.kc = upload<uint8_t>(card, nullptr, opt_.slots * M.kv_stride);
   M.vc = upload<uint8_t>(card, nullptr, opt_.slots * M.kv_stride);
+  M.first = upload<uint32_t>(card, nullptr, opt_.slots * 4);
+  M.first_host.assign(opt_.slots, 0);
+  card.up->copy(M.first, M.first_host.data(), opt_.slots * 4);  // ordered before the counts upload below
+}
+
+void Runtime::load_mtp(Card &card, Transition *tx) {
+  const auto &s = *mtp_shape_;
+  const uint32_t E = s.target.embd;
+  card.mtp = std::make_unique<MtpCard>();
+  MtpCard &M = *card.mtp;
+  if (tx) tx->mtp(card);
+  else load_mtp_weights(card);
   constexpr size_t W = STEP_MAX_ROWS;
   auto fbuf = [&](size_t n) { return upload<float>(card, nullptr, W * n * 4); };
   M.R = fbuf(s.hc_dim());
@@ -409,9 +421,6 @@ void Runtime::load_mtp(Card &card) {
   M.en = fbuf(E);
   M.hn = fbuf(s.hc_dim());
   M.hs = fbuf(s.hc_dim());
-  M.first = upload<uint32_t>(card, nullptr, opt_.slots * 4);
-  M.first_host.assign(opt_.slots, 0);
-  card.up->copy(M.first, M.first_host.data(), opt_.slots * 4);  // ordered before the counts upload below
   M.plan = upload<StepPlan>(card, nullptr, sizeof(StepPlan));
   M.rest = upload<StepPlan>(card, nullptr, sizeof(StepPlan));
   {
