@@ -50,6 +50,7 @@ struct ArchProfile {
   bool prefer_hpg_short_matvec = false;
   bool prefer_single_sg_matvec_bf16 = false;
   bool prefer_simd16_bf16_mv = false;
+  bool prefer_packed_gemm = false;
   bool supports_chunked_wy = false;
 
   bool is_hpg() const { return family == ArchFamily::xe_hpg; }

@@ -45,12 +45,13 @@ int main() {
   EXPECT(b60.host_flag_polling && !b60.writeback_mapping && b60.copy_2d_arena, "B60 quirks");
   EXPECT(b60.prefer_qgemm_wide && b60.prefer_qgemm_down_bands && b60.supports_chunked_wy, "B60 tuning");
   EXPECT(!b60.prefer_split_hc_combine && !b60.prefer_hpg_short_matvec && !b60.prefer_single_sg_matvec_bf16 &&
-             !b60.prefer_simd16_bf16_mv,
+             !b60.prefer_simd16_bf16_mv && !b60.prefer_packed_gemm,
          "B60 no HPG flags");
 
   const ze::ArchProfile b580 = ze::build_arch_profile(make_ip(20, 2, 0), 0xe20b, false);
   EXPECT(b580.is_xe2() && !b580.prefer_qgemm_wide && !b580.prefer_qgemm_down_bands, "B580 tuning");
-  EXPECT(b580.supports_chunked_wy && !b580.prefer_single_sg_matvec_bf16 && !b580.prefer_simd16_bf16_mv,
+  EXPECT(b580.supports_chunked_wy && !b580.prefer_single_sg_matvec_bf16 && !b580.prefer_simd16_bf16_mv &&
+             !b580.prefer_packed_gemm,
          "B580 supports chunked WY");
 
   const ze::ArchProfile acm = ze::build_arch_profile(make_ip(12, 55, 8), 0x56a0, false);
@@ -59,12 +60,12 @@ int main() {
   EXPECT(!acm.has_block2d && !acm.has_tf32_xmx && acm.has_dpas_first_wa, "ACM ISA caps");
   EXPECT(!acm.host_flag_polling && acm.writeback_mapping && !acm.copy_2d_arena, "ACM quirks");
   EXPECT(acm.prefer_split_hc_combine && acm.prefer_hpg_short_matvec && acm.prefer_single_sg_matvec_bf16 &&
-             acm.prefer_simd16_bf16_mv && !acm.supports_chunked_wy,
+             acm.prefer_simd16_bf16_mv && acm.prefer_packed_gemm && !acm.supports_chunked_wy,
          "ACM tuning");
 
   const ze::ArchProfile xe3 = ze::build_arch_profile(make_ip(30, 0, 0), 0, false);
   EXPECT(xe3.family == ArchFamily::xe3 && xe3.has_block2d && xe3.supports_chunked_wy &&
-             !xe3.prefer_single_sg_matvec_bf16 && !xe3.prefer_simd16_bf16_mv,
+             !xe3.prefer_single_sg_matvec_bf16 && !xe3.prefer_simd16_bf16_mv && !xe3.prefer_packed_gemm,
          "Xe3 defaults");
 
   // Environment overrides adjust quirk flags cleanly on both families.
