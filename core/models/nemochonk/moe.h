@@ -130,6 +130,8 @@ class Moe {
   // until finish_swaps publishes up to limit choices between steps (zero discards them).
   void prepare_swaps(uint32_t limit);
   uint32_t finish_swaps(uint32_t limit);
+  // Throws if an upload could have overwritten part of an active slot.
+  void require_valid() const;
   bool swaps_ready() const;
   bool swaps_settled() const;
   // Mapped empty slots can receive host or disk experts in parallel with the current decode.
