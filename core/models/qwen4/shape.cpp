@@ -1,5 +1,4 @@
 #include "models/qwen4/shape.h"
-#include "models/qwen4/mtp_shape.h"
 #include "models/qwen4/factory.h"
 #include "models/qwen4/kernel_sizes.h"
 #include "models/qwen4/layout.h"
@@ -23,25 +22,8 @@ std::vector<std::string> shape_mismatches(const Shape &s, const qwen_family::Ten
   return qwen_family::check_dimensions(s, tensors, sizes);
 }
 
-std::string module(const std::string &op) { return op.empty() ? "qwen4_35b" : "qwen4_35b_" + op; }
+std::string module(const std::string &op, uint32_t) { return op.empty() ? "qwen4_35b" : "qwen4_35b_" + op; }
 
 bool matches_embedding(int64_t width) { return width == Q_EMBD; }
-
-MtpShape read_mtp_shape(const std::string &dir, const Shape &target, const std::map<std::string, GgufTensor> &tensors) {
-  return qwen_family::bind_mtp_shape(dir, target, tensors, [](uint32_t) { return module(""); });
-}
-
-MtpShape read_mtp_shape(const std::string &path, const Shape &target, const GgufModel &gguf) {
-  return qwen_family::bind_mtp_shape(path, target, gguf, [](uint32_t) { return module(""); });
-}
-
-MtpShape read_gguf_mtp_shape(const Shape &target, const std::map<std::string, GgufValue> &meta,
-                             const std::map<std::string, GgufTensor> &tensors) {
-  return qwen_family::bind_gguf_mtp_shape(target, meta, tensors, [](uint32_t) { return module(""); });
-}
-
-std::vector<std::string> split_mismatches(const Shape &s, const qwen_family::Tensors &tensors, uint32_t n) {
-  return qwen_family::check_split(s, tensors, n);
-}
 
 }  // namespace engine::qwen4

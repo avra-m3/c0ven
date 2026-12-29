@@ -64,6 +64,7 @@ using Tensors = std::map<std::string, GgufTensor>;
 
 Shape read_dimensions(const Metadata &meta, const Tensors &tensors, Projections projections, uint32_t idx_padding);
 std::vector<std::string> check_dimensions(const Shape &s, const Tensors &tensors, const KernelSizes &k);
+// Each card needs whole heads, vocabulary rows and down-projection blocks.
 std::vector<std::string> check_split(const Shape &s, const Tensors &tensors, uint32_t cards);
 
 }  // namespace engine::qwen_family

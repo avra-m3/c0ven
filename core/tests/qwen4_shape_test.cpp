@@ -16,7 +16,7 @@ using engine::GgufTensor;
 using engine::GgufValue;
 using engine::qwen4::read_shape;
 using engine::qwen4::shape_mismatches;
-using engine::qwen4::split_mismatches;
+using engine::qwen_family::check_split;
 
 namespace {
 
@@ -144,7 +144,7 @@ int main() {
     EXPECT(engine::qwen4::module("") == "qwen4_35b", "35B-A3B layer module");
     EXPECT(engine::qwen4::module("prompt") == "qwen4_35b_prompt", "35B-A3B prompt module");
     EXPECT(engine::qwen4::module("attn") == "qwen4_35b_attn", "35B-A3B attention module");
-    EXPECT(split_mismatches(s, t, 2).empty(), "the 256-column down shard is a whole Q4_K block");
+    EXPECT(check_split(s, t, 2).empty(), "the 256-column down shard is a whole Q4_K block");
     Meta with_nextn = m;
     with_nextn["qwen4exp.block_count"] = (int64_t)41;
     with_nextn["qwen4exp.nextn_predict_layers"] = (int64_t)1;
@@ -212,8 +212,8 @@ int main() {
     add(t, "blk.0.ffn_down_shexp.weight", {256, Q_EMBD});
     t["blk.0.ffn_down_shexp.weight"].type = QT_Q4_K;
     const auto s = read_shape(m, t);
-    EXPECT(split_mismatches(s, t, 1).empty(), "256 columns fit both down blocks on one card");
-    const auto bad = split_mismatches(s, t, 2);
+    EXPECT(check_split(s, t, 1).empty(), "256 columns fit both down blocks on one card");
+    const auto bad = check_split(s, t, 2);
     EXPECT(bad.size() == 1 && names(bad, "blk.0.ffn_down_shexp.weight"),
            "reject a split across a shared down quantization block");
   }
@@ -221,8 +221,8 @@ int main() {
   {
     const auto t = tensors_for(kExperts);
     const auto s = read_shape(good_meta(), t);
-    EXPECT(names(split_mismatches(s, t, 4), "card count 4"), "reject four cards for the decoder split");
-    EXPECT(names(split_mismatches(s, t, 0), "card count 0"), "reject zero cards before dividing");
+    EXPECT(names(check_split(s, t, 4), "card count 4"), "reject four cards for the decoder split");
+    EXPECT(names(check_split(s, t, 0), "card count 0"), "reject zero cards before dividing");
   }
 
   {

@@ -14,10 +14,10 @@
 
 using engine::GgufTensor;
 using engine::GgufValue;
-using engine::qwen4exp::expert_module;
+using engine::qwen4exp::module;
 using engine::qwen4exp::read_shape;
 using engine::qwen4exp::shape_mismatches;
-using engine::qwen4exp::split_mismatches;
+using engine::qwen_family::check_split;
 
 namespace {
 
@@ -124,14 +124,14 @@ int main() {
     for (const int64_t n : {10, 128, 383, 513, 1025}) {
       m["qwen4exp.expert_count"] = n;
       EXPECT(mismatches(m, tensors_for(n)).empty(), "runtime router width");
-      EXPECT(expert_module("qwen4exp", n) == "qwen4exp", "the generic module's name");
+      EXPECT(module("", n) == "qwen4exp", "the generic module's name");
     }
     m["qwen4exp.expert_count"] = (int64_t)9;
     EXPECT(names(mismatches(m, tensors_for(9)), "below expert_used_count"), "too few experts");
     m["qwen4exp.expert_count"] = (int64_t)UINT32_MAX;
     EXPECT(names(mismatches(m, tensors_for(UINT32_MAX)), "expert_count is too large"), "oversized maps");
-    EXPECT(expert_module("qwen4exp", 512) == "qwen4exp", "the 512 module's name");
-    EXPECT(expert_module("qwen4exp_prompt", 256) == "qwen4exp_prompt_e256", "the 256 module's name");
+    EXPECT(module("", 512) == "qwen4exp", "the 512 module's name");
+    EXPECT(module("prompt", 256) == "qwen4exp_prompt_e256", "the 256 module's name");
   }
 
   // Metadata that does not describe the tensors.
@@ -235,21 +235,21 @@ int main() {
   // Sharing between cards.
   {
     const auto s = read_shape(good, tensors);
-    EXPECT(split_mismatches(s, tensors, 1).empty() && split_mismatches(s, tensors, 2).empty(), "one and two cards");
+    EXPECT(check_split(s, tensors, 1).empty() && check_split(s, tensors, 2).empty(), "one and two cards");
     Tensors t = tensors;
     t["output.weight"].shape[1] = 1001;
     const auto odd = read_shape(good, t);
-    EXPECT(split_mismatches(odd, t, 1).empty(), "any vocabulary on one card");
-    EXPECT(names(split_mismatches(odd, t, 2), "output.weight's rows 1001 does not divide equally"), "odd vocabulary");
+    EXPECT(check_split(odd, t, 1).empty(), "any vocabulary on one card");
+    EXPECT(names(check_split(odd, t, 2), "output.weight's rows 1001 does not divide equally"), "odd vocabulary");
     Meta m = good;
     m["qwen4exp.ssm.group_count"] = (int64_t)15;
-    EXPECT(names(split_mismatches(read_shape(m, tensors), tensors, 2), "ssm.group_count 15"), "odd key heads");
+    EXPECT(names(check_split(read_shape(m, tensors), tensors, 2), "ssm.group_count 15"), "odd key heads");
     t = tensors;
     t["blk.2.ffn_down_exps.weight"].type = QT_Q2_0;
-    EXPECT(split_mismatches(read_shape(good, t), t, 2).empty(), "Q2_0 down: 320 columns are 5 blocks");
+    EXPECT(check_split(read_shape(good, t), t, 2).empty(), "Q2_0 down: 320 columns are 5 blocks");
     m = good;
     m["qwen4exp.expert_feed_forward_length"] = (int64_t)200;
-    EXPECT(names(split_mismatches(read_shape(m, t), t, 2), "blk.2.ffn_down_exps.weight: a card's 100 columns"),
+    EXPECT(names(check_split(read_shape(m, t), t, 2), "blk.2.ffn_down_exps.weight: a card's 100 columns"),
            "down columns off the blocks");
   }
 

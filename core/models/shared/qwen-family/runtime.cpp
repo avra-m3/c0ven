@@ -61,7 +61,7 @@ void Runtime::initialize(const std::string &path, const Binding &binding) {
   default_profile_ = binding.default_profile;
   if (opt_.max_ctx % shape_.idx_block) throw std::runtime_error("max_ctx must be a multiple of 4");
   const bool dflash = !opt_.draft_dir.empty() && shared::is_dflash_dir(opt_.draft_dir);
-  if (!opt_.draft_dir.empty() && !dflash) mtp_shape_ = binding.mtp(opt_.draft_dir, shape_, gguf_);
+  if (!opt_.draft_dir.empty() && !dflash) mtp_shape_ = open_mtp_shape(opt_.draft_dir, shape_, gguf_, binding.module);
   banks_ = qwen_family::bank_layout(shape_, mtp_shape_);
   host_layers_ = qwen_family::bind_experts(gguf_, *banks_);
   tmax_ = std::min(opt_.prompt_chunk, opt_.max_ctx / 64 * 64);
@@ -82,14 +82,10 @@ void Runtime::initialize(const std::string &path, const Binding &binding) {
     copy_2d_arena_ = copy_2d_arena_ && rt_->cards()[c].copy_2d_arena;
   }
   lib_ = std::make_unique<ze::Library>(*rt_);
-  const auto &prefix = binding.modules;
-  auto select = [&](const std::string &base) {
-    return binding.expert_module ? binding.expert_module(base, shape_.experts) : base;
-  };
-  layer_module_ = select(prefix);
-  prompt_module_ = select(prefix + "_prompt");
-  df_module_ = prefix + "_dflash";
-  vision_module_ = prefix + "_vision";
+  layer_module_ = binding.module("", shape_.experts);
+  prompt_module_ = binding.module("prompt", shape_.experts);
+  df_module_ = binding.module("dflash", 0);
+  vision_module_ = binding.module("vision", 0);
   // The copy engines read an anonymous arena through a userptr binding of each copy's source (ADR-0035, item 2), which
   // needs no shared system USM. Out of fault mode (ADR-0037) the cards report none: 0x0 here.
   for (uint32_t c = 0; c < ncards_ && opt_.anon_arena; c++)

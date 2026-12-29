@@ -209,9 +209,7 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   struct Binding {
     Shape (*read)(const Metadata &, const Tensors &);
     std::vector<std::string> (*check)(const Shape &, const Tensors &);
-    MtpShape (*mtp)(const std::string &, const Shape &, const GgufModel &);
-    std::string modules;
-    std::string (*expert_module)(const std::string &, uint32_t);
+    Module module;
     const char *default_profile;
     shared::DfFeature feature;
     Packet misses;

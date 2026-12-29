@@ -173,6 +173,7 @@ void Model::record_prompt(ze::List &L, Card &card, uint32_t T, uint32_t runs) {
   const uint32_t c = card.c, C = card.C, dev = card.dev;
   const bool gp2p = card.p2p;
   auto q4 = [&](const char *name) { return kernel(dev, prompt_module_, name); };
+  const std::string attn_module = module("attn");
   const PromptPlan *pp = pplan_;
   auto run = [&](uint32_t r) { return pplan_ + 1 + r; };
   auto *runs_p = run(0);
@@ -406,7 +407,7 @@ void Model::record_prompt(ze::List &L, Card &card, uint32_t T, uint32_t runs) {
       L.launch(q4("p_idx_ksplit"), {Ly.pooled, card.ptab, npp_, nbl, runs_p, P.ikh, P.ikl, c, C}, nbl, 1, runs,
                shape_.idx_d);
       L.launch(q4("p_idx_qsplit"), {P.iq, P.iqh, P.iql}, T, 1, 1, shape_.idx_d);
-      L.launch(kernel(dev, "qwen4exp_attn", "p_idx_score_xmx"),
+      L.launch(kernel(dev, attn_module, "p_idx_score_xmx"),
                {P.iqh, P.iql, P.ikh, P.ikl, card.ptab, npp_, nbl, runs_p, P.scores, c, C}, (nbl + kIdxXmxBlocks - 1) / kIdxXmxBlocks,
                (T + kIdxXmxRows - 1) / kIdxXmxRows, runs, 16 * kIdxXmxSg);
       L.launch(q4("p_idx_cand"), {P.scores, nbl, runs_p, P.blocks, P.bscores, P.cand, c, C}, T, 1, 1, 1024);
@@ -426,18 +427,18 @@ void Model::record_prompt(ze::List &L, Card &card, uint32_t T, uint32_t runs) {
                  {P.cells, P.ncells, runs_p, p_short_cells_[dev], p_short_ncells_[dev]},
                  runs * PROMPT_SHORT_RUN, 1, 1, 256, 1, 1, (*pevents_)[pev(kKvShortCells, Ly.idx, c)]);
         L.wait({(*pevents_)[pev(kKvShortReady, Ly.idx, c)]});
-        L.launch(kernel(dev, "qwen4exp_attn", "p_attn_rows_staged"),
+        L.launch(kernel(dev, attn_module, "p_attn_rows_staged"),
                  {P.Q, Ly.kc, Ly.vc, card.ptab, npp_, card.nq, card.nkv, P.cells, P.ncells, runs_p, P.apart,
                   p_short_k_[dev], p_short_v_[dev]},
                  card.nkv, runs * PROMPT_SHORT_RUN, shape_.att_splits(), shape_.att_key);
       } else {
-        L.launch(kernel(dev, "qwen4exp_attn", "p_attn_rows"),
+        L.launch(kernel(dev, attn_module, "p_attn_rows"),
                  {P.Q, Ly.kc, Ly.vc, card.ptab, npp_, card.nq, card.nkv, P.cells, P.ncells, runs_p, P.apart, Ly.khost,
                   Ly.vhost},
                  card.nkv,
                  runs * PROMPT_SHORT_RUN, shape_.att_splits(), shape_.att_key);
       }
-      L.launch(kernel(dev, "qwen4exp_attn", "p_attn_rows_merge"), {P.Q, card.nq, P.ncells, runs_p, P.apart, P.o16},
+      L.launch(kernel(dev, attn_module, "p_attn_rows_merge"), {P.Q, card.nq, P.ncells, runs_p, P.apart, P.o16},
                card.nq, runs * PROMPT_SHORT_RUN, 1, shape_.att_key);
       const auto pa = kernel_layout::select_prompt_attn(lib_->arch(dev), card.nq, P.hp, kAttXmxSubGroups);
       for (uint32_t r = 0; r < runs; r++) {
@@ -458,7 +459,7 @@ void Model::record_prompt(ze::List &L, Card &card, uint32_t T, uint32_t runs) {
           L.launch(q4("p_kv16"), {Ly.kc, Ly.vc, card.ptab, npp_, card.nkv, run(r), P.kh, P.vh, Ly.khost, Ly.vhost},
                    1, kKv16Groups, 1, 64);
         }
-        L.launch(kernel(dev, "qwen4exp_attn", "p_attn_xmx"),
+        L.launch(kernel(dev, attn_module, "p_attn_xmx"),
                  {P.qt, P.Q, P.kh, P.vh, card.nq, P.hp, card.nkv, P.cells, P.ncells, run(r), P.o16}, 1,
                  (T + pa.rows_per_wg - 1) / pa.rows_per_wg, 1, pa.local_x);
       }

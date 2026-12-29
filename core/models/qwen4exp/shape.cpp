@@ -1,5 +1,4 @@
 #include "models/qwen4exp/shape.h"
-#include "models/qwen4exp/mtp_shape.h"
 #include "models/qwen4exp/kernel_sizes.h"
 #include "models/qwen4exp/layout.h"
 
@@ -22,29 +21,9 @@ std::vector<std::string> shape_mismatches(const Shape &s, const qwen_family::Ten
   return qwen_family::check_dimensions(s, tensors, sizes);
 }
 
-std::string expert_module(const std::string &base, uint32_t experts) {
+std::string module(const std::string &op, uint32_t experts) {
+  const std::string base = op.empty() ? "qwen4exp" : "qwen4exp_" + op;
   return experts == 256 ? base + "_e256" : base;
-}
-
-static std::string mtp_module(uint32_t n) {
-  return expert_module("qwen4exp", n);
-}
-
-MtpShape read_mtp_shape(const std::string &dir, const Shape &target, const std::map<std::string, GgufTensor> &tensors) {
-  return qwen_family::bind_mtp_shape(dir, target, tensors, mtp_module);
-}
-
-MtpShape read_mtp_shape(const std::string &path, const Shape &target, const GgufModel &gguf) {
-  return qwen_family::bind_mtp_shape(path, target, gguf, mtp_module);
-}
-
-MtpShape read_gguf_mtp_shape(const Shape &target, const std::map<std::string, GgufValue> &meta,
-                             const std::map<std::string, GgufTensor> &tensors) {
-  return qwen_family::bind_gguf_mtp_shape(target, meta, tensors, mtp_module);
-}
-
-std::vector<std::string> split_mismatches(const Shape &s, const qwen_family::Tensors &tensors, uint32_t n) {
-  return qwen_family::check_split(s, tensors, n);
 }
 
 }  // namespace engine::qwen4exp

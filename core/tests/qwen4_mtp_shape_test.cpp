@@ -3,7 +3,8 @@
 #include <filesystem>
 #include <fstream>
 
-#include "models/qwen4/mtp_shape.h"
+#include "models/qwen4/shape.h"
+#include "models/shared/qwen-family/mtp_shape.h"
 #include "test_util.h"
 
 int main() {
@@ -57,7 +58,7 @@ int main() {
   target.vocab = vocab;
   std::map<std::string, engine::GgufTensor> tensors;
   for (const char *name : {"token_embd.weight", "output.weight"}) tensors[name].shape = {e, vocab};
-  const auto bind = [&] { return engine::qwen4::read_mtp_shape(dir.string(), target, tensors); };
+  const auto bind = [&] { return read_mtp_shape(dir.string(), target, tensors, engine::qwen4::module); };
   const auto head = bind();
   EXPECT(head.module == "qwen4_35b" && head.experts == experts && head.used == 8, "wrong Qwen4 router or module");
   for (uint32_t cards : {1u, 2u}) {
@@ -112,7 +113,7 @@ int main() {
   add("ffn_up_exps.weight", {e, ff, experts}, QT_Q4_K);
   add("ffn_down_exps.weight", {ff, e, experts}, QT_Q5_1);
 
-  const auto ghead = engine::qwen4::read_gguf_mtp_shape(target, meta, tensors);
+  const auto ghead = read_gguf_mtp_shape(target, meta, tensors, engine::qwen4::module);
   EXPECT(ghead.gguf_layer == 40u && ghead.gu_type == QT_Q4_K && ghead.down_type == QT_Q5_1, "GGUF MTP types");
   EXPECT(ghead.module == "qwen4_35b" && ghead.experts == experts, "GGUF MTP module");
   for (uint32_t cards : {1u, 2u}) {
@@ -131,13 +132,13 @@ int main() {
   tensors.erase("blk.40.hc_attn_down_inject.weight");
   add("hc_attn_down.weight", {h, lr}, QT_BF16);
   add("hc_attn_inject.weight", {h, streams}, QT_BF16);
-  const auto rhead = engine::qwen4::read_gguf_mtp_shape(target, meta, tensors);
+  const auto rhead = read_gguf_mtp_shape(target, meta, tensors, engine::qwen4::module);
   EXPECT(rhead.gu_type == QT_IQ4_NL && rhead.down_type == QT_IQ4_NL, "raw GGUF MTP experts quantise to IQ4_NL");
 
   // Unsupported expert quant type is refused.
   tensors["blk.40.ffn_down_exps.weight"].type = QT_Q8_K;
   try {
-    (void)engine::qwen4::read_gguf_mtp_shape(target, meta, tensors);
+    (void)read_gguf_mtp_shape(target, meta, tensors, engine::qwen4::module);
     EXPECT(false, "accepted unsupported QT_Q8_K MTP expert type");
   } catch (const std::runtime_error &error) {
     EXPECT(std::string(error.what()).find("unsupported") != std::string::npos, "wrong error: %s", error.what());
@@ -147,7 +148,7 @@ int main() {
   // Missing nextn metadata is refused.
   meta["qwen4exp.nextn_predict_layers"] = (int64_t)0;
   try {
-    (void)engine::qwen4::read_gguf_mtp_shape(target, meta, tensors);
+    (void)read_gguf_mtp_shape(target, meta, tensors, engine::qwen4::module);
     EXPECT(false, "accepted GGUF with nextn_predict_layers == 0");
   } catch (const std::runtime_error &error) {
     EXPECT(std::string(error.what()).find("nextn_predict_layers") != std::string::npos, "wrong error: %s", error.what());
