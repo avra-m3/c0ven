@@ -1,4 +1,4 @@
-// CPU, one disk slot and a two-rank host layout. No checkpoint or device.
+// Whole and split CPU products with one or two disk slots. No checkpoint or device.
 #include <unistd.h>
 
 #include <algorithm>
@@ -54,13 +54,26 @@ void check(CpuExperts &cpu, DiskBacking &disk, bool split) {
       expected[(job.row * Router::used + job.rank) * width + i] = i % 2 ? -v : v;
     }
   Misses service(cpu, disk, split);
+  service.submit(layer, {}, 2);
+  const auto hits = service.execute(nullptr, nullptr).get();
+  EXPECT(hits.disk.empty() && hits.cpu.empty(), "empty batch started work");
   service.submit(layer, jobs, 2);
   service.cancel();
+  auto bad = std::to_array(layer);
+  bad[2].spans[1].offset = bytes;
+  service.submit(bad, jobs, 2);
+  try {
+    service.execute(x.data(), output.data()).get();
+    EXPECT(false, "failed read accepted");
+  } catch (const std::runtime_error &) {
+  }
+  std::fill(output.begin(), output.end(), -7.f);
   service.submit(layer, jobs, 2);
   const auto stats = split ? service.execute(x.data(), output.data()).get() : service.compute(x.data(), output.data());
   EXPECT(stats.disk_experts == 2 && stats.host_experts == 1 && stats.disk_bytes == 2 * bytes,
          "miss grouping or read amplification");
-  EXPECT(stats.disk.size() == 2 && stats.cpu.size() == 3, "one-slot disk batches and one host batch");
+  const size_t batches = disk.capacity() == 1 ? 2 : 1;
+  EXPECT(stats.disk.size() == batches && stats.cpu.size() == batches + 1, "disk batches and one host batch");
   for (size_t i = 0; i < output.size(); ++i)
     EXPECT(output[i] == expected[i], "split=%d output[%zu] = %g, want %g", split, i, output[i], expected[i]);
 }
@@ -76,10 +89,12 @@ int main() {
   try {
     DirectReader reader({path}, 1);
     unlink(path);
-    DiskBacking disk(reader, 1, bytes);
     Pool pool(2);
     CpuExperts cpu(pool);
-    for (bool split : {false, true}) check(cpu, disk, split);
+    for (size_t slots : {1, 2}) {
+      DiskBacking disk(reader, slots, bytes);
+      for (bool split : {false, true}) check(cpu, disk, split);
+    }
   } catch (const std::runtime_error &e) {
     unlink(path);
     if (std::string(e.what()).find("with O_DIRECT") != std::string::npos) return test::skip(e.what());
