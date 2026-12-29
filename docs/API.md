@@ -14,6 +14,7 @@ The server speaks the OpenAI and Anthropic APIs, with streaming, on the address 
 | `GET /props` | Chat template, context, generation defaults |
 | `GET /slots` | Slots and how many are busy |
 | `GET /metrics` | Engine and front end counters, as JSON: requests, the core's steps, misses, drafts and swaps, and the ratios read from them |
+| `GET /admin/gpus`, `POST /admin/gpus` | On `--admin-port` only: [inspect or change the active cards](#change-the-active-cards) |
 | `POST /admin/wake`, `/admin/sleep`, `/admin/lease` | On `--admin-port` only: load the model, give the cards back, and hold it awake ([Share the cards](guides/share-the-cards.md)) |
 
 The Anthropic endpoints take system instructions in the top-level `system` field. A `system` entry in `messages`
@@ -26,6 +27,70 @@ call order. With `tool_choice: "none"`, the server omits definitions and treats 
 After an assistant message with `tool_use` blocks, the next user message must start with one `tool_result` per call.
 Each result names the call's `id` in `tool_use_id`. Results may arrive in any order; the prompt places them in call
 order. Both Anthropic endpoints return 400 for unmatched or duplicate IDs.
+
+## Change the active cards
+
+Use the [admin port](guides/share-the-cards.md) on a trusted network. Keep every card available
+until the server confirms release. The engine must be awake. Start with
+`GET /admin/gpus`: `visible` lists the PCI addresses the process can select and their startup
+ceilings. `current` lists the active ranks in device order. A request gives the **whole target**,
+not the card to remove. For example, to leave only the second card of a pair active:
+
+```bash
+curl -s http://127.0.0.1:8081/admin/gpus
+curl -s -X POST http://127.0.0.1:8081/admin/gpus -H 'Content-Type: application/json' \
+  -d '{"devices":["0000:02:00.0"]}'
+```
+
+A `202` reply means accepted. Poll `GET /admin/gpus` for the same `id` and `pid`. **Only a
+`committed` result listing the card in `released` lets another workload take it.** A different
+ID, a timeout or a process exit does not confirm release. If driver cleanup fails after the
+layout changes, the reply says `committed` with an `error` and an empty `released` list.
+Keep those cards unavailable to other workloads. To return a card, include it in the
+next target. An optional `limits` map caps selected cards in **bytes** for this placement.
+Here the second card gets at most 16 GiB:
+
+```json
+{"devices":["0000:01:00.0","0000:02:00.0"],"limits":{"0000:02:00.0":17179869184}}
+```
+
+Use one to eight distinct lowercase PCI addresses, including the domain. A missing limit
+uses the [startup ceiling](OPTIONS.md#card-groups); no request can raise that ceiling.
+Bad input returns `400`, a concurrent control operation `409`, and an unavailable engine
+`503`. Sleep and wake wait for a change in progress. The server keeps the latest operation:
+
+| Phase | Meaning |
+| --- | --- |
+| `idle` | No change requested in this process |
+| `planning` | Checking `requested` and `limits` against the model, host and visible cards |
+| `draining` | Settling queued plans and moving weights and state. Streams can pause. `target_limits` holds the capped budgets |
+| `committed` | `current` describes the new layout. A request for the same layout needs no drain |
+| `failed` | `error` gives the reason. No card is released |
+| `unavailable` | No running engine to inspect |
+
+Each native rank reports `pci`, zero-based `group` and `rank`, and `peer` for direct exchange.
+The half-open ranges `layers`, `ff`, `keys`, `q`, `kv` and `vocab` have `_first` and `_end`
+fields. They count model layers, expert hidden channels, recurrent key groups, attention query
+and KV heads, and output rows. An absent projection has an empty range. A replicated KV head
+has the same range on both ranks.
+
+Memory fields are bytes. At placement, `limit` includes `reserve`; `allocated` is device memory
+the runtime accounts for. `expert_budget` is the card's cache budget. Sum `expert_bytes` and
+`host_expert_bytes` across ranks for useful weights in the cache and RAM, without padding or
+empty slots. Count `cached_experts` once per group. Adaptive caching can change these figures
+after placement.
+
+The estimates at drain include the target and additional host and pinned memory. A completed
+move reports `peak_device_bytes` by target address, `peak_extra_host_bytes` and its pinned part
+`peak_extra_pinned_bytes` from the allocation ledger. They exclude driver internals.
+`direct_bytes` counts direct copies between contexts, including on one device; `bounced_bytes`
+counts device copies staged through RAM. `drain_ms` covers the engine move; `elapsed_ms`
+runs from acceptance to the final reply, including planning. Neither measures a stream's gap
+between tokens.
+
+The engine can refuse a change even when the new layout alone fits. It needs room for live
+pages, reservations and recovery. It cannot drop the last card or recover a card lost mid-step.
+An exit-mode sleep drops the process; the next process uses the startup settings.
 
 ## Text completions
 

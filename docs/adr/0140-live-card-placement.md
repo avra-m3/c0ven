@@ -1,0 +1,51 @@
+# ADR-0140: change the cards and tensor ranges at a step boundary
+
+**Status:** draft. Supersedes in part [ADR-0023](0023-two-cards-tensor-split.md) items 1 and 6
+(equal halves and a single context), [ADR-0118](0118-qwen-card-groups.md) and
+[ADR-0134](0134-shared-card-groups.md) (pairing and group capacity), and
+[ADR-0139](0139-common-card-and-disk-contract.md) (card selection).
+**Revisit when:** a model has a layer that cannot be repartitioned from its resident representation,
+or the time between tokens during a change prevents sharing cards.
+
+## Context
+
+A card that both ranks must keep until a request ends cannot be given to another model promptly.
+A sleep releases every card and drops live state. A fixed split can spill experts to RAM while
+one member of a pair has space to hold more of them.
+
+## Decision
+
+One placement describes both a load and a live change. Its device names are PCI addresses.
+Each group still owns a run of layers. Size its run from the sum of the card budgets, with
+an allowance for the last group's output and draft weights. A rank's share of a tensor is
+a range, independent of its share of the layers. A cut in an expert's hidden dimension
+also cuts its output projection's input and the corresponding host representation.
+Prefer equal work when unequal cuts buy no more residency.
+
+The [control plane](../../engine/placement.py) sizes a replacement from the open model's
+metadata while the old placement runs. It prepares a second page-number map, including the
+checkpoint references and reservations, without changing the live one. The engine finishes
+the queued work under [ADR-0077](0077-one-thread-uses-the-cards.md). It then binds a new
+context on the selected cards. No GPU copy starts beside inference: a swap or a draft commit
+could invalidate its source, and a background copy would compete with the running requests.
+
+The old lists keep their virtual addresses. On a shared card, a physical allocation that
+would exceed the overlap budget first gives up old backing. The [drain](../../core/models/shared/drain.h)
+preserves old bytes in RAM until a completed replacement bank can reconstruct them.
+Before discarding a recovery image it budgets the inverse move in reverse bank order.
+Whole pieces of the expert arena can pass to the new layout. A write to a borrowed piece
+first protects any unread source slot it overlaps. Ownership passes only at commit.
+
+A failed replacement undoes completed moves while their destinations are still available,
+then restores the original mappings and lists. A successful one keeps the engine's slots,
+sampler, requests and events. It replaces their model and page bindings, and destroys the
+old context before [reporting release](../API.md#change-the-active-cards).
+The file readers stay open. Only a source expert already on the disk tier requires a file read.
+
+## Consequences
+
+The peak depends on the actual source, target and live pages. A destination that fits in
+isolation can fail the transition budget. There is no permanent spare copy of a weight,
+no reserved fallback card memory and no migration work in a decode step. The operator
+must keep each departing card usable through the acknowledgement. Device loss is not a
+recoverable placement change.

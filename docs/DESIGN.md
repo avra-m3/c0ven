@@ -48,8 +48,8 @@ flowchart TB
 
     subgraph gpus["ARC PRO B60 × 2"]
         direction LR
-        card0["CARD 0<br/>half of every layer"]
-        card1["CARD 1<br/>half of every layer"]
+        card0["CARD 0<br/>its share of each layer"]
+        card1["CARD 1<br/>its share of each layer"]
         card0 <-. " exchanges " .-> card1
     end
 
@@ -177,7 +177,7 @@ sequenceDiagram
 
 ## 3. The C ABI between Python and C++
 
-[`include/engine_api.h`](../include/engine_api.h), version 9, is the one boundary between the Python side and the
+[`include/engine_api.h`](../include/engine_api.h), version 33, is the one boundary between the Python side and the
 core ([ADR-0022](adr/0022-two-processes-python-and-cpp.md)). Python loads the core with `ctypes`
 (`engine/api/native.py`). `engine/api/abi.py` mirrors the header by hand, and a test checks every size and offset
 against the built library.
@@ -193,6 +193,7 @@ against the built library.
 | `engine_checkpoint`, `engine_restore`, `engine_drop` | Copies a slot's fixed state to or from a checkpoint (section 4) |
 | `engine_save_pages`, `engine_load_pages`, `engine_save_checkpoint`, `engine_load_checkpoint` | Writes KV pages or a checkpoint to a file the caller names, or reads one back, for the disk tier ([CACHING.md](CACHING.md#the-disk-tier)) |
 | `engine_read_timing` | Takes out timing records (section 7) |
+| `engine_reshard` | Drains queued work, changes device and page ownership and returns the placement and migration counters. Leaves the old model active on a recoverable failure |
 | `engine_sleep`, `engine_wake` | Frees, then loads again, everything the engine holds on the cards |
 | `engine_last_error`, `engine_close`, `engine_abi_layout` | The last error's text; freeing everything; the layout table the ABI test reads |
 
@@ -284,18 +285,23 @@ room for about 209 experts ([ADR-0033](adr/0033-paged-kv-kept-by-python.md), opt
 
 ## 5. Two cards: every layer split across both
 
-Within a [two-card group](adr/0118-qwen-card-groups.md), each card holds and computes half of each assigned layer
-([ADR-0023](adr/0023-two-cards-tensor-split.md), which replaces [ADR-0009](adr/0009-two-cards.md)). Nothing a card
-owns is copied to the other. Only the exchanges and the CPU's answers cross.
+Both cards in a [pair](adr/0118-qwen-card-groups.md) compute each layer the group owns.
+Each sharded element has one owner. The [cut](adr/0140-live-card-placement.md) can differ
+by tensor. Both Qwen decoders have two KV heads, one per rank, with their associated queries.
+Their recurrent key groups move with the matching value groups, convolution history and state.
+The vocabulary head can have unequal row ranges. Nano divides the routed projection on hidden
+channels, including the matching scale planes. Its multi-query attention shares a KV head.
+
+For the Qwen decoders:
 
 | Tensors | How they are split |
 | --- | --- |
-| Projections into heads or channels: attention's q, k, v and gate, DeltaNet's, the hyper-connections', the shared expert's gate and up, the vocabulary head | By output rows. Each card computes half the heads or values |
+| Projections into heads or channels: attention's q, k, v and gate, DeltaNet's, the hyper-connections', the shared expert's gate and up, the vocabulary head | By output rows, keeping each head or channel group together |
 | Projections out of them: attention's and DeltaNet's output, the shared expert's down | By input columns. Each card gives a partial sum, and an exchange adds the two |
-| Cached experts | By rows. Both cards hold the same experts and work on every expert of a token at once |
+| Cached experts | Gate and up by output rows; down by the same input columns. Both ranks cache the same expert IDs |
 | The router, the norms, the indexer's projections | Whole on both cards |
-| The token embedding | Half of every row on each card |
-| Experts no card caches | Whole, in the host's expert arena, computed by the CPU |
+| The token embedding | In host memory for lookup |
+| Experts no card caches | In the host arena or on disk. In RAM the down projection packs each rank's columns together |
 
 [The Qwen placement rules](../engine/models/qwen_family.py) assign each tensor to a split.
 
@@ -304,8 +310,8 @@ owns is copied to the other. Only the exchanges and the CPU's answers cross.
 flowchart TB
     subgraph gpus["ARC PRO B60 × 2"]
         direction LR
-        card0["CARD 0<br/>half of every layer<br/>posts the misses"]
-        card1["CARD 1<br/>half of every layer"]
+        card0["CARD 0<br/>its share of each layer<br/>posts the misses"]
+        card1["CARD 1<br/>its share of each layer"]
         card0 <-- " exchanges · twice a layer " --> card1
     end
 
@@ -358,13 +364,28 @@ answer, the step plan, the token ids. What those cost is time spent waiting for 
 No card is kept busy to hold its clock up. In decode both cards stay at 2,400 MHz in 99.74-100% of samples
 ([the record](measurements/MEASUREMENTS.md#2026-10-16-gpu-clock-in-decode)).
 
+### Live placement
+
+The [admin request](API.md#change-the-active-cards) names the whole next set of cards.
+The engine process sizes it on the protocol reader. Only the scheduler can map the current
+page references into the new pool. It assigns one destination to each live page, including
+shared prefixes, and preserves each slot's unused reservation. Index keys move by physical
+page class. A streamed KV ring starts cold on its new owners; the host pages are authoritative.
+
+A change stops submissions while the engine finishes the last plans, draft commits and expert
+moves. The engine keeps the sampled token, token history, request queues and pending events.
+The [replacement](adr/0140-live-card-placement.md) binds the tensors, lists and page tables
+in the new context before the engine publishes it. The new graph starts at the next unfed
+position. A failure before publication restores the old graph. There is no warm-up prompt
+during a change.
+
 ## 6. Memory
 
 | Where | What it holds |
 | --- | --- |
-| Each card's VRAM (`zeMemAllocDevice`) | The card's half of every layer's weights and of each cached expert, its KV pages, draft KV and state heads, its buffers and recorded lists |
+| Each card's VRAM (device allocations and mapped physical blocks) | The card's share of its layers' weights and of each cached expert, its KV pages, draft KV and state heads, its buffers and recorded lists |
 | Pinned host memory (`zeMemAllocHost`) | Each card's streamed target K and V (or small staging buffers when streamed KV lives in reserved huge pages), checkpoints (or a single bounce buffer when checkpoints live in reserved huge pages), what both cards or the CPU read (step plans, the misses' jobs and answers, one-row exchanges and multi-row/prompt/vision exchanges without peer access, [ADR-0080](adr/0080-peer-exchanges-fall-back-to-host-memory.md), the step's n-gram rows, the cards' candidates), and the Qwen image encoder's weights (two stages with [ADR-0099](adr/0099-vision-in-spare-pages.md)) |
-| Reserved huge pages (`HostPool`, `--hugepages`) | One pool owns every `MAP_HUGETLB` slab in priority order: the expert arena ([ADR-0066](adr/0066-the-arena-may-take-reserved-huge-pages.md)), the n-gram table or row cache ([ADR-0070](adr/0070-the-ngram-table-takes-the-huge-pages-the-arena-leaves.md)), target streamed KV, conversation checkpoints ([ADR-0093](adr/0093-hugetlb-host-pool.md)), then optional image weights. KV, checkpoint and image slabs are never imported into Level Zero; they stream through small `zeMemAllocHost` staging and bounce buffers |
+| Reserved huge pages (`HostPool`, `--hugepages`) | Host pools own the `MAP_HUGETLB` slabs, in priority order: the expert arena ([ADR-0066](adr/0066-the-arena-may-take-reserved-huge-pages.md)), the n-gram table or row cache ([ADR-0070](adr/0070-the-ngram-table-takes-the-huge-pages-the-arena-leaves.md)), target streamed KV, conversation checkpoints ([ADR-0093](adr/0093-hugetlb-host-pool.md)), then optional image weights. KV, checkpoint and image slabs are never imported into Level Zero; they stream through small `zeMemAllocHost` staging and bounce buffers |
 | The expert arena: the engine's own memory, from `mmap` in 1 GiB pieces, in huge pages while the host keeps free 2 MiB blocks; with `--hugepages`, in the host's reserved huge pages while they last ([ADR-0066](adr/0066-the-arena-may-take-reserved-huge-pages.md)) | Every expert no card caches, each in one place. The CPU reads it for misses and copies from it for short prompt chunks, and the copy engines read it in place for longer chunks and swaps. The driver cannot move this memory under the host's reclaim, and it counts against the engine's cgroup ([ADR-0035](adr/0035-the-arena-in-the-engines-own-memory.md); [Quick start](../README.md#4-start-the-server)) |
 | RAM | The n-gram rows already read, in a cache of 1,048,576 rows; or the whole n-gram table, when the host has room for it ([ADR-0057](adr/0057-the-engine-reads-the-host-it-runs-on.md)). With `--hugepages` and `--ngram-ram auto`, the reserved huge pages the arena leaves at its largest hold the table, its first part when the rest fits the host's memory, or else a cache of as many rows as they hold ([ADR-0070](adr/0070-the-ngram-table-takes-the-huge-pages-the-arena-leaves.md)) |
 | The SSD | The n-gram table, 28.8 GB, read with `O_DIRECT` past the page cache ([ADR-0015](adr/0015-ngram-table-on-the-ssd.md)), unless it is in RAM |
@@ -543,7 +564,7 @@ C0ven runs one model on one kind of machine. llama.cpp and vLLM run many models 
 | --- | --- | --- | --- |
 | Made for | One model on two Intel Arc Pro B60 cards | Many models on almost any computer | Many users at once on data-centre GPUs |
 | Requests at once | One person, or a few | A few | Many |
-| Two cards | One process drives both. Each card does half of every layer, at the same time | By default each card holds some of the layers, and the cards take turns ([`--split-mode`][l-split]) | One process per card, with the model split between them ([architecture][v-arch]) |
+| Two cards | One process drives both. Each card does its part of each layer, at the same time | By default each card holds some of the layers, and the cards take turns ([`--split-mode`][l-split]) | One process per card, with the model split between them ([architecture][v-arch]) |
 | A model too big for the cards | The experts used most stay on the cards, and the CPU computes the rest. Which experts stay follows what you ask | You choose which layers' experts stay on the CPU when you start it ([`--n-cpu-moe`][l-split]) | Part of the weights can stay in RAM, read over PCIe on every step ([`cpu_offload_gb`][v-offload]) |
 | The web server | Its own process. It stays up if the engine crashes, and starts it again | In the same process as the model ([server queue][l-queue]) | Its own process ([architecture][v-arch]) |
 | How it reaches the GPU | Level Zero, Intel's lowest-level GPU interface | SYCL, on Intel cards | PyTorch |

@@ -26,7 +26,7 @@ The arguments after the image name in `docker run` are the server's options. The
 | `--start` | `awake` | `asleep` waits for the first wake to load the model. |
 | `--sleep-mode` | `keep` | `keep` releases the cards and keeps host weights in RAM. `exit` has the engine exit on sleep: the RAM comes back too, and each wake is a full load. |
 | `--admin-host` | `127.0.0.1` | Address for the admin routes. |
-| `--admin-port` | | Serve `/admin/wake`, `/admin/sleep` and `/admin/lease` on this port. Without it there are none. |
+| `--admin-port` | | Serve `/admin/wake`, `/admin/sleep`, `/admin/lease` and [`/admin/gpus`](API.md#change-the-active-cards) on this port. Without it there are none. |
 | `--drain-timeout` | `30` | Seconds a sleep lets running requests go on before it cancels them. |
 | `--log-level` | `INFO` | Log level. |
 | `--metrics-log` | `0` | Seconds between log lines of the `/metrics` counters. Each request's record is logged too. `0`: none. |
@@ -66,15 +66,27 @@ It does not guarantee identical tokens. Use `--deterministic` for token checks.
 
 ## Card groups
 
-Qwen4, Flash-Next and Nano use one to eight visible cards. By default the engine forms pairs and leaves one
-single card at the end for an odd count. Set `ENGINE_GROUPS` to a comma-separated list of group widths
-to change the split. Each width is 1 or 2 and the sum must equal the card count. For example, `1,2`
-places the first layers on one card and the last layers, output head and drafter on a pair.
-[Qwen placement](adr/0118-qwen-card-groups.md) considers peer access as well as card memory.
-[Nano](adr/0134-shared-card-groups.md) groups by memory and passes rows through host buffers.
-The planner and the core cap each card separately before grouping and setting aside the driver's reserve.
-Without a cap, each card keeps its own capacity. Qwen's pairs can differ from the planner's when peer access varies.
-With more than one group the plan keeps its per-card working memory estimates: a single value from a previous load cannot describe different layer ranges.
+Qwen4, Flash-Next and Nano use one to eight cards. By default all visible cards start active.
+`ENGINE_GPUS=0000:01:00.0,0000:02:00.0` selects the initial ranks in order.
+Leave a card visible but omit it from this list to [add it later](API.md#change-the-active-cards).
+A card hidden by `ZE_AFFINITY_MASK` cannot join the running engine.
+
+`ENGINE_GPU_LIMITS=0000:02:00.0=16,0000:01:00.0=24` caps individual visible cards in GiB.
+Each ceiling is the smallest of the card's memory, this limit and `--card-memory`, where set.
+The engine subtracts a driver reserve from each ceiling.
+
+By default the engine forms pairs and leaves one single card at the end for an odd count.
+`ENGINE_GROUPS` gives the group widths, each 1 or 2, adding up to the initial active count.
+For example, `1,2` puts the first layers on a single card and the last layers, output head
+and drafter on a pair. A live change to another card count uses the default widths.
+Returning to the initial count restores the specified widths.
+
+Both ranks of a pair work on the same layers. [Placement](adr/0140-live-card-placement.md)
+can give them different tensor ranges. A cut must respect heads, quantisation blocks and
+kernel tiles. The plan compares the resulting cache and KV capacity with equal work on the
+same cards. Set `ENGINE_EQUAL_SPLIT=1` to require equal tensor ranges for comparison.
+With more than one group the planner keeps its per-card working estimates: one value from a
+previous load cannot describe different layer ranges.
 
 ## Reserved huge pages
 

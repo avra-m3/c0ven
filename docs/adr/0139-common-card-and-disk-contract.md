@@ -2,6 +2,7 @@
 
 **Status:** draft. Supersedes the per-model disk opt-out in [ADR-0112](0112-disk-block-successor.md).
 Extends [ADR-0134](0134-shared-card-groups.md).
+Superseded in part by [ADR-0140](0140-live-card-placement.md).
 **Revisit when:** a model cannot use every visible card or cannot save and restore its KV pages.
 
 ## Decision
