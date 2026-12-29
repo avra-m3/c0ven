@@ -61,7 +61,8 @@ class Index:
     total_size: int
 
 
-def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """Build a JSON object from name/value pairs. Raise ValueError on duplicate names at any nesting level."""
     result: dict[str, object] = {}
     for key, value in pairs:
         if key in result:
@@ -82,7 +83,7 @@ def _invalid_constant(value: str) -> None:
 
 def _parse(data: bytes, path: Path) -> dict[str, Any]:
     return _object(
-        json.loads(data.decode("utf-8"), object_pairs_hook=_unique, parse_constant=_invalid_constant), str(path)
+        json.loads(data.decode("utf-8"), object_pairs_hook=unique_fields, parse_constant=_invalid_constant), str(path)
     )
 
 
@@ -117,9 +118,10 @@ def read_index(model: Path) -> Index:
     return Index(paths, mapping, total)
 
 
-def _numbers(value: object, name: str) -> tuple[int, ...]:
+def unsigned_list(value: object, name: str, field: str = "dimensions or offsets") -> tuple[int, ...]:
+    """Read nonnegative integer entries of a JSON array. Raise ValueError naming the tensor and field on bad input."""
     if not isinstance(value, list) or any(type(n) is not int or n < 0 for n in cast(list[object], value)):
-        raise ValueError(f"{name}: invalid dimensions or offsets")
+        raise ValueError(f"{name}: invalid {field}")
     return tuple(cast(list[int], value))
 
 
@@ -141,8 +143,8 @@ def _shard(path: Path, shard: int) -> list[Tensor]:
     for name, value in header.items():
         entry = _object(value, name)
         dtype = entry.get("dtype")
-        shape = _numbers(entry.get("shape"), name)
-        offsets = _numbers(entry.get("data_offsets"), name)
+        shape = unsigned_list(entry.get("shape"), name)
+        offsets = unsigned_list(entry.get("data_offsets"), name)
         if not isinstance(dtype, str) or dtype not in _WIDTH or len(offsets) != 2:
             raise ValueError(f"{name}: invalid dtype or offsets")
         start, end = offsets

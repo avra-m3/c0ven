@@ -1,73 +1,20 @@
 """Check the pinned NemoChonk safetensors headers and write the inventory."""
 
-import json
-import math
-import struct
+import sys
 from collections import Counter
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from engine.safetensors import Tensor, read_headers, read_index, read_json
 
 MODEL = "NemoChonk-Nano-95B-A7B-Preview"
 REV = "734979ee6f2e51b194a223139ce58b00f7a6dde2"
 ROOT = Path("/models/lode") / MODEL / REV
 OUT = Path(__file__).resolve().parents[1] / "docs/model"
-WIDTH = {"U8": 1, "BF16": 2, "F32": 4}
-_Tensors = dict[str, tuple[str, tuple[int, ...]]]
 
 
-def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    result: dict[str, object] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"duplicate JSON key: {key}")
-        result[key] = value
-    return result
-
-
-def _headers() -> tuple[_Tensors, dict[str, str], int]:
-    index = json.loads((ROOT / "consolidated.safetensors.index.json").read_bytes(), object_pairs_hook=_unique)
-    mapping: dict[str, str] = index["weight_map"]
-    shards = sorted(ROOT.glob("*.safetensors"))
-    if {p.name for p in shards} != set(mapping.values()):
-        raise ValueError("shard set differs from index")
-    tensors: _Tensors = {}
-    total = 0
-    for path in shards:
-        size = path.stat().st_size
-        with path.open("rb", buffering=0) as f:
-            (length,) = struct.unpack("<Q", f.read(8))
-            if not 0 < length <= min(size - 8, 100_000_000):
-                raise ValueError(f"invalid header length: {path}")
-            header = json.loads(f.read(length), object_pairs_hook=_unique)
-        spans: list[tuple[int, int, str]] = []
-        for name, entry in header.items():
-            if name == "__metadata__":
-                continue
-            if name in tensors or mapping.get(name) != path.name:
-                raise ValueError(f"duplicate or misindexed: {path.name}: {name}")
-            dtype, shape = entry["dtype"], entry["shape"]
-            start, end = entry["data_offsets"]
-            if any(type(n) is not int or n < 0 for n in [start, end, *shape]):
-                raise ValueError(f"invalid dimensions or offsets: {name}")
-            if end - start != math.prod(shape) * WIDTH[dtype]:
-                raise ValueError(f"wrong span length: {name}")
-            spans.append((start, end, name))
-            tensors[name] = dtype, tuple(shape)
-        cursor = 0
-        for start, end, name in sorted(spans):
-            if start != cursor:
-                raise ValueError(f"gap or overlap at {name}")
-            cursor = end
-        if cursor + length + 8 != size:
-            raise ValueError(f"payload size mismatch: {path}")
-        total += cursor
-    if missing := mapping.keys() - tensors.keys():
-        raise ValueError(f"missing tensor: {min(missing)}")
-    if total != index["metadata"]["total_size"]:
-        raise ValueError("payload total differs from index")
-    return tensors, mapping, total
-
-
-def _pairs(tensors: _Tensors) -> dict[str, str]:
+def _pairs(tensors: dict[str, Tensor]) -> dict[str, str]:
     # Expected sites and logical (output, input) dimensions from params.json.
     roles: dict[str, str] = {}
 
@@ -80,11 +27,13 @@ def _pairs(tensors: _Tensors) -> dict[str, str]:
         expected = ("U8" if packed else "F32", (rows, cols // 32))
         for suffix, spec in (("weight", weight), (scale, expected)):
             name = f"{base}.{suffix}"
-            if tensors.get(name) != spec:
-                raise ValueError(f"{name}: expected {spec}, got {tensors.get(name)}")
+            t = tensors.get(name)
+            actual = (t.dtype, t.shape) if t else None
+            if actual != spec:
+                raise ValueError(f"{name}: expected {spec}, got {actual}")
             roles[name] = f"{scope}.{kind}.{suffix}"
 
-    pattern = json.loads((ROOT / "params.json").read_bytes())["hybrid_layer_pattern"]
+    pattern = read_json(ROOT / "params.json")["hybrid_layer_pattern"]
     # Shortcut MoE stores E tensors under the preceding attention layer.
     layers = [(f"layers.{i - (tag == 'E')}", tag) for i, tag in enumerate(pattern)]
     for layer, tag in [*layers, ("mtp_layers.0", "*"), ("mtp_layers.0", "E")]:
@@ -118,21 +67,26 @@ def _other(name: str, dtype: str) -> str:
 
 
 def _main() -> None:
-    tensors, mapping, total = _headers()
+    index = read_index(ROOT / "consolidated.safetensors.index.json")
+    if set(ROOT.glob("*.safetensors")) != set(index.shard_paths):
+        raise ValueError("shard set differs from index")
+    tensors = {t.name: t for t in read_headers(index)}
     roles = _pairs(tensors)
     counts: Counter[tuple[str, str]] = Counter()
     sizes: Counter[tuple[str, str]] = Counter()
     rows = ["name\tdtype\tshape\trole\tshard"]
-    for name, (dtype, shape) in sorted(tensors.items()):
-        role = roles.get(name) or _other(name, dtype)
-        counts[role, dtype] += 1
-        sizes[role, dtype] += math.prod(shape) * WIDTH[dtype]
-        rows.append(f"{name}\t{dtype}\t{list(shape)}\t{role}\t{mapping[name]}")
+    for name, tensor in sorted(tensors.items()):
+        if tensor.dtype not in {"U8", "BF16", "F32"}:
+            raise ValueError(f"unexpected dtype: {tensor.dtype}")
+        role = roles.get(name) or _other(name, tensor.dtype)
+        counts[role, tensor.dtype] += 1
+        sizes[role, tensor.dtype] += tensor.nbytes
+        rows.append(f"{name}\t{tensor.dtype}\t{list(tensor.shape)}\t{role}\t{index.weight_map[name]}")
 
     summary = f"""# NemoChonk tensor inventory
 
 [{MODEL} at `{REV}`](https://huggingface.co/mistralai/{MODEL}/tree/{REV})
-contains {len(tensors):,} tensors in {len(set(mapping.values()))} shards.
+contains {len(tensors):,} tensors in {len(index.shard_paths)} shards.
 The [inventory](nemochonk_inventory.tsv) lists physical header types and shapes.
 Bytes exclude headers. The tool checks the index, contiguous spans and scale pairs
 without reading tensor values.
@@ -149,10 +103,10 @@ Run `uv run --no-config --no-project python tools/nemochonk_inventory.py` from t
 """
     for key, count in sorted(counts.items()):
         summary += f"| {key[0]} | {key[1]} | {count:,} | {sizes[key]:,} |\n"
-    summary += f"| Total | | {len(tensors):,} | {total:,} |\n"
+    summary += f"| Total | | {len(tensors):,} | {index.total_size:,} |\n"
     (OUT / "nemochonk_inventory.tsv").write_text("\n".join(rows) + "\n", encoding="utf-8")
     (OUT / "nemochonk_inventory.md").write_text(summary, encoding="utf-8")
-    print(f"{len(tensors)} tensors, {total} payload bytes, {len(roles) // 2} weight/scale pairs")
+    print(f"{len(tensors)} tensors, {index.total_size} payload bytes, {len(roles) // 2} weight/scale pairs")
 
 
 if __name__ == "__main__":

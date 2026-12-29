@@ -8,9 +8,9 @@ import struct
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, cast
+from typing import cast
 
-from engine.safetensors import read_json
+from engine.safetensors import read_json, unique_fields, unsigned_list
 
 DFLASH_FILES = ("model.safetensors", "config.json")
 """DFlash 2's published files in its directory (core/models/shared/dflash_loader.h)."""
@@ -287,19 +287,6 @@ def find_dflash_dir(model: Path) -> Path | None:
     return dflash if is_dflash_dir(dflash) else None
 
 
-def _strict_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in out:
-            raise ValueError(f"duplicate JSON key: {key}")
-        out[key] = value
-    return out
-
-
-def _is_nonneg_int(value: object) -> bool:
-    return type(value) is int and value >= 0
-
-
 def read_dflash_shapes(
     directory: Path, *, expected: dict[str, tuple[int, ...]] | None = None
 ) -> dict[str, tuple[int, ...]]:
@@ -318,7 +305,7 @@ def read_dflash_shapes(
         raw = f.read(n)
     if len(raw) != n:
         raise ValueError(f"{weights}: short safetensors header")
-    parsed: object = json.loads(raw, object_pairs_hook=_strict_object_pairs)
+    parsed: object = json.loads(raw, object_pairs_hook=unique_fields)
     if not isinstance(parsed, dict):
         raise ValueError(f"{weights}: safetensors header must be an object")
     payload_size = file_size - (8 + n)
@@ -329,23 +316,16 @@ def read_dflash_shapes(
         if not isinstance(entry, dict):
             raise ValueError(f"{weights}: {name} entry must be an object")
         meta = cast("dict[str, object]", entry)
-        shape = meta.get("shape")
-        if not isinstance(shape, list) or not all(_is_nonneg_int(d) for d in cast("list[object]", shape)):
-            raise ValueError(f"{weights}: {name} has invalid shape")
-        offsets = meta.get("data_offsets")
-        if (
-            not isinstance(offsets, list)
-            or len(cast("list[object]", offsets)) != 2
-            or not _is_nonneg_int(cast("list[object]", offsets)[0])
-            or not _is_nonneg_int(cast("list[object]", offsets)[1])
-        ):
-            raise ValueError(f"{weights}: {name} has invalid data_offsets")
-        begin, end = cast("tuple[int, int]", tuple(cast("list[int]", offsets)))
+        label = f"{weights}: {name}"
+        dims = unsigned_list(meta.get("shape"), label, "shape")
+        offsets = unsigned_list(meta.get("data_offsets"), label, "data_offsets")
+        if len(offsets) != 2:
+            raise ValueError(f"{label}: invalid data_offsets")
+        begin, end = offsets
         if end < begin or end > payload_size:
             raise ValueError(f"{weights}: {name} data_offsets out of bounds")
         if name.removesuffix(".weight") in _CODEBOOKS:
             name = name.removesuffix(".weight")
-        dims = tuple(cast("list[int]", shape))
         if name in shapes or (
             expected is not None
             and (expected.get(name) != dims or meta.get("dtype") != "BF16" or end - begin != 2 * math.prod(dims))
