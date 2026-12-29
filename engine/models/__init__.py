@@ -29,13 +29,6 @@ def effective_cpu_workers(default: int) -> int:
     return workers
 
 
-def safetensors_architecture(model: Path) -> str:
-    """Identify an indexed checkpoint by its parameters. Reject unknown directories, indexes and shards."""
-    from engine.models.select import indexed_source  # noqa: PLC0415
-
-    return indexed_source(model).key
-
-
 class ModelSetup(Protocol):
     """What the engine process and `tools/plan.py` take from a model's setup module."""
 
