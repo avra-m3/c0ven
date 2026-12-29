@@ -18,7 +18,6 @@ struct Router {
   struct Batch {
     uint32_t rows;
     const uint32_t *counts;  // live rows in each eight-row tile
-    float *projection;       // [8,E]
     const uint32_t *ntok = nullptr;  // total rows for prompt gemm_bf16
   };
 

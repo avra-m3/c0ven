@@ -5,6 +5,7 @@
 
 #include "cpu/features.h"
 #include "models/nemochonk/experts.h"
+#include "models/nemochonk/ffn.h"
 #include "models/nemochonk/moe.h"
 #include "models/nemochonk/pair.h"
 #include "models/nemochonk/staging.h"
@@ -544,6 +545,19 @@ void List::launch(ze_kernel_handle_t, std::initializer_list<Arg> args, uint32_t,
 }
 }  // namespace engine::ze
 
+void ffn_tiles() {
+  uint32_t counts[FFN::tile / 8 + 2], tiles[2];
+  FFN::Scratch scratch{nullptr, tiles};
+  for (uint32_t tail : {0u, 1u, 8u, 9u}) {
+    const uint32_t rows = FFN::tile + tail;
+    FFN::set_counts(rows, counts, tiles);
+    EXPECT(FFN::tile_count(rows) == 1 + unsigned(tail != 0) && tiles[0] == FFN::tile && (!tail || tiles[1] == tail),
+           "wrong FFN tile counts: %u rows", rows);
+    EXPECT(counts[(rows - 1) / 8] == (rows - 1) % 8 + 1, "wrong final matvec count: %u rows", rows);
+    EXPECT(scratch.peer_prompt(rows) == (!tail || tail > 8), "wrong peer path: %u rows", rows);
+  }
+}
+
 void exercise(uint32_t cards = 2) {
   ze::Runtime rt(cards);
   ze::Library lib(rt);
@@ -579,6 +593,7 @@ void exercise(uint32_t cards = 2) {
 }
 
 int main() {
+  ffn_tiles();
   if (const std::string missing = missing_cpu_features(ENGINE_CPU_FEATURES); !missing.empty())
     return test::skip("the CPU lacks " + missing + ", which the tests' ggml build uses");
   exercise(1);

@@ -7,8 +7,7 @@ namespace {
 void project(ze::List &list, const Connections &hc, Router::Batch batch, const std::string &name, uint32_t n,
              uint32_t k, const uint16_t *x, float *logits, uint16_t *y) {
   auto *w = hc.trunk().at(name);
-  project_bf16(list, hc.lib, hc.card, w, n, k, batch.rows, batch.counts, batch.ntok, x,
-               logits, n, y, batch.projection);
+  project_bf16(list, hc.lib, hc.card, w, n, k, batch.rows, batch.counts, batch.ntok, x, logits, n, y);
 }
 }  // namespace
 

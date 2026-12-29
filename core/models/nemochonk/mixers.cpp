@@ -68,8 +68,7 @@ struct GdpTile {
 template <unsigned cards>
 struct MqaTile {
   static constexpr auto q = MQA::Q / cards;
-  float projection[8 * std::max(q, MQA::E)], part[(cards == 2 ? kRows : 1) * MQA::parts / cards];
-  float context32[tile * q];
+  float part[(cards == 2 ? kRows : 1) * MQA::parts / cards];
   uint16_t query[tile * q], key[tile * MQA::D], value[tile * MQA::D];
   uint16_t qt[tile * q], context[tile * q];
   uint32_t cells[tile * MQA::budget], count[tile];
@@ -78,7 +77,7 @@ struct MqaTile {
   float best[tile * MQA::budget];
   // The score matrix follows this struct. Its stride is the current prefix length.
   MQA::IndexScratch index() { return {norm, iq, ik, weights, reinterpret_cast<float *>(this + 1), best}; }
-  MQA::Scratch scratch() { return {projection, part, query, key, value, qt, context, context32}; }
+  MQA::Scratch scratch() { return {part, query, key, value, qt, context}; }
 };
 
 struct ExchangeTile {
@@ -757,7 +756,7 @@ void Mixers::store_history(uint32_t slot, uint32_t pos, uint32_t n, const uint16
       const auto *input = first + size_t(r) * MQA::E;
       if (m.uses_index())
         card.mqa.store_index(card.list, draft_layer, rows, plan->counts, pos + r, 0, input, kv, layer.index,
-                             s->index(), s->projection, nullptr, &plan->prompt.n);
+                             s->index(), nullptr, &plan->prompt.n);
       card.mqa.store(card.list, draft_layer, rows, plan->counts, &plan->prompt, nullptr, input, kv, s->scratch());
     }
     card.list.synchronize();
@@ -777,7 +776,7 @@ void Mixers::store_history(uint32_t slot, uint32_t pos, uint32_t n, const uint16
       auto &list = m.pair->list(c);
       const auto *input = (c ? second : first) + size_t(r) * MQA::E;
       card.mqa.store_index(list, draft_layer, rows, plan->counts, pos + r, 0, input, kv, layer.index,
-                           s->index(), s->projection, nullptr, &plan->prompt.n);
+                           s->index(), nullptr, &plan->prompt.n);
       card.mqa.store(list, draft_layer, rows, plan->counts, &plan->prompt, nullptr, input, kv, s->scratch());
     }
   }
@@ -811,7 +810,7 @@ void Mixers::store_history_batch(const StepPlan &batch, const uint16_t *first, c
     auto &list = m.pair->list(c);
     const auto *input = c ? second : first;
     card.mqa.store_index(list, draft_layer, batch.nrows, plan->counts, 0, 0, input, layer.kv, layer.index,
-                         s->index(), s->projection, decode);
+                         s->index(), decode);
     card.mqa.store(list, draft_layer, batch.nrows, plan->counts, nullptr, decode, input, layer.kv, s->scratch());
   }
   m.pair->run();
@@ -937,11 +936,11 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
         if (!sparse && !raw) {
           if (uses_index())
             card.mqa.store_index(list, schedule_index, rows, plan->counts, pos + r, 0, input, kv, layer.index,
-                                 index, s->projection, multi, prompt ? &plan->prompt.n : nullptr);
+                                 index, multi, prompt ? &plan->prompt.n : nullptr);
           card.mqa.causal(list, pos + r, rows, selected, multi);
         } else if (uses_index()) {
           card.mqa.select(list, schedule_index, rows, plan->counts, pos + r, 0, input, kv, layer.index,
-                          selected, index, s->projection, multi, prompt ? &plan->prompt.n : nullptr);
+                          selected, index, multi, prompt ? &plan->prompt.n : nullptr);
         } else {
           card.mqa.causal(list, pos + r, rows, selected);
         }
@@ -969,7 +968,7 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
         // The local candidate buffer dies at merge, before Wo writes its partial.
         if (pair) {
           scratch.out = static_cast<float *>(card.local.ptr);
-          if (p2p && (!prompt || rows > 8) && (!prompt || !card.mqa.fp32_prompt)) {
+          if (p2p && (!prompt || rows > 8)) {
             scratch.peer_out = peer->remote[sum % 2];
             used_y2 = true;
           }

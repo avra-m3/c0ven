@@ -124,7 +124,6 @@ MoeTimes &MoeTimes::operator+=(const MoeTimes &layer) {
 }
 
 namespace {
-constexpr uint32_t ffn_tile = 1024;
 constexpr uint32_t short_chunk = 1024, rare_rows = 3;  // ADR-0072
 
 struct Lane {
@@ -140,8 +139,7 @@ struct Lane {
   // One packet per layer: [rows,K,D] expert products followed by [rows,E] shared W2.
   float *products, *remote;
   float *outgoing = nullptr;
-  FFN::Scratch scratch{b.alloc<float>(ffn_tile * FFN::shared), b.alloc<float>(8 * E),
-                       b.alloc<uint16_t>(ffn_tile * FFN::shared), ffn_tile, nullptr};
+  FFN::Scratch scratch{b.alloc<uint16_t>(FFN::tile * FFN::shared)};
   Router::Selection gate{b.alloc<float>(cap * N), b.alloc<int32_t>(cap * K), b.alloc<float>(cap * K)};
   uint64_t *ts = b.alloc<uint64_t>(2, true);
 
@@ -204,7 +202,7 @@ struct Moe::Impl {
   Misses misses{cpu, weights.backing(), weights.split_host};
   uint32_t *counts = b.alloc<uint32_t>(cap / 8, true);
   uint32_t *ntok = b.alloc<uint32_t>(1, true);
-  uint32_t *ffn_counts = b.alloc<uint32_t>((cap + ffn_tile - 1) / ffn_tile, true);
+  uint32_t *ffn_counts = b.alloc<uint32_t>(FFN::tile_count(cap), true);
   int32_t *ids = b.alloc<int32_t>(cap * K, true);
   uint8_t *on_host = b.alloc<uint8_t>(cap * K, true);
   uint32_t host_rows;
@@ -335,7 +333,7 @@ struct Moe::Impl {
     auto *p0 = c ? l.remote : l.products, *p1 = c ? l.products : l.remote;
     list.launch(hc.lib.get(hc.card, "router_bf16", "route_sum"),
                 {p0, p1, answers, mask, l.gate.weights, io.sum}, n * D / 128, 1, 1, 128);
-    l.router.finish(list, layer, {n, counts, l.scratch.down, ntok}, io.sum, l.latent, l.up);
+    l.router.finish(list, layer, batch(n), io.sum, l.latent, l.up);
     list.launch(hc.lib.get(hc.card, "router_bf16", "route_add"), {l.shared, l.up, io.output},
                 n * E / 128, 1, 1, 128);
   }
@@ -343,13 +341,12 @@ struct Moe::Impl {
                      bool norm_ready = false) {
     if (!pair || !n || n > cap || !full_stage_slots) return;
     if (c == 0) {
-      for (uint32_t row = 0; row < n; row += 8) counts[row / 8] = std::min(8u, n - row);
+      FFN::set_counts(n, counts, ffn_counts);
       *ntok = n;
-      for (uint32_t row = 0; row < n; row += ffn_tile) ffn_counts[row / ffn_tile] = std::min(ffn_tile, n - row);
     }
     auto &l = c ? *second : first;
     const auto prefix = layer_prefix(layer);
-    const Router::Batch bch{n, counts, l.scratch.down, ntok};
+    const auto bch = batch(n);
     if (!norm_ready)
       l.router.hc.read(list, n, pre, prefix + "shortcut_moe_reader", prefix + "shortcut_moe_pre_norm", nullptr, l.norm);
     l.router.gate(list, layer, bch, l.norm, l.gate);
@@ -452,15 +449,9 @@ struct Moe::Impl {
       list.barrier();
       hc.read(list, n, io[c].post, prefix + "ffn_connection.reader", prefix + "ffn_norm", nullptr, l.norm);
       auto *out_pkt = l.prompt_packet(n);
-      const bool shared_y2 =
-          pair->peer_access() && n > 8 && l.ffn.bf16_hidden && l.scratch.tile > 8 && l.scratch.ntok &&
-          (n % l.scratch.tile == 0 || n % l.scratch.tile > 8);
-      if (shared_y2) {
-        l.ffn.record_partial_y2(list, layer + 1, true, n, counts, l.norm, l.scratch,
-                                out_pkt + size_t(n) * D, lane(1 - c).remote + size_t(n) * D);
-      } else {
-        l.ffn.record_partial(list, layer + 1, true, n, counts, l.norm, l.scratch, out_pkt + size_t(n) * D);
-      }
+      const bool shared_y2 = pair->peer_access() && l.scratch.peer_prompt(n);
+      l.ffn.record_partial(list, layer + 1, true, n, counts, l.norm, l.scratch, out_pkt + size_t(n) * D,
+                           shared_y2 ? lane(1 - c).remote + size_t(n) * D : nullptr);
       if (!prefetched.staged.empty()) {
         auto &st = l.stage;
         list.timestamp(st.ticks);
@@ -483,7 +474,7 @@ struct Moe::Impl {
         list.launch(hc.lib.get(c, "common_r8", "sum_pair_bf16"), {p0, p1, io[c].sum}, n * D / 64, 1, 1, 64);
       list.launch(hc.lib.get(c, "common_r8", "sum_pair_bf16_v4"),
                   {p0 + size_t(n) * D, p1 + size_t(n) * D, l.shared}, n * E / 256, 1, 1, 64);
-      l.router.finish(list, layer, {n, counts, l.scratch.down, ntok}, io[c].sum, l.latent, l.up);
+      l.router.finish(list, layer, batch(n), io[c].sum, l.latent, l.up);
       list.launch(hc.lib.get(c, "router_bf16", "route_add"), {l.shared, l.up, io[c].output},
                   n * E / 128, 1, 1, 128);
     }
@@ -536,7 +527,7 @@ struct Moe::Impl {
 
   Lane &lane(uint32_t c) { return c ? *second : first; }
 
-  Router::Batch batch(uint32_t n, Lane &l) { return {n, counts, l.scratch.down, ntok}; }
+  Router::Batch batch(uint32_t n) const { return {n, counts, ntok}; }
 
   void record(auto fn) {
     if (pair) pair->begin();
@@ -558,9 +549,8 @@ struct Moe::Impl {
     auto entries = draft ? std::span(weights.draft_experts)
                          : weights.checkpoint_row(layer).row(std::span(weights.experts));
     if (entries.size() != N || !n || n > cap) throw std::invalid_argument("invalid MoE layer or rows");
-    for (uint32_t row = 0; row < n; row += 8) counts[row / 8] = std::min(8u, n - row);
+    FFN::set_counts(n, counts, ffn_counts);
     *ntok = n;
-    for (uint32_t row = 0; row < n; row += ffn_tile) ffn_counts[row / ffn_tile] = std::min(ffn_tile, n - row);
     if (forced) std::copy_n(forced->ids, n * K, ids);
     record([&](uint32_t c, Lane &l, ze::List &list) {
       if (draft)
@@ -572,7 +562,7 @@ struct Moe::Impl {
         list.copy(l.gate.ids, ids, n * K * sizeof(int32_t));
         list.copy(l.gate.weights, forced->weights, n * K * sizeof(float));
       } else {
-        l.router.gate(list, layer, batch(n, l), l.read, l.gate);
+        l.router.gate(list, layer, batch(n), l.read, l.gate);
         if (!c) list.copy(ids, l.gate.ids, n * K * sizeof(int32_t));
       }
     });
@@ -604,7 +594,7 @@ struct Moe::Impl {
       misses.submit(entries, jobs, n);
       try {
         record([&](uint32_t c, Lane &l, ze::List &list) {
-          l.router.project_input(list, layer, batch(n, l), l.read, l.down);
+          l.router.project_input(list, layer, batch(n), l.read, l.down);
           if (!c) list.copy(input, l.down, n * D * sizeof(uint16_t));
         });
         work.cpu = misses.execute(input, host);
@@ -644,7 +634,7 @@ struct Moe::Impl {
       auto &l = lane(c);
       auto &list = pair ? pair->list(c) : *resident;
       if (!host_work)
-        l.router.project_input(list, layer, batch(n, l), l.read, l.down);
+        l.router.project_input(list, layer, batch(n), l.read, l.down);
       list.timestamp(l.ts);
       list.barrier();
       // Draft feedback amplifies A8 rounding before W1. Keep both products on the prompt FP16 tiles.
@@ -674,7 +664,7 @@ struct Moe::Impl {
         list.launch(hc.lib.get(c, "common_r8", "sum_pair_bf16"), {p0, p1, io[c].sum}, n * D / 64, 1, 1, 64);
         list.launch(hc.lib.get(c, "common_r8", "sum_pair_bf16"),
                     {p0 + size_t(n) * D, p1 + size_t(n) * D, l.shared}, n * E / 64, 1, 1, 64);
-        l.router.finish(list, layer, {n, counts, l.scratch.down, ntok}, io[c].sum, l.latent, l.up);
+        l.router.finish(list, layer, batch(n), io[c].sum, l.latent, l.up);
         list.launch(hc.lib.get(c, "router_bf16", "route_add"), {l.shared, l.up, io[c].output},
                     n * E / 128, 1, 1, 128);
       } else if (pair) {
@@ -788,7 +778,7 @@ void Moe::record(Pair &chain, uint32_t round, uint32_t index, uint32_t layer, IO
     auto &q = chain.list(c);
     auto io = c ? second : first;
     auto &hc = l.router.hc;
-    Router::Batch batch{rows, m.counts, l.scratch.down};
+    Router::Batch batch{rows, m.counts};
     auto mark = [&](unsigned i) {
       if (!timed) return;
       q.timestamp(p.ticks[c] + i);
@@ -845,7 +835,7 @@ void Moe::record_draft(Pair &chain, uint32_t round, IO first, IO second, uint32_
     auto &q = chain.list(c);
     auto io = c ? second : first;
     auto &hc = l.router.hc;
-    Router::Batch batch{rows, m.counts, l.scratch.down};
+    Router::Batch batch{rows, m.counts};
     hc.rms(q, rows, io.pre, prefix + "shortcut_moe_pre_norm", l.read);
     l.router.gate(q, draft_layer, batch, l.read, l.gate);
     l.router.project_input(q, draft_layer, batch, l.read, l.down);
