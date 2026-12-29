@@ -20,7 +20,7 @@ from engine.memory_plan import (
 )
 from engine.models.nemochonk.draft import DflashMemory
 from engine.models.nemochonk.split import bytes_per_card
-from engine.models.nemochonk.tensors import TensorTable
+from engine.models.nemochonk.tensors import TensorTable, bank_layout
 from engine.models.shared.groups import page_classes_of, plan_groups
 
 MAX_CONTEXT = 1_048_576
@@ -128,8 +128,9 @@ def model_memory(
     """
     p = table.params
     pattern = p["hybrid_layer_pattern"]
-    # In file names the FFN uses the preceding attention layer's index.
-    layers = {i - 1 for i, kind in enumerate(pattern) if kind == "E"}
+    mtp = any(t.loaded and t.name.startswith("mtp_") for t in table.tensors)
+    banks = bank_layout(table, mtp=mtp)
+    layers = set(banks.legacy_layers())
     expert_bytes, aligned = _expert_sizes(table, layers)
     routes = p["moe"]["num_experts_per_tok"]
     context = min(MAX_CONTEXT, p["max_position_embeddings"]) // PAGE_CELLS * PAGE_CELLS
@@ -142,13 +143,9 @@ def model_memory(
     channels = q + g["num_householder"] * (q + v)
     recurrent = 4 * v * g["qk_head_dim"] + 2 * channels * (g["conv_kernel_size"] - 1)
     state = pattern.count("M") * recurrent
-    mtp = any(t.loaded and t.name.startswith("mtp_") for t in table.tensors)
     if mtp and dflash is not None:
         raise ValueError("cannot load both Nano MTP and DFlash 2")
     step = (MAX_STEP_SLOTS - 1) * 4 * (p["vocab_size"] // 2 + _PARTIALS)
-    # A cut follows a routed FFN. Its preceding mixer has the same checkpoint layer number.
-    cuts = [0] + [i + 1 for i, tag in enumerate(pattern) if tag == "E"]
-    cuts[-1] = len(pattern)
     dense = [t for t in table.tensors if t.loaded and not t.role.startswith("text.mxfp4.")]
     dim = p.get("dim", 3072)
 
@@ -161,7 +158,7 @@ def model_memory(
         for group in groups:
             w = group.w
             first, last = group == groups[0], group == groups[-1]
-            lo, hi = cuts[group.l0], cuts[group.l1]
+            lo, hi = banks.blocks(group.l0, group.l1)
             local = pattern[lo:hi]
             fixed = extra = 0
             for t in dense:
@@ -202,7 +199,8 @@ def model_memory(
             draft_per_card=max(drafter),
             working_per_card=max(working),
             layers=len(layers),
-            experts=len(layers) * p["moe"]["num_experts"],
+            experts=banks.offsets[-1],
+            banks=banks if draft else replace(banks, draft=()),
             expert_bytes=expert_bytes,
             kv_cell_per_card=max(kv),
             indexer_cell_per_card=max(keys),
