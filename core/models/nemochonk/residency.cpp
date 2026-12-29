@@ -25,9 +25,9 @@ namespace {
 
 constexpr uint64_t gib = 1ull << 30, slice = 32ull << 20, alignment = 256;
 constexpr uint32_t per_layer = Router::experts, slots = Router::used;
-constexpr uint64_t values = Experts::hidden * Router::latent;
-constexpr uint64_t codes = values / 2, scales = values / quant_block_values(QT_MXFP4);
-constexpr uint64_t packed = 2 * (codes + scales);
+constexpr auto planes = ExpertBytes::mxfp4(Router::latent, Experts::hidden);
+constexpr uint64_t codes = planes.gate, scales = planes.gate_scales, packed = Experts::slot_bytes;
+static_assert(packed == 2 * (codes + scales));
 // Each part is a whole number of blocks. An unaligned start adds at most one block.
 static_assert(codes % DirectReader::kAlign == 0 && scales % DirectReader::kAlign == 0);
 constexpr uint64_t slot_bytes = packed + 4 * DirectReader::kAlign;
@@ -71,13 +71,14 @@ void check_span(const Weights &w, const DiskSpan &s, uint64_t bytes, const std::
 }  // namespace
 
 std::span<const uint8_t> ResidentExpert::plane(const DiskBacking::Lease &lease, size_t index) const {
+  if (index >= 4) throw std::out_of_range("invalid Nano expert plane");
   if (reads().size() == 2) {
     const auto matrix = lease.part(index / 2);
     if (matrix.size() != codes + scales) throw std::invalid_argument("wrong packed expert size");
     return index % 2 ? matrix.last(scales) : matrix.first(codes);
   }
   const auto part = lease.part(index);
-  if (part.size() != spans.at(index).bytes) throw std::invalid_argument("wrong expert plane size");
+  if (part.size() != (index % 2 ? scales : codes)) throw std::invalid_argument("wrong expert plane size");
   return part;
 }
 
@@ -129,8 +130,8 @@ static std::array<DiskSpan, 4> expert_spans(const Weights &w, const std::string 
     check_span(w, *t.scale, scales, name);
     return t;
   };
-  const auto &w1 = matrix(base + ".w1.weight", 4096, 768);
-  const auto &w2 = matrix(base + ".w2.weight", 768, 4096);
+  const auto &w1 = matrix(base + ".w1.weight", Experts::hidden, Router::latent);
+  const auto &w2 = matrix(base + ".w2.weight", Router::latent, Experts::hidden);
   if (w.gguf) return {w1.data, w2.data, {}, {}};
   return {w1.data, *w1.scale, w2.data, *w2.scale};
 }

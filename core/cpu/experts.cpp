@@ -114,8 +114,7 @@ CpuProduct::CpuProduct(ExpertProduct s) : spec_(s) {
         s.limit != 16.f || E % 32 || F % 32 ||
         (s.output != ExpertOutput::rank_scatter && s.output != ExpertOutput::weighted_sum))
       throw std::invalid_argument("unsupported squared ReLU product");
-    const size_t elements = size_t(E) * F;
-    bytes_ = {elements / 2, 0, elements / 2, elements / 32, elements / 32};
+    bytes_ = ExpertBytes::mxfp4(E, F);
     gate_row_ = E / 2;
     down_row_ = F / 2;
     down_block_ = 16;

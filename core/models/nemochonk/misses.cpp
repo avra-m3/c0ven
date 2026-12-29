@@ -6,15 +6,14 @@
 #include <stdexcept>
 #include <utility>
 
-#include "quant.h"
+#include "models/nemochonk/experts.h"
+#include "models/nemochonk/router.h"
 
 namespace engine::nemochonk {
 namespace {
 
 using Clock = std::chrono::steady_clock;
-constexpr uint32_t width = 768, ranks = 10;
-constexpr ExpertShape shape{QT_MXFP4, QT_MXFP4, width, 4096};
-constexpr ExpertShape half_shape{QT_MXFP4, QT_MXFP4, width, 2048};
+constexpr uint32_t width = Router::latent, ranks = Router::used;
 
 double seconds(Clock::duration d) {
   return std::chrono::duration<double>(d).count();
@@ -41,41 +40,25 @@ struct Misses::Pending {
     reads = backing.prefetch(std::move(requests));
   }
 
-  MissStats run(CpuExperts &cpu, DiskBacking &backing, const uint16_t *input, float *output, bool split_host) {
+  MissStats run(const Misses &service, const uint16_t *input, float *output) {
+    auto &cpu = service.cpu_;
+    auto &backing = service.backing_;
     std::vector<float> x, halves;
     std::vector<CpuExperts::Job> jobs;
     std::vector<size_t> scatter, half_scatter;
     std::vector<uint32_t> token(rows, UINT32_MAX);
     auto compute = [&](std::span<const uint32_t> ids, std::span<const DiskBacking::Lease> leases) {
       const auto begin = Clock::now();
-      const bool split = split_host && leases.empty();
+      const bool split = service.split_host_ && leases.empty();
       x.clear();
       jobs.clear();
       scatter.clear();
       half_scatter.clear();
       for (size_t i = 0; i < ids.size(); ++i) {
         const auto id = ids[i];
-        if (split) {
-          const auto w0 = layer[id].cpu_weights_half(0), w1 = layer[id].cpu_weights_half(1);
-          for (const auto &job : by_id[id]) {
-            auto &t = token[job.row];
-            if (t == UINT32_MAX) {
-              t = uint32_t(x.size() / width);
-              const auto *src = input + size_t(job.row) * width;
-              x.resize(x.size() + width);
-              for (size_t k = 0; k < width; ++k)
-                x[size_t(t) * width + k] = std::bit_cast<float>(uint32_t(src[k]) << 16);
-            }
-            const size_t base = 2 * scatter.size();
-            jobs.push_back({w0, t, 1});
-            jobs.push_back({w1, t, 1});
-            half_scatter.push_back(base);
-            half_scatter.push_back(base + 1);
-            scatter.push_back(size_t(job.row) * ranks + job.rank);
-          }
-          continue;
-        }
-        const auto weights = layer[id].cpu_weights(leases.empty() ? nullptr : &leases[i]);
+        const auto first = split ? layer[id].cpu_weights_half(0)
+                                 : layer[id].cpu_weights(leases.empty() ? nullptr : &leases[i]);
+        const auto second = split ? layer[id].cpu_weights_half(1) : ExpertWeights{};
         for (const auto &job : by_id[id]) {
           // Quantize a row once per batch, even when several of its ranks missed.
           auto &t = token[job.row];
@@ -86,13 +69,19 @@ struct Misses::Pending {
             for (size_t k = 0; k < width; ++k)
               x[size_t(t) * width + k] = std::bit_cast<float>(uint32_t(src[k]) << 16);
           }
-          jobs.push_back({weights, t, 1});
+          jobs.push_back({first, t, 1});
+          if (split) {
+            const size_t base = 2 * scatter.size();
+            jobs.push_back({second, t, 1});
+            half_scatter.push_back(base);
+            half_scatter.push_back(base + 1);
+          }
           scatter.push_back(size_t(job.row) * ranks + job.rank);
         }
       }
       if (split) {
         halves.resize(2 * scatter.size() * width);
-        cpu.compute_many(half_shape, jobs, uint32_t(x.size() / width), x.data(), width, halves.data(), width,
+        cpu.compute_many(service.half_, jobs, uint32_t(x.size() / width), x.data(), width, halves.data(), width,
                          half_scatter);
         for (size_t i = 0; i < scatter.size(); ++i) {
           const float *a = halves.data() + (2 * i) * width;
@@ -101,7 +90,7 @@ struct Misses::Pending {
           for (size_t k = 0; k < width; ++k) dst[k] = a[k] + b[k];
         }
       } else {
-        cpu.compute_many(shape, jobs, uint32_t(x.size() / width), x.data(), width, output, width, scatter);
+        cpu.compute_many(service.whole_, jobs, uint32_t(x.size() / width), x.data(), width, output, width, scatter);
       }
       for (auto slot : scatter) token[slot / ranks] = UINT32_MAX;
       const auto end = Clock::now();
@@ -132,7 +121,9 @@ struct Misses::Pending {
 };
 
 Misses::Misses(CpuExperts &cpu, DiskBacking &backing, bool split_host)
-    : cpu_(cpu), backing_(backing), split_host_(split_host) {}
+    : cpu_(cpu), backing_(backing),
+      whole_(ExpertProduct::relu2(width, Experts::hidden, ExpertOutput::rank_scatter)),
+      half_(ExpertProduct::relu2(width, Experts::hidden / 2, ExpertOutput::rank_scatter)), split_host_(split_host) {}
 Misses::~Misses() = default;
 
 void Misses::submit(std::span<const ResidentExpert> layer, std::span<const MissJob> jobs, uint32_t rows) {
@@ -175,7 +166,7 @@ void Misses::cancel() noexcept {
 MissStats Misses::compute(const uint16_t *input, float *output) {
   if (!pending_ || !input || !output) throw std::logic_error("invalid Nano miss service");
   auto work = std::move(pending_);
-  return work->run(cpu_, backing_, input, output, split_host_);
+  return work->run(*this, input, output);
 }
 
 Completion<MissStats> Misses::execute(const uint16_t *input, float *output) {
@@ -187,11 +178,10 @@ Completion<MissStats> Misses::execute(const uint16_t *input, float *output) {
     return Completion<MissStats>(ready.get_future());
   }
   if (!input || !output) throw std::invalid_argument("missing Nano host buffers");
-  return worker_.submit([work = std::move(pending_), &cpu = cpu_, &backing = backing_,
-                         input, output, split_host = split_host_]() mutable {
+  return worker_.submit([this, work = std::move(pending_), input, output]() mutable {
     // Join any outstanding prefetch before publishing a CPU exception to the caller.
     auto p = std::move(work);
-    return p->run(cpu, backing, input, output, split_host);
+    return p->run(*this, input, output);
   });
 }
 
