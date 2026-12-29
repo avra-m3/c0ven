@@ -5,10 +5,10 @@
 #include <vector>
 
 #include "api/model.h"
-#include "models/qwen4exp/groups.h"
+#include "models/shared/groups.h"
 #include "test_util.h"
 
-using namespace engine::qwen4exp;
+using namespace engine::shared;
 
 namespace {
 

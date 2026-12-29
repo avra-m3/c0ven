@@ -14,8 +14,6 @@
 #include "test_util.h"
 
 using namespace engine;
-using qwen4exp::Candidate;
-using qwen4exp::kNoToken;
 
 namespace {
 
@@ -76,7 +74,7 @@ int main(int argc, char **argv) {
   }
   EXPECT(prompts["agent-turn4"].size() >= MID + RUN, "reference prompt agent-turn4 not found");
   EXPECT(prompts["doc-32k"].size() >= DEEP + RUN, "reference prompt doc-32k not found");
-  qwen4exp::Options opt;
+  Options opt;
   opt.hugetlb_arena = true;
   opt.slots = S;
   opt.max_ctx = 16384;
@@ -95,7 +93,7 @@ int main(int argc, char **argv) {
     int32_t p1 = q[q.size() - 1], p2 = q[q.size() - 2];
     for (uint32_t i = 0; i < D; i++) {
       const int32_t tok = out.back()[0].token;
-      qwen4exp::StepIn r{s, (uint32_t)q.size() + i, tok, p1, p2};
+      StepIn r{s, (uint32_t)q.size() + i, tok, p1, p2};
       out.push_back(model.step(&r, 1)[0]);
       p2 = p1;
       p1 = tok;
@@ -143,7 +141,7 @@ int main(int argc, char **argv) {
   {
     // Slot 1: gpqa-2 with an image's block of 64 tokens (16 x 16 patches of fixed pseudo-random pixels) at index 24.
     // Slots 2 and 3: the deep prompts, cut where their run ends.
-    qwen4exp::Image im;
+    Image im;
     im.first = 24;
     im.grid_h = im.grid_w = 16;
     std::vector<uint8_t> pixels((size_t)im.grid_h * im.grid_w * 768);

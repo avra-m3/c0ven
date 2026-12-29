@@ -10,7 +10,7 @@
 int main() {
   const auto dir = std::filesystem::temp_directory_path() / ("qwen4_draft_config." + std::to_string(getpid()));
   std::filesystem::create_directories(dir);
-  using engine::qwen4::DraftVocab;
+  using engine::shared::DraftVocab;
   auto vocab = DraftVocab::read(dir, 100);
   EXPECT(vocab.slice(50, 50).offset == 50 && vocab.slice(50, 50).count == 50 && vocab.token(97) == 97,
          "absent vocabulary uses all rows");
@@ -71,7 +71,7 @@ int main() {
   } catch (const std::runtime_error &) {}
   write(16);
   const std::vector<uint32_t> layers{20, 24, 28, 32, 36};
-  EXPECT(config.attention_inputs == layers, "mixed inputs follow the configured target layers");
+  EXPECT(config.targets == layers, "mixed inputs follow the configured target layers");
   config.check_target_layers(40);
   try {
     config.check_target_layers(36);
@@ -95,7 +95,7 @@ int main() {
     file.seekp(1048576 - 1, std::ios::cur).put('\0');
   }
   try {
-    engine::qwen4::read_df_tensor(dir.string(), key, 256 * 2048);
+    engine::qwen_family::read_df_tensor(dir.string(), key, 256 * 2048);
     EXPECT(false, "accepted %s with shape [2048,256] instead of [256,2048]", key.c_str());
   } catch (const std::runtime_error &e) {
     const std::string error = e.what();

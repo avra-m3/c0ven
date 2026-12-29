@@ -214,8 +214,10 @@ when using the [shared movement and read lifetimes](adr/0137-expert-lifetimes.md
   ([`core/api/model.h`](../core/api/model.h)). [`engine::open_model`](../core/models/open.cpp) dispatches
   GGUF files by architecture and, for Qwen, embedding width. It recognizes indexed Nano weights by
   `params.json`. The Qwen safetensors adapter supplies a prepared GGUF.
-- `core/models/qwen4exp/model.cpp` loads each card's half of every layer and records the decode step as one regular
-  command list per card for each width (1, 2, 3, 4, 6, 8, 12 and 16 rows), once. The step's first command copies the step plan
+- The [Qwen runtime](adr/0138-qwen-runtime.md) [loads each card's weights](../core/models/shared/qwen-family/weights.cpp).
+  Each decoder's `model.cpp` records one regular command list per card and width (1, 2, 3, 4, 6, 8, 12 and 16 rows)
+  for each supported step variant. The [decode loop](../core/models/shared/qwen-family/decode.h) submits the list.
+  Its first command copies the step plan
   ([`shared/step.h`](../shared/step.h)) from host memory to the card, and the kernels read that copy, so the same list
   runs every step. The host computes the rows' embeddings and resets the step's events before it submits.
 - The cards exchange partial sums twice per layer. A one-row step goes through host memory; a window of two rows or
@@ -231,8 +233,9 @@ when using the [shared movement and read lifetimes](adr/0137-expert-lifetimes.md
 
 ## How a prompt chunk runs
 
-`core/models/qwen4exp/prompt.cpp` reads up to `prompt_chunk` (4,352 by default) tokens in one pass, as runs of
-consecutive tokens of up to four sequences (`Model::prompt_runs`):
+[Qwen prompt execution](../core/models/shared/qwen-family/prompt.cpp) reads up to `prompt_chunk`
+(4,352 by default) tokens in one pass, as runs of consecutive tokens of up to four sequences
+(`Runtime::prompt_runs`):
 
 - Each card records a list per chunk size (powers of two from 64, and `prompt_chunk`) for a single run at load, and
   one for several runs from 256 rows; a smaller list for several runs is recorded when first used. The kernels read

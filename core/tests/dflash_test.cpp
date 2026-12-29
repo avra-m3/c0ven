@@ -49,7 +49,7 @@ float bf16f(uint16_t h) {
 }
 
 std::vector<float> tensor(const std::string &dir, const std::string &name, size_t n) {
-  const std::vector<uint16_t> h = tested::read_df_tensor(dir, name, n);
+  const std::vector<uint16_t> h = qwen_family::read_df_tensor(dir, name, n);
   std::vector<float> v(n);
   for (size_t i = 0; i < n; i++) v[i] = bf16f(h[i]);
   return v;
@@ -219,7 +219,7 @@ std::vector<float> reference(const std::string &dir, const std::vector<std::vect
   return h;
 }
 
-bool same(const std::vector<tested::Candidate> &a, const std::vector<tested::Candidate> &b) {
+bool same(const std::vector<Candidate> &a, const std::vector<Candidate> &b) {
   if (a.size() != b.size()) return false;
   for (size_t i = 0; i < a.size(); i++)
     if (a[i].token != b[i].token || std::memcmp(&a[i].logit, &b[i].logit, 4) != 0) return false;
@@ -240,7 +240,7 @@ int main(int argc, char **argv) {
   const char *dd = std::getenv("FLASH_DFLASH_DIR");
 #endif
   const std::string dir = dd ? dd : "/models/dflash";
-  if (!tested::is_dflash_dir(dir)) return test::skip("no DFlash 2 files in " + dir);
+  if (!shared::is_dflash_dir(dir)) return test::skip("no DFlash 2 files in " + dir);
   const auto config = tested::read_df_config(dir);
   const auto &ds = config.shape;
   const int32_t mask = config.mask_token;
@@ -255,7 +255,7 @@ int main(int argc, char **argv) {
   }
   EXPECT(toks.size() >= 64, "no reference prompt of 64 tokens");
   for (size_t i = toks.size(); i <= N; i++) toks.push_back(toks[i % 64]);
-  tested::Options opt;
+  Options opt;
   opt.hugetlb_arena = true;
   opt.slots = 2;
   opt.max_ctx = std::max(4096u, N + B);
@@ -270,9 +270,9 @@ int main(int argc, char **argv) {
     model.reset_slot(s);
     model.df_start(s, 0);
     for (uint32_t i = 0; i < N; i += B) {
-      std::vector<tested::StepIn> rows;
+      std::vector<StepIn> rows;
       for (uint32_t k = i; k < i + B; k++)
-        rows.push_back({s, k, toks[k], k ? toks[k - 1] : tested::kNoToken, k > 1 ? toks[k - 2] : tested::kNoToken});
+        rows.push_back({s, k, toks[k], k ? toks[k - 1] : kNoToken, k > 1 ? toks[k - 2] : kNoToken});
       model.step(rows.data(), B);
       model.df_pass(rows.data(), B, nullptr, 0);
       for (uint32_t r = 0; s == 0 && r < B; r++) {
@@ -284,7 +284,7 @@ int main(int argc, char **argv) {
   }
 
   // A full block on slot 0 against the CPU.
-  tested::DfBlock blk{0, N, toks[N], B};
+  shared::DfBlock blk{0, N, toks[N], B};
   auto alone = model.df_pass(nullptr, 0, &blk, 1);
   EXPECT(alone.size() == 1 && alone[0].size() == B - 1, "one head row per mask token");
   auto hid = model.df_hidden();
@@ -312,9 +312,9 @@ int main(int argc, char **argv) {
   }
 
   // Two slots' blocks of 4 in one pass, against each alone.
-  tested::DfBlock b0{0, N, toks[N], 4}, b1{1, N, toks[N - 1], 4};
+  shared::DfBlock b0{0, N, toks[N], 4}, b1{1, N, toks[N - 1], 4};
   auto a0 = model.df_pass(nullptr, 0, &b0, 1), a1 = model.df_pass(nullptr, 0, &b1, 1);
-  tested::DfBlock both[2] = {b0, b1};
+  shared::DfBlock both[2] = {b0, b1};
   auto ab = model.df_pass(nullptr, 0, both, 2);
   uint32_t bad = 0;
   for (uint32_t k = 0; k < 3; k++) bad += !same(ab[0][k], a0[0][k]) + !same(ab[1][k], a1[0][k]);

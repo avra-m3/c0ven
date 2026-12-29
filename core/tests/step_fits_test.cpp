@@ -1,15 +1,15 @@
-// Level 1 (docs/TESTING.md): whether a step's rows fit the KV pool (models/qwen4exp/model.h, step_fits_ring, which
+// Level 1 (docs/TESTING.md): whether a step's rows fit the KV pool (models/shared/qwen-family/runtime.h, step_fits_ring, which
 // Model::step_fits asks at the ring's size now), on made-up rows and rings. No card.
 #include <cstdint>
 #include <cstdio>
 #include <vector>
 
-#include "models/qwen4exp/model.h"
+#include "models/shared/qwen-family/runtime.h"
 #include "step.h"
 #include "test_util.h"
 
 using engine::StepIn;
-using engine::qwen4exp::step_fits_ring;
+using engine::qwen_family::step_fits_ring;
 
 namespace {
 

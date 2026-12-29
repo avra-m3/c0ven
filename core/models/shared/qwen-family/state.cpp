@@ -7,19 +7,19 @@
 #include <stdexcept>
 #include <string>
 
-#include "model_impl.h"
+#include "models/shared/qwen-family/card.h"
 
 #include "models/shared/checkpoints.h"
 #include "models/shared/qwen-family/fixed_state.h"
 #include "models/shared/qwen-family/page_runs.h"
 
-namespace engine::QWEN_MODEL {
+namespace engine::qwen_family {
 
 using namespace detail;
 
-uint64_t Model::slot_state_bytes() { return qwen_family::fixed_state_bytes(cards_); }
+uint64_t Runtime::slot_state_bytes() { return qwen_family::fixed_state_bytes(cards_); }
 
-void Model::save_slot(uint32_t slot, uint8_t *dst) {
+void Runtime::save_slot(uint32_t slot, uint8_t *dst) {
   if (slot >= opt_.slots) throw std::runtime_error("slot out of range");
   wait_commit();
   if (host_pool_ && host_pool_->contains(dst)) {
@@ -30,7 +30,7 @@ void Model::save_slot(uint32_t slot, uint8_t *dst) {
   }
 }
 
-void Model::load_slot(uint32_t slot, const uint8_t *src) {
+void Runtime::load_slot(uint32_t slot, const uint8_t *src) {
   if (slot >= opt_.slots) throw std::runtime_error("slot out of range");
   wait_commit();
   if (host_pool_ && host_pool_->contains(src)) {
@@ -41,23 +41,23 @@ void Model::load_slot(uint32_t slot, const uint8_t *src) {
   }
 }
 
-void *Model::alloc_pinned(size_t bytes) { return rt_->alloc_host(bytes); }
-void Model::free_pinned(void *p) {
+void *Runtime::alloc_pinned(size_t bytes) { return rt_->alloc_host(bytes); }
+void Runtime::free_pinned(void *p) {
   if (host_pool_ && host_pool_->contains(p))
     throw std::logic_error("free_pinned called on a HostPool suballocation");
   rt_->free(p);
 }
 
-void Model::alloc_checkpoints(uint32_t count, uint64_t slot_bytes, std::vector<uint8_t *> &out) {
+void Runtime::alloc_checkpoints(uint32_t count, uint64_t slot_bytes, std::vector<uint8_t *> &out) {
   ckpt_slab_.allocate(*rt_, host_pool_.get(), opt_.checkpoint_huge_bytes, opt_.huge_fallback_bytes, info_, count,
                       slot_bytes, out, [&] { return qwen_family::max_fixed_state_region(cards_); });
 }
 
-void Model::free_checkpoints(std::vector<uint8_t *> &ptrs) {
+void Runtime::free_checkpoints(std::vector<uint8_t *> &ptrs) {
   ckpt_slab_.release(*rt_, host_pool_.get(), info_, ptrs);
 }
 
-void Model::set_pages(uint32_t slot, uint32_t first, const uint32_t *pages, uint32_t n) {
+void Runtime::set_pages(uint32_t slot, uint32_t first, const uint32_t *pages, uint32_t n) {
   if (n && !pages) throw std::invalid_argument("pages pointer is null");
   const shared::PageTableLayout layout{opt_.slots, npp_, kv_pages_, page_classes_};
   shared::validate_page_table_write(layout, slot, first, std::span(pages, n));
@@ -71,7 +71,7 @@ void Model::set_pages(uint32_t slot, uint32_t first, const uint32_t *pages, uint
   }
 }
 
-void Model::copy_cells(uint32_t from, uint32_t to, uint32_t cells) {
+void Runtime::copy_cells(uint32_t from, uint32_t to, uint32_t cells) {
   if (from >= kv_pages_ || to >= kv_pages_ || from % page_classes_ != to % page_classes_ || cells >= KV_PAGE_CELLS)
     throw std::runtime_error("copy between pages out of range");
   if (cells == 0 || from == to) return;
@@ -105,11 +105,11 @@ void Model::copy_cells(uint32_t from, uint32_t to, uint32_t cells) {
   }
 }
 
-void Model::kv_back(uint32_t pages) {
+void Runtime::kv_back(uint32_t pages) {
   if (share_ && pages > kv_want_) kv_need(pages, ring_want_);
 }
 
-uint64_t Model::kv_page_bytes() const {
+uint64_t Runtime::kv_page_bytes() const {
   uint64_t n = 0;
   for (auto &card : cards_)
     for (uint32_t l = card->l0; l < card->l1; l++)
@@ -118,7 +118,7 @@ uint64_t Model::kv_page_bytes() const {
   return n + (uint64_t)shape_.attn_layers() * (KV_PAGE_CELLS * shape_.idx_key_bytes() + shape_.idx_d * 4ull);
 }
 
-void Model::read_pages(const uint32_t *pages, uint32_t n, uint8_t *dst) {
+void Runtime::read_pages(const uint32_t *pages, uint32_t n, uint8_t *dst) {
   shared::validate_page_ids(pages, n, kv_pages_);
   if (n == 0) return;
   wait_commit();
@@ -145,7 +145,7 @@ void Model::read_pages(const uint32_t *pages, uint32_t n, uint8_t *dst) {
     if (queued[c]) cards_[c]->page_copy->synchronize();
 }
 
-void Model::write_pages(const uint32_t *pages, uint32_t n, const uint8_t *src) {
+void Runtime::write_pages(const uint32_t *pages, uint32_t n, const uint8_t *src) {
   shared::validate_page_ids(pages, n, kv_pages_);
   if (n == 0) return;
   wait_commit();
@@ -187,4 +187,4 @@ void Model::write_pages(const uint32_t *pages, uint32_t n, const uint8_t *src) {
     if (queued[c]) cards_[c]->page_copy->synchronize();
 }
 
-}  // namespace engine::QWEN_MODEL
+}  // namespace engine::qwen_family

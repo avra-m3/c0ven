@@ -98,14 +98,14 @@ ImageShape image_shape_of(const std::map<std::string, GgufValue> &meta) {
 }
 
 void Vision::load(const Options &opt, uint32_t chunk, uint32_t width, ImageShape &image, bool p2p,
-                  const char *module, const char *attention, ze::Runtime &rt,
+                  const std::string &module, ze::Runtime &rt,
                   std::span<const VisionBinding> bindings) {
   check_vision_input(chunk, width);
   if (bindings.empty() || bindings.size() > 2) throw std::runtime_error("vision needs one or two cards");
   const bool first = !vgguf_;
   p2p_ = p2p;
   module_ = module;
-  attention_ = attention;
+  attention_ = module + "_attn";
   cards_.clear();
   for (const auto &b : bindings) cards_.push_back(&b.card);
   if (first) vgguf_ = std::make_unique<GgufModel>(opt.vision_path);

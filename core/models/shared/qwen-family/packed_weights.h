@@ -6,7 +6,7 @@
 
 #include "load/gguf.h"
 
-namespace engine::qwen4 {
+namespace engine::qwen_family {
 
 inline void check_matrix(const GgufTensor &t, uint64_t cols, uint64_t rows) {
   if (t.shape.size() != 2 || t.shape[0] != cols || t.shape[1] != rows)
@@ -26,4 +26,4 @@ inline std::array<GgufTensor, 2> split_weights(const GgufTensor &t, uint64_t col
   return pair;
 }
 
-}  // namespace engine::qwen4
+}  // namespace engine::qwen_family

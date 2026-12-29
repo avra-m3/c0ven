@@ -8,7 +8,7 @@
 #include <vector>
 
 #include "api/model.h"
-#include "models/qwen4exp/model.h"
+#include "models/shared/qwen-family/runtime.h"
 #include "models/shared/mtp_drafter.h"
 #include "test_util.h"
 
@@ -22,11 +22,11 @@ int main() {
   // The tokens are the file's, found by their text; a file without video has no video token.
   std::map<std::string, engine::GgufValue> meta;
   meta["tokenizer.ggml.tokens"] = std::vector<std::string>{"a", "<|image_pad|>", "b", "<|video_pad|>"};
-  const ImageShape f = engine::qwen4exp::image_shape_of(meta);
+  const ImageShape f = engine::qwen_family::image_shape_of(meta);
   EXPECT(f.image_token == 1 && f.video_token == 3, "the file's image and video tokens");
   EXPECT(f.patch_bytes == 0, "the text model alone has no patch size");
   meta["tokenizer.ggml.tokens"] = std::vector<std::string>{"a", "<|image_pad|>"};
-  EXPECT(engine::qwen4exp::image_shape_of(meta).video_token == kNoToken, "no video token");
+  EXPECT(engine::qwen_family::image_shape_of(meta).video_token == kNoToken, "no video token");
 
   // Flash-Next's file: <|image_pad|> 248,056 and <|video_pad|> 248,057.
   const ImageShape q{248056, 248057, 768, 2};

@@ -1,4 +1,4 @@
-// The DFlash 2 drafter's kernels (core/models/qwen4exp/dflash.cpp): the main model's features, the norms, the
+// The DFlash 2 drafter's kernels (core/models/shared/qwen-family/dflash.cpp): the main model's features, the norms, the
 // block's convolutions, attention over a slot's ring and the MLP's gate. Rows follow a DraftPlan; grids are recorded
 // for a width and return past plan->nrows. Each card holds nq query heads and nkv KV heads (docs/DESIGN.md, section 5).
 #include "builtins.h"

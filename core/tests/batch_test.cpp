@@ -30,7 +30,7 @@ std::vector<int32_t> ints_after(const std::string &line, const std::string &key)
   return v;
 }
 
-bool same(const std::vector<qwen4exp::Candidate> &a, const std::vector<qwen4exp::Candidate> &b) {
+bool same(const std::vector<Candidate> &a, const std::vector<Candidate> &b) {
   if (a.size() != b.size()) return false;
   for (size_t i = 0; i < a.size(); i++)
     if (a[i].token != b[i].token || std::memcmp(&a[i].logit, &b[i].logit, 4) != 0) return false;
@@ -55,7 +55,7 @@ int main(int argc, char **argv) {
     }
   }
   EXPECT(seqs.size() == S, "fewer than %u reference prompts of %u tokens", S, N);
-  qwen4exp::Options opt;
+  Options opt;
   opt.hugetlb_arena = true;
   opt.slots = S;
   opt.max_ctx = 1024;
@@ -63,10 +63,10 @@ int main(int argc, char **argv) {
   qwen4exp::Model model(path, opt);
   auto row = [&](uint32_t s, uint32_t i) {
     const auto &q = seqs[s];
-    return qwen4exp::StepIn{s, i, q[i], i ? q[i - 1] : qwen4exp::kNoToken, i > 1 ? q[i - 2] : qwen4exp::kNoToken};
+    return StepIn{s, i, q[i], i ? q[i - 1] : kNoToken, i > 1 ? q[i - 2] : kNoToken};
   };
   // Alone.
-  std::vector<std::vector<std::vector<qwen4exp::Candidate>>> alone(S);
+  std::vector<std::vector<std::vector<Candidate>>> alone(S);
   for (uint32_t s = 0; s < S; s++) {
     model.reset_slot(s);
     for (uint32_t i = 0; i < N; i++) {
@@ -90,7 +90,7 @@ int main(int argc, char **argv) {
     for (uint32_t s = 0; s < width; s++) model.reset_slot(s);
     uint32_t bad = 0;
     for (uint32_t i = 0; i < N; i++) {
-      std::vector<qwen4exp::StepIn> rows;
+      std::vector<StepIn> rows;
       for (uint32_t s = 0; s < width; s++) rows.push_back(row(s, i));
       auto out = model.step(rows.data(), width);
       for (uint32_t s = 0; s < width; s++) bad += !same(out[s], alone[s][i]);
@@ -103,7 +103,7 @@ int main(int argc, char **argv) {
     model.reset_slot(3);
     uint32_t bad = 0;
     for (uint32_t i = 0; i < N; i += 4) {
-      std::vector<qwen4exp::StepIn> rows;
+      std::vector<StepIn> rows;
       for (uint32_t k = 0; k < 4; k++) rows.push_back(row(3, i + k));
       auto out = model.step(rows.data(), 4);
       for (uint32_t k = 0; k < 4; k++) bad += !same(out[k], alone[3][i + k]);
@@ -119,7 +119,7 @@ int main(int argc, char **argv) {
     uint32_t bad = 0, windows = 0, drafts = 0;
     for (uint32_t i = 0; i < N;) {
       uint32_t w = std::min<uint32_t>(4, N - i);
-      std::vector<qwen4exp::StepIn> rows;
+      std::vector<StepIn> rows;
       uint32_t accept = w;  // rows committed: up to the first wrong draft
       for (uint32_t k = 0; k < w; k++) {
         auto r = row(5, i + k);
@@ -146,7 +146,7 @@ int main(int argc, char **argv) {
     for (uint32_t s : seq) model.reset_slot(s);
     uint32_t at[3] = {0, 0, 0}, bad = 0, windows = 0, drafts = 0, committed = 0;
     while (at[0] < N || at[1] < N || at[2] < N) {
-      std::vector<qwen4exp::StepIn> rows;
+      std::vector<StepIn> rows;
       std::vector<CommitRun> runs;
       for (uint32_t k = 0; k < 3; k++) {
         const uint32_t s = seq[k], w = std::min(len[k], N - std::min(at[k], N));

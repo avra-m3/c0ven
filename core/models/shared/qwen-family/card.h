@@ -6,8 +6,7 @@
 #include <string>
 
 #include "ggml.h"
-#include "models/qwen4/layout.h"
-#include "models/qwen4/model.h"
+#include "models/shared/qwen-family/runtime.h"
 #include "models/shared/dflash_runtime.h"
 #include "models/shared/kernel_layout.h"
 #include "models/shared/quant_ops.h"
@@ -16,7 +15,7 @@
 #include "quant.h"
 #include "step/width.h"
 
-namespace engine::qwen4 {
+namespace engine::qwen_family {
 
 namespace detail {
 
@@ -39,7 +38,7 @@ inline constexpr uint32_t kIdxXmxRows = Q_IDX_XMX_ROWS, kIdxXmxSg = Q_IDX_XMX_SG
 // The streamed pool (kvs_claim): the logical pages a claim takes past each row's, so the steps that open them need
 // no claim; the pages a row's claim takes at most; and the size of a step's miss list.
 inline constexpr uint32_t kKvsAhead = 32;
-inline uint32_t kvs_row_claims(const Shape &s) { return s.idx_blocks() + 1 + kKvsAhead; }
+inline uint32_t kvs_row_claims(const Shape &s) { return s.idx_capacity() + 1 + kKvsAhead; }
 inline uint32_t kvs_max_miss(const Shape &s) { return STEP_MAX_ROWS * kvs_row_claims(s); }
 // Each combination of KV claim, head and tiled DeltaNet dispatch has its own range of list widths.
 inline uint32_t step_list_key(uint32_t width, bool kvs, bool head, bool tiled_gdn = false) {
@@ -71,12 +70,12 @@ using model_ops::write_down;
 }  // namespace detail
 
 // One layer's weights and state on one card.
-struct Model::Layer : qwen_family::ExpertCache {
+struct Runtime::Layer : qwen_family::ExpertCache {
   bool attn = false;
   uint32_t idx = 0;  // index among the layers of its kind
   // Hyper-connections, whole on every card: [0] before the mixer, [1] before the MoE.
   float *hc_norm[2] = {};
-  uint16_t *hc_down[2] = {}, *hc_up[2] = {}, *hc_inj[2] = {};
+  uint16_t *hc_down[2] = {}, *hc_up[2] = {};
   // Gated DeltaNet, this card's heads.
   Mat qkv, z, out;
   uint16_t *ab = nullptr;  // alpha rows then beta rows
@@ -104,7 +103,7 @@ struct Model::Layer : qwen_family::ExpertCache {
 };
 
 // The draft (MTP) layer on one card (mtp.cpp).
-struct Model::MtpCard {
+struct Runtime::MtpCard {
   // The input: the embedding's and the residual's norms and projections.
   float *ge = nullptr, *gh = nullptr;
   uint16_t *fc_e = nullptr, *fc_h = nullptr;
@@ -135,14 +134,14 @@ struct Model::MtpCard {
 
 // The DFlash 2 drafter on one card (dflash.cpp): BF16 weights, this card's query and KV heads and MLP rows; fc, the
 // norms and the convolutions whole.
-struct Model::DfCard : shared::DflashCardBuffers {
+struct Runtime::DfCard : shared::DflashCardBuffers {
   std::map<uint32_t, std::unique_ptr<ze::List>> ctx_lists;          // per width
   std::map<shared::DflashBlockKey, std::unique_ptr<ze::List>> block_lists;  // per (width, head width)
   std::map<shared::DflashBlockKey, uint64_t *> trace;               // the block lists' kernel times
   shared::DflashBlockKey last{};                                    // the last block pass's key
 };
 
-struct Model::Card {
+struct Runtime::Card {
   uint32_t dev = 0;         // physical card index 0 .. ncards_ - 1
   uint32_t g = 0;           // group index 0 .. ngroups - 1
   uint32_t c = 0, C = 1;    // rank within group (0 .. C - 1) and group width (1 or 2)
@@ -200,7 +199,7 @@ struct Model::Card {
 };
 
 // The prompt path's buffers on one card (prompt.cpp). Rows are tokens, up to the largest chunk.
-struct Model::PromptCard {
+struct Runtime::PromptCard {
   float *R = nullptr, *inj[2] = {}, *lr = nullptr, *ab = nullptr, *gb = nullptr;
   uint16_t *lrb = nullptr, *x16 = nullptr, *xb = nullptr, *o16 = nullptr;
   // The hyper-connection mix, the experts and the PLE module use one region in turn.
@@ -209,6 +208,10 @@ struct Model::PromptCard {
   float *rr = nullptr;  // the streams' 1 / rms, per row
   // So do DeltaNet and attention.
   float *m = nullptr, *z = nullptr, *u = nullptr, *raw = nullptr;
+  uint16_t *u16 = nullptr, *z16 = nullptr, *raw16 = nullptr;
+  uint16_t *gdn_wu = nullptr, *gdn_kt = nullptr;
+  float *gdn_gam = nullptr;
+  uint16_t *df_taps = nullptr;
   float *Q = nullptr, *K = nullptr, *V = nullptr, *iq = nullptr, *scores = nullptr, *bscores = nullptr;
   uint32_t *blocks = nullptr, *cells = nullptr, *ncells = nullptr;
   uint32_t *cand = nullptr, *cand_peer = nullptr;  // the indexer's candidates: this card's, and the other card's
@@ -259,4 +262,4 @@ struct Model::PromptCard {
 
 using shared::trace_rows;
 
-}  // namespace engine::qwen4
+}  // namespace engine::qwen_family

@@ -1,14 +1,14 @@
 // The model's recorded steps use a ring of resident KV pages.
 #include <algorithm>
 
-#include "model_impl.h"
+#include "models/shared/qwen-family/card.h"
 #include "models/shared/kv_stream.h"
 
-namespace engine::QWEN_MODEL {
+namespace engine::qwen_family {
 
 using namespace detail;
 
-void Model::init_kv_host(bool first) {
+void Runtime::init_kv_host(bool first) {
   if (!kv_res_) return;
   if (first) {
     uint64_t total_kv_bytes = 0;
@@ -89,7 +89,7 @@ void Model::init_kv_host(bool first) {
   }
 }
 
-void Model::flush_dec_kv(uint32_t dev, uint32_t l, const StepIn *rows, uint32_t n) {
+void Runtime::flush_dec_kv(uint32_t dev, uint32_t l, const StepIn *rows, uint32_t n) {
   Card &card = *cards_[dev];
   Layer &L = card.layers[l];
   const uint64_t row_bytes = (uint64_t)card.nkv * shape_.kv_head_bytes();
@@ -104,7 +104,7 @@ void Model::flush_dec_kv(uint32_t dev, uint32_t l, const StepIn *rows, uint32_t 
 
 // The ring's size on the cards (kst[4]) set to R: shrinking, kvs_trim frees the slots from R up first, and the steps
 // claim again (kvs_to_). Between steps.
-void Model::ring_resize(uint32_t R) {
+void Runtime::ring_resize(uint32_t R) {
   if (!kv_res_ || R == ring_level_) return;
   for (auto &card : cards_) {
     for (uint32_t l = card->l0; l < card->l1; l++) {
@@ -118,7 +118,7 @@ void Model::ring_resize(uint32_t R) {
   ring_level_ = R;
 }
 
-void Model::kvs_drop(uint32_t slot, uint32_t pages) {
+void Runtime::kvs_drop(uint32_t slot, uint32_t pages) {
   if (!kv_res_ || slot >= opt_.slots || pages == 0) return;
   wait_commit();
   for (auto &card : cards_) {
@@ -133,4 +133,4 @@ void Model::kvs_drop(uint32_t slot, uint32_t pages) {
   std::fill(kvs_to_.begin(), kvs_to_.end(), 0);  // the table may name another slot's pages past the slot's own
 }
 
-}  // namespace engine::QWEN_MODEL
+}  // namespace engine::qwen_family

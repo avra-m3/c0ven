@@ -9,21 +9,21 @@
 #include <utility>
 
 #include "load/runs.h"
-#include "model_impl.h"
+#include "models/shared/qwen-family/card.h"
 #include "models/shared/expert_movement.h"
 #include "models/shared/expert_transfer.h"
 
-namespace engine::QWEN_MODEL {
+namespace engine::qwen_family {
 
 using namespace detail;
 
-void Model::note_routing(uint32_t layer, const int32_t *ids, uint32_t n, float weight) {
+void Runtime::note_routing(uint32_t layer, const int32_t *ids, uint32_t n, float weight) {
   shared::note_routing_ids(use_, banks_->range(layer), ids, n, weight);
 }
 
 // The prompt path's counts of the last chunk (P.prof, kept when swaps are on) into the decayed counts when add, then
 // zeroed.
-void Model::note_prompt_routing(bool add) {
+void Runtime::note_prompt_routing(bool add) {
   std::vector<uint32_t> v(add ? banks_->experts() : 0, 0);
   const uint32_t z = 0;
   bool any = false;
@@ -48,7 +48,7 @@ void Model::note_prompt_routing(bool add) {
 // builds the incoming experts' halves from the arena and reads the outgoing ones from the file into spare pieces.
 // With Options::share_kv the round first moves memory between the KV pool and the cache (kv_share.cpp): while the KV
 // needs memory or the cache can refill, that is the round's choice instead of swaps, made on the engine thread.
-uint32_t Model::swap_round(uint32_t max_swaps, bool decay) {
+uint32_t Runtime::swap_round(uint32_t max_swaps, bool decay) {
   if (!share_) {
     bool any = false;
     for (const auto &hl : host_layers_)
@@ -95,7 +95,7 @@ uint32_t Model::swap_round(uint32_t max_swaps, bool decay) {
 // In each layer, the uncached experts used most against the cached ones used least, while a newcomer's count is
 // clearly higher; then the round's best max_swaps by margin, each with a spare piece for its outgoing expert. On the
 // swap thread: the engine thread changes the maps and the spares only after joining it.
-void Model::choose_swaps(const std::vector<float> &use, uint32_t max_swaps) {
+void Runtime::choose_swaps(const std::vector<float> &use, uint32_t max_swaps) {
   constexpr shared::SwapPolicy kSwapPolicy{};
   std::vector<shared::LayerSlots> state(shape_.layers);
   std::vector<shared::ExpertTier> tiers;
@@ -112,14 +112,14 @@ void Model::choose_swaps(const std::vector<float> &use, uint32_t max_swaps) {
   }
 }
 
-void Model::join_round() {
+void Runtime::join_round() {
   const bool submitted = movement_.has_swap();
   movement_.join_swap([this] { discard_round(); });
   // A failed allocation can leave choices without a worker to fill their pieces.
   if (!submitted && (!swap_next_.empty() || !evict_next_.empty())) discard_round();
 }
 
-void Model::discard_round() {
+void Runtime::discard_round() {
   for (const SwapPlan &w : swap_next_) {
     const HostLayer &hl = *host_layers_[w.l];
     if (w.piece) spares_[cold_ ? 0 : align256(2 * hl.gate_bytes + hl.down_bytes)].push_back(w.piece);
@@ -130,7 +130,7 @@ void Model::discard_round() {
   retired_.clear();
 }
 
-void Model::upload_maps(uint32_t l) {
+void Runtime::upload_maps(uint32_t l) {
   const auto &map = host_layers_[l]->pending;
   const auto g = layer_group_[l];
   const size_t bytes = map.slot_of.size() * sizeof(int32_t);
@@ -144,7 +144,7 @@ void Model::upload_maps(uint32_t l) {
 
 // The last round's choice: its halves are in swap_buf_, its outgoing experts in their pieces, its victims in theirs.
 // After joining the swap thread.
-uint32_t Model::apply_round() {
+uint32_t Runtime::apply_round() {
   settle_moves();
   const auto t0 = std::chrono::steady_clock::now();
   uint64_t slot_max = 0;
@@ -152,7 +152,6 @@ uint32_t Model::apply_round() {
     for (uint32_t l = card->l0; l < card->l1; l++) slot_max = std::max(slot_max, card->layers[l].slot_bytes);
   const uint32_t max_w = page_classes_;
   const uint32_t applied = (uint32_t)swap_next_.size();
-  uint32_t swapped = 0;
   if (applied) {
     // A refill's slot past the cache's blocks: the blocks it needs, from the spare ones (plan_refills counted them).
     std::vector<int32_t> top(shape_.layers, -1);
@@ -185,12 +184,10 @@ uint32_t Model::apply_round() {
       }
       for (const SwapPlan &w : swap_next_) {
         if (!changed[w.l]) host_layers_[w.l]->prepare();
-        if (w.out == kNoExpert) {
+        if (w.out == kNoExpert)
           refills.push_back(&w);
-        } else {
+        else
           swap_maps(w);
-          swapped++;
-        }
         changed[w.l] = true;
       }
       // Refills from the highest staging position down, so each one's place takes an expert that stays uncached.
@@ -225,7 +222,6 @@ uint32_t Model::apply_round() {
     if (!refills.empty()) log_share("refilled the cache", t0);
   }
   swap_next_.clear();
-  swaps_ += swapped;
   if (!evict_next_.empty()) apply_evict(std::chrono::steady_clock::now(), true);
   install_copies();
   return applied;
@@ -233,7 +229,7 @@ uint32_t Model::apply_round() {
 
 // Behind the next steps: with max_swaps, the choice of swaps from the counts use; the outgoing experts into their
 // pieces, the incoming experts' halves, and the victims of a planned eviction into their pieces.
-void Model::start_round(std::vector<float> use, uint32_t max_swaps) {
+void Runtime::start_round(std::vector<float> use, uint32_t max_swaps) {
   if (swap_next_.empty() && evict_next_.empty() && max_swaps == 0) return;
   uint64_t slot_max = 0;
   for (const auto &card : cards_)
@@ -327,7 +323,7 @@ void Model::start_round(std::vector<float> use, uint32_t max_swaps) {
   retired_.clear();
 }
 
-void Model::fill_piece(uint32_t l, uint32_t e, uint8_t *piece) {
+void Runtime::fill_piece(uint32_t l, uint32_t e, uint8_t *piece) {
   if (!piece) return;  // immutable checkpoint: a demotion to disk needs no copy
   if (cold_) {
     const HostLayer &hl = *host_layers_[l];
@@ -346,7 +342,7 @@ void Model::fill_piece(uint32_t l, uint32_t e, uint8_t *piece) {
   write_down(piece + 2 * eg, d.data + e * ed, shape_.embd, d.row_bytes(), host_layers_[l]->down_parts);
 }
 
-void Model::release_expert(uint32_t l, uint32_t e) {
+void Runtime::release_expert(uint32_t l, uint32_t e) {
   if (cold_) return;
   const GgufTensor &g = gguf_.tensor(blk(l, "ffn_gate_exps.weight")), &u = gguf_.tensor(blk(l, "ffn_up_exps.weight")),
                    &d = gguf_.tensor(blk(l, "ffn_down_exps.weight"));
@@ -358,7 +354,7 @@ void Model::release_expert(uint32_t l, uint32_t e) {
 
 // The last round's moves done: each outgoing expert read from the arena piece its incoming one left, and the pieces
 // the swap thread filled spare again. After joining the swap thread, which takes spare pieces.
-void Model::settle_moves() {
+void Runtime::settle_moves() {
   movement_.join_move();
   for (const SwapMove &m : moves_) {
     HostLayer &hl = *host_layers_[m.l];
@@ -369,7 +365,7 @@ void Model::settle_moves() {
 }
 
 // A spare arena piece of `need` bytes: one an incoming expert left, or a new one.
-uint8_t *Model::spare_piece(uint64_t need) {
+uint8_t *Runtime::spare_piece(uint64_t need) {
   auto &v = spares_[cold_ ? 0 : need];
   if (!v.empty()) {
     uint8_t *p = v.back();
@@ -381,7 +377,7 @@ uint8_t *Model::spare_piece(uint64_t need) {
 
 // The host's maps after a swap: in takes out's cache slot; out takes in's arena piece and staging slot, and its
 // weights are read from the piece the swap thread filled until the move is settled (settle_moves).
-void Model::swap_maps(const SwapPlan &w) {
+void Runtime::swap_maps(const SwapPlan &w) {
   HostLayer &hl = *host_layers_[w.l];
   auto &map = hl.pending;
   if (w.host_only) {
@@ -411,4 +407,4 @@ void Model::swap_maps(const SwapPlan &w) {
   map.slot_of[w.out] = -1;
 }
 
-}  // namespace engine::QWEN_MODEL
+}  // namespace engine::qwen_family

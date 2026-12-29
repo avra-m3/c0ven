@@ -56,8 +56,8 @@ struct VisionBinding {
 class Vision {
  public:
   // Bind in group order on load and wake. The model owns each card until sleep.
-  void load(const Options &opt, uint32_t chunk, uint32_t width, ImageShape &image, bool p2p, const char *module,
-            const char *attention, ze::Runtime &rt, std::span<const VisionBinding> bindings);
+  void load(const Options &opt, uint32_t chunk, uint32_t width, ImageShape &image, bool p2p,
+            const std::string &module, ze::Runtime &rt, std::span<const VisionBinding> bindings);
   void pack(ze::Runtime &rt, HostPool &host, const Options &opt, uint64_t slot_bytes);
   void unbind() {
     cards_.clear();

@@ -7,7 +7,7 @@
 
 #include "models/qwen4/kernel_sizes.h"
 #include "models/qwen4/layout.h"
-#include "models/qwen4/packed_weights.h"
+#include "models/shared/qwen-family/packed_weights.h"
 #include "models/qwen4/shape.h"
 #include "models/shared/qwen-family/banks.h"
 #include "test_util.h"
@@ -258,12 +258,12 @@ int main() {
     std::array<uint8_t, 5 * Q8_BLOCK> data{};
     data[3 * Q8_BLOCK] = 37;
     GgufTensor t{"pair", QT_Q8_0, {32, 5}, 1, 4096, data.size(), data.data()};
-    const auto [a, b] = engine::qwen4::split_weights(t, 32, 3, 2);
+    const auto [a, b] = engine::qwen_family::split_weights(t, 32, 3, 2);
     EXPECT(a.rows() == 3 && a.offset == t.offset && a.bytes == 3 * Q8_BLOCK, "first projection");
     EXPECT(b.rows() == 2 && b.bytes == 2 * Q8_BLOCK && b.offset == t.offset + a.bytes && *b.data == 37,
            "second projection starts after the first one's quantised rows");
     try {
-      engine::qwen4::split_weights(t, 32, 1, 2);
+      engine::qwen_family::split_weights(t, 32, 1, 2);
       EXPECT(false, "incomplete row count accepted");
     } catch (const std::runtime_error &) {}
   }
