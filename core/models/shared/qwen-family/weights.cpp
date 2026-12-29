@@ -443,7 +443,7 @@ void Runtime::load_experts(bool first) {
   }
 
   if (first && !opt_.host_experts.empty()) {
-    cold_ = qwen_family::disk_tier(gguf_, opt_.host_experts, host_layers_, ncards_);
+    cold_ = qwen_family::disk_tier(gguf_, opt_.host_experts, host_layers_, ncards_, info_.loader_threads);
     // A disk error can then release every waiting list without relying on a GPU polling timeout.
     host_poll_ = false;
   }

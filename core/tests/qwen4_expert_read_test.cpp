@@ -115,6 +115,15 @@ void cold_experts() {
   }
   layer.matrices = spans;
   EXPECT(leases.get(layer, 2).down[0] == 193, "the next layer could not reuse the ring");
+  leases.retire();
+  layer.weights[1] = layer.view(data.data());
+  leases.append(layer, 2, 0, 0.25f);
+  leases.append(layer, 1, 0, 0.75f);
+  leases.append(layer, 2, 1, 1);
+  const auto &jobs = leases.resolve(layer);
+  EXPECT(jobs.size() == 3 && jobs[0].w == 0.25f && jobs[1].w == 0.75f && jobs[2].tok == 1, "reordered CPU jobs");
+  EXPECT(jobs[1].expert == layer.weights[1] && jobs[0].expert == jobs[2].expert &&
+             jobs[2].expert.row_major_down && jobs[2].expert.down[0] == 193, "changed a job's planes");
 }
 
 }  // namespace

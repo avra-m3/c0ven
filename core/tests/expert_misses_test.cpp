@@ -37,6 +37,35 @@ void synchronous(DiskBacking &disk) {
   EXPECT(owner.acquire(1, parts).part(0).front() == 1, "stale bank lease");
 }
 
+void gather(DiskBacking &disk) {
+  MissLeases owner(&disk);
+  using Request = MissLeases::Request;
+  const Request rows[] = {{3, 7}, {1, 2}, {3, 4}};
+  const Request bad[] = {{1, 0}, {4096, 1}};
+  auto unused = [](auto, auto &) { EXPECT(false, "published an incomplete bank"); };
+  try {
+    owner.gather(bad, parts, unused);
+    EXPECT(false, "missing read error");
+  } catch (const std::runtime_error &) {
+  }
+  size_t issued = 0, bound = 0;
+  const auto resolve = [&](uint32_t id) {
+    EXPECT(issued < 2 && id == rows[issued].id, "duplicate or reordered expert");
+    ++issued;
+    return parts(id);
+  };
+  const uint8_t *first = nullptr;
+  owner.gather(rows, resolve, [&](size_t row, const auto &lease) {
+    const auto p = lease.part(0).data();
+    EXPECT(row == rows[bound].index && *p == rows[bound].id, "changed row binding");
+    if (bound == 0) first = p;
+    if (bound == 2) EXPECT(first == p, "duplicate ID borrowed a second slot");
+    ++bound;
+  });
+  EXPECT(issued == 2 && bound == 3 && *first == 3, "lost a borrowed plane");
+  owner.retire();
+}
+
 void grouped(DiskBacking &disk) {
   constexpr uint32_t ids[] = {3, 5, 1, 2, 0};
   auto idle = [&] {
@@ -86,6 +115,7 @@ void grouped(DiskBacking &disk) {
 
 int main() {
   MissLeases hits(nullptr);
+  hits.gather({}, parts, [](auto, auto &) { EXPECT(false, "bound an empty job"); });
   hits.prefetch({}, parts);
   hits.consume(parts, [](auto, auto &, double) { EXPECT(false, "empty work"); });
   char path[] = "miss-leases.XXXXXX";
@@ -102,6 +132,7 @@ int main() {
     grouped(one);
     DiskBacking four(reader, 4, 4096);
     grouped(four);
+    gather(four);
   } catch (const std::runtime_error &e) {
     unlink(path);
     if (std::string(e.what()).find("with O_DIRECT") != std::string::npos) return test::skip(e.what());
