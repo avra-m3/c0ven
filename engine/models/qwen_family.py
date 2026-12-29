@@ -278,7 +278,6 @@ def model_memory(
     kv_tail_claims: int = 2,
     card_vram: Sequence[int] = (),
     widths: Sequence[int] = (),
-    replicate_ple_history: bool = False,
     dflash_attention_input: bool = False,
     mtp_expert_bytes: tuple[int, int] | None = None,
 ) -> ModelMemory:
@@ -287,7 +286,6 @@ def model_memory(
     drafter (empty for none); `split_of` returns each tensor's placement. `working` maps group width (1 or 2) to
     fixed working bytes per card at `working_experts` rows per router, excluding the reserve.
     Each verifier row needs `kv_tail_claims` pages beyond its indexer selection and read-ahead.
-    With `replicate_ple_history`, each card reserves and checkpoints a full PLE history.
     With dflash_attention_input, the drafter taps the mixer after each configured target layer.
     Raise ValueError for an unsupported card count or incompatible router."""
     if not 1 <= cards <= MAX_CARDS:
@@ -390,8 +388,10 @@ def model_memory(
         return ring + scratch
 
     # Each rank holding layer 1 keeps the full history, even when the group splits its weights.
-    ple_copies = cards if replicate_ple_history else sum(g.w for g in groups if g.l0 <= 1 < g.l1)
-    checkpoint_bytes = kinds.count(LayerKind.DELTANET) * gdn_state + ple_copies * ple_state
+    def history(grp: Group) -> int:
+        return ple_state if grp.l0 <= 1 < grp.l1 else 0
+
+    checkpoint_bytes = kinds.count(LayerKind.DELTANET) * gdn_state + sum(g.w * history(g) for g in groups)
 
     def staged(layer: int, w: int) -> int:
         # Prompt staging aligns gate, up and down separately on every rank.
@@ -436,9 +436,7 @@ def model_memory(
 
     def fixed_state(grp: Group) -> int:
         state = kinds[grp.l0 : grp.l1].count(LayerKind.DELTANET) * gdn_state // grp.w
-        if replicate_ple_history or grp.l0 <= 1 < grp.l1:
-            state += ple_state
-        return state + (draft_ring if grp is last else 0)
+        return state + history(grp) + (draft_ring if grp is last else 0)
 
     states = [fixed_state(grp) for grp in groups]
 

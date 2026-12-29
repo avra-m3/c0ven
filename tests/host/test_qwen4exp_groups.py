@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from itertools import pairwise
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -14,8 +15,7 @@ from engine.api.mock import MockEngine
 from engine.memory_plan import GIB, plan, working_file
 from engine.models import qwen_family
 from engine.models.qwen4exp.groups import default_group_widths, page_classes_of, parse_group_widths, plan_groups
-from engine.models.qwen4exp.memory import WORKING_BY_CARDS, model_memory, ple_history_bytes
-from engine.models.qwen4exp.split import split_of
+from engine.models.qwen4exp.memory import model_memory, ple_history_bytes
 from engine.models.qwen4exp.tensors import from_tsv
 from engine.scheduler import Scheduler
 from tests.helpers import plan_options
@@ -160,17 +160,14 @@ def test_checkpoint_history_counts_the_ranks_holding_layer_one() -> None:
     assert plan(model_memory(TABLE, cards=2), opts).host_page_budget().checkpoints == 452 * page
 
 
-def test_grouped_model_memory_replicates_ple_history_across_groups() -> None:
-    single_ple = qwen_family.model_memory(TABLE, 2, {}, split_of, WORKING_BY_CARDS, widths=(1, 1))
-    replicated_ple = qwen_family.model_memory(
-        TABLE, 2, {}, split_of, WORKING_BY_CARDS, widths=(1, 1), replicate_ple_history=True
-    )
+def test_only_the_group_holding_layer_one_reserves_history() -> None:
+    memory = model_memory(TABLE, 2, {}, widths=(1, 1))
+    with patch.object(qwen_family, "ple_history_bytes", return_value=0):
+        without = model_memory(TABLE, 2, {}, widths=(1, 1))
     ple = ple_history_bytes(TABLE)
-    assert replicated_ple.checkpoint_bytes - single_ple.checkpoint_bytes == ple
+    assert memory.checkpoint_bytes == without.checkpoint_bytes + ple
+    assert memory.card_reserve_of is not None
+    assert without.card_reserve_of is not None
     opts = plan_options(cards=2, context=4096)
-    assert single_ple.card_reserve_of is not None
-    assert replicated_ple.card_reserve_of is not None
-    r_single = single_ple.card_reserve_of(opts)
-    r_rep = replicated_ple.card_reserve_of(opts)
-    assert r_rep[0] == r_single[0]
-    assert r_rep[1] - r_single[1] == ple
+    first, second = without.card_reserve_of(opts)
+    assert memory.card_reserve_of(opts) == (first + ple, second)
