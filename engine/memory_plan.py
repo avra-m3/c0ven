@@ -494,11 +494,11 @@ class MemoryPlan:
     @property
     def ranks(self) -> tuple[Rank, ...]:
         """Local tensor widths in device order; empty for the default split."""
-        return self.widths if isinstance(self, _SplitPlan) else ()
+        return self.widths if isinstance(self, SplitPlan) else ()
 
     def bank_span(self, card: int) -> tuple[int, int]:
         """Half-open expert bank range on a card of a selected target, in routing order."""
-        if isinstance(self, _SplitPlan) and self.spans:
+        if isinstance(self, SplitPlan) and self.spans:
             return self.spans[card]
         return 0, self.layers
 
@@ -726,7 +726,11 @@ class MemoryPlan:
 
 
 @dataclass(frozen=True, slots=True)
-class _SplitPlan(MemoryPlan):
+class SplitPlan(MemoryPlan):
+    """A selected placement with rank widths and optional per-device [first, end) routing-bank spans.
+    An empty tuple selects the equal widths or the single layer group, respectively.
+    """
+
     widths: tuple[Rank, ...] = ()
     spans: tuple[tuple[int, int], ...] = ()
 
@@ -801,7 +805,9 @@ def choose_split(
 
     def balanced() -> MemoryPlan:
         base = options.placed(equal=True)
-        return measure(resize(base), base)
+        even = measure(resize(base), base)
+        # Equal cuts are a planner choice, not a change to the requested policy.
+        return replace(even, options=even.options.placed(equal=options.equal))
 
     try:
         candidate = measure(memory, options)
@@ -1264,7 +1270,7 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
     if o.devices and len(m.groups) > 1:
         owners = {d: span for group, span in _groups(m) for d in group}
         spans = tuple(owners[d] for d in range(m.cards))
-    make = partial(_SplitPlan, widths=m.ranks, spans=spans) if m.ranks or spans else MemoryPlan
+    make = partial(SplitPlan, widths=m.ranks, spans=spans) if m.ranks or spans else MemoryPlan
     result = make(
         options=o,
         cards=m.cards,
