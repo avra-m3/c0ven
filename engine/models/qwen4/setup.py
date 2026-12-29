@@ -17,7 +17,7 @@ from engine.models.qwen_family import (
     read_draft_shapes,
     vision_file,
 )
-from engine.models.qwen_vision import plan_with_vision
+from engine.models.qwen_vision import planner_with_vision
 from engine.models.shared.dflash import DraftKind, dflash_hidden_size, require_dflash_or_mtp
 from engine.scheduler import CheckpointRule
 
@@ -76,12 +76,13 @@ def open_config(
             max_slots=MAX_STEP_SLOTS,
         )
 
-    mp = plan_with_vision(size(options), options, table, size)
+    replan = planner_with_vision(options, table, size)
     return open_from_plan(
         table,
         options,
-        mp,
+        replan(options),
         split_of,
+        replan=replan,
         served=model is not None,
         draft=draft,
         deterministic=deterministic,

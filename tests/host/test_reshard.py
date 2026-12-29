@@ -6,7 +6,7 @@ import asyncio
 import json
 import sys
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import asdict, fields, replace
 
 import pytest
 from starlette.applications import Starlette
@@ -15,7 +15,7 @@ from starlette.testclient import TestClient
 import protocol
 from engine import host
 from engine.api.interface import PageOp
-from engine.memory_plan import GIB
+from engine.memory_plan import GIB, MemoryPlan, PlanOptions
 from engine.models.qwen4exp.setup import open_config
 from engine.placement import Controller, Inventory, bind, members
 from engine.seqstate.manager import SeqState
@@ -25,6 +25,19 @@ from frontend.engine_client import EngineClient
 from tests.helpers import facts_of, plan_options
 
 A, B = "0000:01:00.0", "0000:02:00.0"
+
+
+def test_default_plan_wire_format_and_live_replanning():
+    # The verifier imports the current checkout but reconstructs its plan in the other interpreter.
+    options = plan_options(cards=2, usable_vram=24 * GIB, card_vram=(24 * GIB,) * 2, slots=2, context=4096)
+    config, plan = open_config(None, options)
+    assert config.replan is not None
+    wire = json.loads(json.dumps(asdict(plan), allow_nan=False))
+    assert set(wire) == {f.name for f in fields(MemoryPlan)}
+    assert set(wire["options"]) == {f.name for f in fields(PlanOptions)}
+    skewed = config.replan(replace(options, usable_vram=16 * GIB, card_vram=(24 * GIB, 16 * GIB)))
+    assert skewed.ranks
+    assert json.loads(json.dumps(asdict(skewed)))["widths"] == [asdict(r) for r in skewed.ranks]
 
 
 def test_pci_caps_and_order(monkeypatch: pytest.MonkeyPatch):

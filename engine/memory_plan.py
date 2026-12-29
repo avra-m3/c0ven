@@ -10,7 +10,8 @@ import hashlib
 import json
 import os
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, fields, replace
+from functools import partial
 from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -262,10 +263,6 @@ class PlanOptions:
     read. None: not known, which `plan` refuses."""
     card_vram: tuple[int, ...] = ()
     """Per-card usable memory, bytes, when cards differ in size; empty: every card has `usable_vram`."""
-    devices: tuple[tuple[int, ...], ...] = ()
-    """Pinned groups of selected device indices in layer order. Empty uses automatic grouping."""
-    equal: bool = False
-    """Size an equal-tensor alternative on the same devices, keeping per-card limits."""
     draft: bool = True
     """The draft layer is loaded, and takes its share of each card."""
     working_per_card: int | None = None
@@ -320,6 +317,26 @@ class PlanOptions:
     """VM allocation granularity in bytes, by physical card. Without a probe, estimate two MiB per block."""
 
     @property
+    def devices(self) -> tuple[tuple[int, ...], ...]:
+        """Selected device indices in layer order. Empty uses automatic grouping."""
+        return self.assignment if isinstance(self, _Selected) else ()
+
+    @property
+    def equal(self) -> bool:
+        """Whether to size an equal-tensor alternative on the same devices."""
+        return isinstance(self, _Selected) and self.force_equal
+
+    def placed(self, *, devices: tuple[tuple[int, ...], ...] | None = None, equal: bool = False) -> PlanOptions:
+        """Pin groups or tensor balance, preserving the per-card memory limits. None keeps the current groups."""
+        groups = self.devices if devices is None else devices
+        if self.devices == groups and self.equal == equal:
+            return self
+        values = {f.name: getattr(self, f.name) for f in fields(PlanOptions)}
+        if not groups and not equal:
+            return PlanOptions(**values)
+        return _Selected(**values, assignment=groups, force_equal=equal)
+
+    @property
     def group_vram(self) -> tuple[int, ...]:
         """Memory in bytes for each layer-group rank, or empty if no card size was supplied."""
         if not 1 <= self.cards <= MAX_CARDS:
@@ -336,6 +353,13 @@ class PlanOptions:
     def slab_bytes(self, payload: int) -> int:
         """Mapped bytes for a slab of `payload` bytes, rounded up to a whole number of huge pages."""
         return -(-payload // self.huge_page) * self.huge_page
+
+
+# Keep ordinary plans wire-compatible with the independent verifier in older releases.
+@dataclass(frozen=True, slots=True)
+class _Selected(PlanOptions):
+    assignment: tuple[tuple[int, ...], ...] = ()
+    force_equal: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -464,12 +488,13 @@ class MemoryPlan:
     """As ModelMemory.arena_piece_payload."""
     page_classes: int = 1
     """Number of physical KV page classes in the plan."""
-    ranks: tuple[Rank, ...] = ()
-    """Local tensor widths in device order; empty for the default split."""
-    replan: Callable[[PlanOptions], MemoryPlan] | None = field(default=None, compare=False, repr=False)
-    """Size a new target from the opened model's dimensions, without touching a model file."""
     grouped: bool = False
     """Cards own different layer ranges, so one working-memory figure cannot describe the load."""
+
+    @property
+    def ranks(self) -> tuple[Rank, ...]:
+        """Local tensor widths in device order; empty for the default split."""
+        return self.widths if isinstance(self, _SplitPlan) else ()
 
     @property
     def ordinary_host_limit(self) -> int | None:
@@ -694,6 +719,11 @@ class MemoryPlan:
         return rows
 
 
+@dataclass(frozen=True, slots=True)
+class _SplitPlan(MemoryPlan):
+    widths: tuple[Rank, ...] = ()
+
+
 def model_files(model: Path) -> tuple[Path, ...]:
     """Files identifying a model for cache keys, starting with its first shard. Accept any GGUF shard or indexed
     safetensors input. Raise ValueError for an invalid index or shard name, OSError on index I/O failure."""
@@ -762,7 +792,7 @@ def choose_split(
         return measure(memory, options)
 
     def balanced() -> MemoryPlan:
-        base = replace(options, equal=True)
+        base = options.placed(equal=True)
         return measure(resize(base), base)
 
     try:
@@ -1222,7 +1252,8 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
             arena = tiers.bytes_of(tiers.arena)
             cached = sum(vram_counts)
             ring_bytes = m.ssd_staging_ring
-    result = MemoryPlan(
+    make = partial(_SplitPlan, widths=m.ranks) if m.ranks else MemoryPlan
+    result = make(
         options=o,
         cards=m.cards,
         usable_vram=vram,
@@ -1261,7 +1292,6 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         arena_piece_payload=m.arena_piece_payload,
         page_classes=classes,
         grouped=len(m.groups) > 1 or bool(m.ranks),
-        ranks=m.ranks,
     )
     if o.kv_hugetlb or o.checkpoint_hugetlb:
         # A caller can reuse the probe's budgets after changing the context, slots or checkpoint count.

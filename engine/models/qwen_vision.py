@@ -147,13 +147,10 @@ def _read(path: Path) -> VisionShape:
     )
 
 
-def plan_with_vision(
-    memory: ModelMemory,
-    options: PlanOptions,
-    table: TensorTable,
-    resize: Callable[[PlanOptions], ModelMemory] | None = None,
-) -> MemoryPlan:
-    """Plan the decoder plus the selected projector's host and first-group device allocations.
+def planner_with_vision(
+    options: PlanOptions, table: TensorTable, resize: Callable[[PlanOptions], ModelMemory]
+) -> Callable[[PlanOptions], MemoryPlan]:
+    """Read the selected projector once. Return a planner for its host and first-group device allocations.
     Use `table` for the text embedding width. Raise ValueError on mismatch or PlanError for an infeasible plan.
     """
     shape = _read(options.vision) if options.vision and not isinstance(options.vision, bool) else None
@@ -172,11 +169,7 @@ def plan_with_vision(
             )
         return plan(m, o)
 
-    mp = choose_split(memory, options, resize, size)
-    if resize is None:
-        return mp
-
     def replan(target: PlanOptions) -> MemoryPlan:
         return choose_split(resize(target), target, resize, size)
 
-    return replace(mp, replan=replan)
+    return replan

@@ -101,22 +101,22 @@ def test_qwen4_plan_counts_only_the_backbone(cards: int):
 def test_replan_uses_the_open_table_and_preserves_indivisible_blocks(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("ENGINE_EQUAL_SPLIT", raising=False)
     opts = plan_options(cards=2, card_vram=(24 << 30, 12 << 30), usable_vram=12 << 30, slots=2, context=8192)
-    _, plan = setup.open_config(None, opts)
+    config, plan = setup.open_config(None, opts)
     a, b = plan.ranks
     assert a.ff == b.ff == 256  # One down-projection block each.
     assert a.keys > b.keys
     assert a.vocab > b.vocab
-    assert plan.replan
+    assert config.replan
 
     def unexpected(*args: object) -> None:
         pytest.fail(f"tried to reopen a model: {args}")
 
     monkeypatch.setattr(setup, "table_of", unexpected)
-    reverse = plan.replan(replace(opts, card_vram=opts.card_vram[::-1]))
+    reverse = config.replan(replace(opts, card_vram=opts.card_vram[::-1]))
     assert reverse.ranks == (b, a)
     assert reverse.experts_cached == plan.experts_cached
-    assert plan.experts_cached > plan.replan(replace(opts, equal=True)).experts_cached
-    assert not plan.replan(replace(opts, cards=1, card_vram=(24 << 30,), usable_vram=24 << 30)).ranks
+    assert plan.experts_cached > config.replan(opts.placed(equal=True)).experts_cached
+    assert not config.replan(replace(opts, cards=1, card_vram=(24 << 30,), usable_vram=24 << 30)).ranks
 
 
 def test_native_context_uses_all_four_cards():
@@ -192,10 +192,18 @@ def test_residency_never_displaces_an_expert_on_the_smaller_card(slots: int, poo
     cached = None if cached_delta is None else full.working_per_card + cached_delta
     for cap, resident in [(other + packed + (cached_delta or 0), False), (minimum - 1, False), (minimum, True)]:
         options = replace(opts, card_vram=(large, cap), working_per_card=cached)
-        cfg, mp = setup.open_config(None, options)
+        # An equal split has to stream KV below the exact per-bank boundary.
+        cfg, mp = setup.open_config(None, options.placed(equal=True))
         assert cfg.kv_resident_cells == (0 if resident else 32_768)
         assert mp.experts_cached == mp.experts_total
         assert mp.streamed_kv_bytes == (0 if resident else pool * 10_880)
+
+        # Moving recurrent and output rows can keep both the experts and KV resident.
+        cfg, mp = setup.open_config(None, options)
+        assert cfg.kv_resident_cells == 0
+        assert mp.experts_cached == mp.experts_total
+        assert mp.streamed_kv_bytes == 0
+        assert bool(mp.ranks) is not resident
 
 
 def test_qwen4_streamed_pool_backs_every_card_aligned_page(tmp_path: Path):
