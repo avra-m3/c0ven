@@ -42,6 +42,7 @@ add_library(engine_core STATIC
   models/shared/qwen-family/swap_reads.cpp
   models/shared/qwen-family/placement.cpp
   models/shared/qwen-family/prompt.cpp
+  models/shared/qwen-family/prompt_attention.cpp
   models/shared/qwen-family/prompt_products.cpp
   models/shared/qwen-family/record.cpp
   models/shared/qwen-family/runtime.cpp
