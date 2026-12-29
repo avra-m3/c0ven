@@ -112,24 +112,32 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
   std::optional<Pair> pair;
   static constexpr size_t kSparseBuckets = 9;
   static_assert((4096u << (kSparseBuckets - 1)) == max_context);
-  struct SparseBucket {
-    size_t index;
-    uint32_t len;
-  };
-  SparseBucket sparse_bucket(uint32_t max_pos) const {
-    const uint32_t need = max_pos + 1;
-    for (size_t b = 0; b < kSparseBuckets; ++b) {
-      const uint32_t cap = 4096u << b;
-      if (need <= cap) return {b, std::min(context, cap)};
-    }
-    return {kSparseBuckets - 1, context};
-  }
-  using Recordings = std::array<std::unique_ptr<Pair>, kRows>;
-  using SparseRecordings = std::array<std::array<std::unique_ptr<Pair>, kSparseBuckets>, kRows>;
+  // Per width, index zero is dense. Sparse lists cover successively doubled context lengths.
+  using Recordings = std::array<std::array<std::unique_ptr<Pair>, 1 + kSparseBuckets>, kRows>;
   std::array<Recordings, 2> decode_cache;  // ordinary or windowed
   std::array<Recordings, 4> draft_cache;   // deferred or feedback input, then output bank
-  std::array<SparseRecordings, 2> sparse_decode_cache;
-  std::array<SparseRecordings, 4> sparse_draft_cache;
+
+  struct ReplaySlot {
+    uint32_t run_pos;
+    std::unique_ptr<Pair> *entry = nullptr;
+    bool sparse = false;
+  };
+
+  ReplaySlot replay_slot(Recordings &cache, const StepPlan &batch, uint32_t n, uint32_t pos) const {
+    uint32_t last = 0;
+    for (uint32_t r = 0; r < n; ++r) last = std::max(last, batch.rows[r].pos);
+    auto &entries = cache[n - 1];
+    if (last < MQA::budget) return {pos, &entries[0]};
+    last = std::max(pos, last);
+    uint32_t cap = 4096;
+    size_t bucket = 1;
+    while (last >= cap && bucket < kSparseBuckets) {
+      cap *= 2;
+      ++bucket;
+    }
+    return {std::min(context, cap) - 1, &entries[bucket], true};
+  }
+
   uint32_t decode_rows = 0;
   bool replayed = false;
   Pair *active_pair = nullptr;
@@ -283,6 +291,21 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     out.write(staging.data(), bytes);
   }
 
+  void collect_candidates(uint32_t rows, bool capture, Batch &out) {
+    for (uint32_t r = 0; r < rows; ++r) {
+      auto &result = out.emplace_back();
+      for (uint32_t c = 0; c < rt.ncards(); ++c) {
+        auto &d = lanes[c];
+        if (!d.got[r] || d.got[r] > k) throw std::runtime_error("invalid Nano candidate count");
+        for (uint32_t i = 0; i < d.got[r]; ++i)
+          result.push_back({int32_t(d.indices[r * k + i]), d.values[r * k + i]});
+      }
+      merge_candidates(result, k);
+      if (capture && predictions.is_open())
+        predictions.write(reinterpret_cast<const char *>(&result.front().token), sizeof(int32_t));
+    }
+  }
+
   struct ChainTimes {
     std::chrono::steady_clock::time_point start;
     double record = 0, submit = 0, service = 0, await = 0;
@@ -337,18 +360,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     if (save) full.write(staging.data(), staging.size());
     auto *profile = PairProfile::active;
     const auto start = profile ? Clock::now() : Clock::time_point{};
-    for (uint32_t r = 0; r < rows; ++r) {
-      auto &result = out.emplace_back();
-      for (uint32_t c = 0; c < rt.ncards(); ++c) {
-        auto &d = lanes[c];
-        if (!d.got[r] || d.got[r] > k) throw std::runtime_error("invalid Nano candidate count");
-        for (uint32_t i = 0; i < d.got[r]; ++i)
-          result.push_back({int32_t(d.indices[r * k + i]), d.values[r * k + i]});
-      }
-      merge_candidates(result, k);
-      if (capture && predictions.is_open())
-        predictions.write(reinterpret_cast<const char *>(&result.front().token), sizeof(int32_t));
-    }
+    collect_candidates(rows, capture, out);
     if (profile) profile->merge_ms += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
   }
 
@@ -459,25 +471,14 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
               << t.staged_host << '\t' << t.staged_disk << '\t' << t.copy_bytes << '\t' << t.copy_ms << '\t'
               << t.read_copy_overlap_ms << '\t' << t.stage_wait_ms << '\t' << t.staged_gpu_ms << '\n';
     };
-    const bool can_cache = chain && batch &&
-                           !trace.is_open() && !parity && !detail && !time_kernels && !times.is_open() && !split;
-    bool is_sparse = false;
-    uint32_t max_pos = pos;
-    if (can_cache) {
-      for (uint32_t r = 0; r < n; ++r) {
-        max_pos = std::max(max_pos, batch->rows[r].pos);
-        if (batch->rows[r].pos + 1 > MQA::budget) is_sparse = true;
-      }
-    }
-    const SparseBucket sbucket = is_sparse ? sparse_bucket(max_pos) : SparseBucket{0, 0};
-    const bool use_cache = can_cache;
+    const bool use_cache = chain && batch && !trace.is_open() && !parity && !detail && !time_kernels &&
+                           !times.is_open() && !split;
+    const auto cached = use_cache ? replay_slot(decode_cache[batch->window ? 1 : 0], *batch, n, pos) : ReplaySlot{pos};
     std::unique_ptr<Pair> recording;
     prepare_counts(n);
     if (use_cache) {
       std::copy_n(tokens, n, host_tokens);
-      auto &slot_pair = is_sparse ? sparse_decode_cache[batch->window ? 1 : 0][n - 1][sbucket.index]
-                                  : decode_cache[batch->window ? 1 : 0][n - 1];
-      if (slot_pair) {
+      if (auto &slot_pair = *cached.entry) {
         if (!history.empty() || dflash_) {
           for (uint32_t i = 0; i < n; ++i)
             captured.push_back({batch->rows[i].slot, batch->rows[i].pos, tokens[i]});
@@ -495,18 +496,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
         timing.record = Ms(recorded - timing.start).count();
         timing.submit = Ms(submitted - recorded).count();
         timing.service = Ms(serviced - submitted).count();
-        for (uint32_t r = 0; r < n; ++r) {
-          auto &res = result.emplace_back();
-          for (uint32_t c = 0; c < rt.ncards(); ++c) {
-            auto &d = lanes[c];
-            if (!d.got[r] || d.got[r] > k) throw std::runtime_error("invalid Nano candidate count");
-            for (uint32_t i = 0; i < d.got[r]; ++i)
-              res.push_back({int32_t(d.indices[r * k + i]), d.values[r * k + i]});
-          }
-          merge_candidates(res, k);
-          if (predictions.is_open())
-            predictions.write(reinterpret_cast<const char *>(&res.front().token), sizeof(int32_t));
-        }
+        collect_candidates(n, true, result);
         for (uint32_t j = 0; j < Moe::layers; ++j) account(moe_writers[j], moe_->result(j));
         stats.layers_missed = uint32_t(missed.count());
         if (!bench) return;
@@ -515,7 +505,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
         std::fprintf(stderr, "NANO_CHAIN pos=%u slot=%u record_ms=%.6f submit_ms=%.6f service_ms=%.6f "
                              "await_ms=%.6f requests=%u rounds=%u rows=%u window=%u\n",
                      pos, slot, timing.record, timing.submit, timing.service, timing.await, Moe::layers,
-                     is_sparse ? Moe::rounds : 73u, n, batch->window);
+                     cached.sparse ? Moe::rounds : 73u, n, batch->window);
         std::fprintf(stderr,
                      "NANO_BENCH pos=%u slot=%u rows=%u prompt=0 wall_ms=%.6f non_moe_ms=%.6f (gdp=0.0 mqa=0.0 dense=0.0) moe_ms=%.6f "
                      "host_wait_ms=%.6f moe_host_wait_ms=0.000000 waits=%zu traced=0 launches=0 dropped=0 "
@@ -645,8 +635,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
           const auto before_mix = bench ? Clock::now() : Clock::time_point{};
           if (parity && tag == '*') parity->capture(*mixers_, pos, n, batch);
           if (pair) {
-            const uint32_t run_pos = (use_cache && is_sparse) ? sbucket.len - 1 : pos;
-            mixers_->run_pair(i, run_pos, n, prompt, a.norm, b.norm, a.block, b.block, slot, chain, &round, batch);
+            mixers_->run_pair(i, cached.run_pos, n, prompt, a.norm, b.norm, a.block, b.block, slot, chain, &round, batch);
           }
           else
             mixers_->run(i, pos, n, prompt, a.norm, a.block, nullptr, slot);
@@ -744,11 +733,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       decode_rows = first + 1;
     }
     for (uint32_t j = 0; j < routed; ++j) account(writers[j], moe_->result(j));
-    if (recording) {
-      auto &dst = is_sparse ? sparse_decode_cache[batch->window ? 1 : 0][n - 1][sbucket.index]
-                            : decode_cache[batch->window ? 1 : 0][n - 1];
-      dst = std::move(recording);
-    }
+    if (recording) *cached.entry = std::move(recording);
     if (chain) decode_rows = n;
     if (parity) {
       if (batch) {
@@ -830,24 +815,13 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       replayed = false;
     }
     const uint32_t variant = (src ? 2u : 0u) + bank;
-    const bool can_draft_cache = !prompt && !replay && !kv_host_.staged() && batch && pair.has_value() && host_draft_src &&
+    const bool use_draft_cache = !prompt && !replay && !kv_host_.staged() && batch && pair.has_value() && host_draft_src &&
                                  !trace.is_open() && !parity;
-    bool draft_sparse = false;
-    uint32_t draft_max_pos = pos;
-    if (can_draft_cache) {
-      for (uint32_t r = 0; r < n; ++r) {
-        draft_max_pos = std::max(draft_max_pos, batch->rows[r].pos);
-        if (batch->rows[r].pos + 1 > MQA::budget) draft_sparse = true;
-      }
-    }
-    const SparseBucket dbucket = draft_sparse ? sparse_bucket(draft_max_pos) : SparseBucket{0, 0};
-    const bool use_draft_cache = can_draft_cache;
+    const auto cached = use_draft_cache ? replay_slot(draft_cache[variant], *batch, n, pos) : ReplaySlot{pos};
     if (use_draft_cache) {
       std::copy_n(next, n, host_tokens);
       for (uint32_t i = 0; i < n; ++i) host_draft_src[i] = src ? src[i] : batch->rows[i].slot;
-      auto &slot_pair = draft_sparse ? sparse_draft_cache[variant][n - 1][dbucket.index]
-                                     : draft_cache[variant][n - 1];
-      if (slot_pair) {
+      if (auto &slot_pair = *cached.entry) {
         mixers_->prepare_decode(n, *batch);
         moe_->prepare_draft(n);
         slot_pair->replay_submit();
@@ -855,18 +829,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
         decode_rows = n;
         replayed = true;
         Batch out;
-        for (uint32_t r = 0; r < n; ++r) {
-          auto &res = out.emplace_back();
-          for (uint32_t c = 0; c < rt.ncards(); ++c) {
-            auto &d = lanes[c];
-            if (!d.got[r] || d.got[r] > k) throw std::runtime_error("invalid Nano candidate count");
-            for (uint32_t i = 0; i < d.got[r]; ++i)
-              res.push_back({int32_t(d.indices[r * k + i]), d.values[r * k + i]});
-          }
-          merge_candidates(res, k);
-          if (predictions.is_open())
-            predictions.write(reinterpret_cast<const char *>(&res.front().token), sizeof(int32_t));
-        }
+        collect_candidates(n, true, out);
         return out;
       }
       recording = std::make_unique<Pair>(rt, lib, 6u);
@@ -982,8 +945,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     }
     uint32_t round = 2;
     if (chained_draft) {
-      const uint32_t run_pos = (use_draft_cache && draft_sparse) ? dbucket.len - 1 : pos;
-      mixers_->run_pair(draft_layer, run_pos, n, false, a.norm, b.norm, a.block, b.block, slot, active_pair, &round, batch);
+      mixers_->run_pair(draft_layer, cached.run_pos, n, false, a.norm, b.norm, a.block, b.block, slot, active_pair, &round, batch);
     } else {
       if (pair)
         mixers_->run_pair(draft_layer, pos, n, prompt, a.norm, b.norm, a.block, b.block, slot,
@@ -1052,11 +1014,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     if (prompt) return {};
     Batch out;
     head(0, n, true, nullptr, out, true, use_draft_cache, !replay, output_row);
-    if (recording) {
-      auto &dst = draft_sparse ? sparse_draft_cache[variant][n - 1][dbucket.index]
-                               : draft_cache[variant][n - 1];
-      dst = std::move(recording);
-    }
+    if (recording) *cached.entry = std::move(recording);
     decode_rows = output_row + n;
     return out;
   }
@@ -1443,16 +1401,8 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     for (const auto &stage : earlier) stage->require_awake();
   }
   void release_device() {
-    for (auto &bank_arr : decode_cache)
-      for (auto &p : bank_arr) p.reset();
-    for (auto &bank_arr : draft_cache)
-      for (auto &p : bank_arr) p.reset();
-    for (auto &bank_arr : sparse_decode_cache)
-      for (auto &row_arr : bank_arr)
-        for (auto &p : row_arr) p.reset();
-    for (auto &bank_arr : sparse_draft_cache)
-      for (auto &row_arr : bank_arr)
-        for (auto &p : row_arr) p.reset();
+    decode_cache = {};
+    draft_cache = {};
     pair.reset();
     active_pair = nullptr;
     moe_.reset();
