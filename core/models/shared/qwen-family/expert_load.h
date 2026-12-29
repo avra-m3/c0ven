@@ -56,6 +56,8 @@ struct HostLayer : ExpertMap {
   std::array<DiskSpan, 3> spans(uint32_t expert) const;
   shared::ExpertTier tier(uint32_t expert) const;
   ExpertWeights view(const uint8_t *p) const;
+  ExpertWeights view(const DiskBacking::Lease &lease) const;
+  ExpertWeights miss(uint32_t expert) const;
   // Bind the down split and staging offsets before placement. All ranks use the same slot layout.
   ExpertCache cache_layout(uint32_t width);
   void stage(uint8_t *dst, uint32_t rank, const ExpertWeights &expert) const;
@@ -66,15 +68,25 @@ class ExpertLeases {
  public:
   explicit ExpertLeases(shared::ExpertResidency *store) : leases_(store ? &store->backing() : nullptr) {}
   ExpertWeights get(const HostLayer &layer, uint32_t expert);
-  void retire() noexcept { leases_.retire(); }
+  // Bind resident weights now and disk weights at resolve(), before the CPU reads any job.
+  void append(const HostLayer &layer, uint32_t expert, uint32_t row, float weight);
+  const std::vector<CpuExperts::Job> &resolve(const HostLayer &layer);
+  void retire() noexcept {
+    jobs_.clear();
+    pending_.clear();
+    leases_.retire();
+  }
 
  private:
   shared::MissLeases leases_;
+  std::vector<shared::MissLeases::Request> pending_;
+  std::vector<CpuExperts::Job> jobs_;
 };
 
 std::vector<std::unique_ptr<HostLayer>> bind_experts(const GgufModel &file, const shared::BankLayout &banks);
 std::unique_ptr<shared::ExpertResidency> disk_tier(const GgufModel &file, std::span<const uint32_t> host,
-                                                  std::span<const std::unique_ptr<HostLayer>> layers, uint32_t cards);
+                                                  std::span<const std::unique_ptr<HostLayer>> layers, uint32_t cards,
+                                                  unsigned threads);
 
 struct ExpertPlacement {
   uint32_t cached, host_cap, positions;  // slots now, arena slots, staging slots at the cache floor

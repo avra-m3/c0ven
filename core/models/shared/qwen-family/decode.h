@@ -36,11 +36,9 @@ void Runtime::run_decode(uint32_t key, bool kvs, const StepIn *rows, uint32_t n,
     }
   };
 
-  std::vector<CpuExperts::Job> jobs;
   qwen_family::ExpertLeases leases(cold_.get());
   std::vector<float> xs(size_t(n) * E);
   auto compute = [&](uint32_t l) {
-    jobs.clear();
     leases.retire();
     HostLayer &hl = *host_layers_[l];
     for (uint32_t r = 0; r < n; r++) {
@@ -49,8 +47,9 @@ void Runtime::run_decode(uint32_t key, bool kvs, const StepIn *rows, uint32_t n,
       if (opt_.adapt_swaps) note_routing(l, J.all, shape_.used, input == StepInput::decode ? 1.0f : kPromptRouting);
       if (!J.nmiss) continue;
       std::memcpy(xs.data() + size_t(r) * E, J.x, E * 4);
-      for (uint32_t k = 0; k < J.nmiss; k++) jobs.push_back({leases.get(hl, J.ids[k]), r, J.w[k]});
+      for (uint32_t k = 0; k < J.nmiss; k++) leases.append(hl, J.ids[k], r, J.w[k]);
     }
+    const auto &jobs = leases.resolve(hl);
     if (jobs.empty()) return;
     stats_.misses += (uint32_t)jobs.size();
     stats_.layers_missed++;
