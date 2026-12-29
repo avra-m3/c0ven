@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from engine.memory_plan import GIB, PlanError, PlanOptions
+from engine.memory_plan import GIB, PlanError
 from engine.models.nemochonk import setup as nemo_setup
 from engine.models.qwen4 import setup as qwen4_setup
 from engine.models.qwen4exp import setup as qwen4exp_setup
@@ -15,6 +15,7 @@ from engine.models.qwen4exp.setup import memory_plan
 from engine.models.qwen4exp.setup import open_config as qwen4exp_open_config
 from engine.models.qwen4exp.tensors import from_tsv
 from engine.models.shared.open_config import build_open_config
+from tests.helpers import plan_options
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -24,10 +25,9 @@ if TYPE_CHECKING:
 
 def test_build_open_config_derives_plan_and_gates_ngram(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ENGINE_CPU_WORKERS", "12")
-    options = PlanOptions(
+    options = plan_options(
         slots=2,
         context=4096,
-        usable_vram=22 * GIB,
         checkpoints=4,
         hugetlb_pool=8 * GIB,
         host_memory=96 * GIB,
@@ -76,7 +76,7 @@ def test_public_model_adapters_keep_defaults_and_validate_workers(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.delenv("ENGINE_CPU_WORKERS", raising=False)
-    options = PlanOptions(slots=2, context=4096, usable_vram=22 * GIB, checkpoints=4, host_memory=96 * GIB)
+    options = plan_options(slots=2, context=4096, checkpoints=4, host_memory=96 * GIB)
     q_exp_cfg, _ = qwen4exp_open_config(None, options)
     assert q_exp_cfg.prompt_chunk == 0
 
@@ -97,7 +97,7 @@ def test_all_models_support_kv_disk() -> None:
 
 @pytest.mark.parametrize("adapter", [qwen4_setup, qwen4exp_setup])
 def test_vision_uses_only_spare_pages(adapter: ModelSetup) -> None:
-    options = PlanOptions(slots=1, context=4096, usable_vram=22 * GIB, host_memory=96 * GIB)
+    options = plan_options(slots=1, context=4096, host_memory=96 * GIB)
     no_pool, _ = adapter.open_config(None, options)
     assert not no_pool.hugetlb_vision
     _, probe = adapter.open_config(None, replace(options, hugetlb_pool=128 * GIB))
