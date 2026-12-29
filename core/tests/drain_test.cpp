@@ -59,10 +59,13 @@ std::vector<Runtime::Extent> Runtime::extents(void *p, size_t bytes) const {
 void Runtime::retire(const Extent &part) {
   EXPECT(device_bytes_[part.dev] >= part.bytes, "double retirement");
   device_bytes_[part.dev] -= part.bytes;
-  std::memset(part.va, 0xad, part.bytes);
+  if (part.va) std::memset(part.va, 0xad, part.bytes);
 }
 
-void Runtime::restore(Extent &part) { device_bytes_[part.dev] += part.bytes; }
+void Runtime::restore(Extent &part) {
+  device_bytes_[part.dev] += part.bytes;
+  part.handle = reinterpret_cast<ze_physical_mem_handle_t>(&identity[1]);
+}
 
 List::List(Runtime &rt, uint32_t c, Kind k, bool, bool order)
     : rt_(rt), card_(c), ordinal_(0), kind_(k), in_order_(order) {}
@@ -114,6 +117,42 @@ void links(bool in_source, bool enabled) {
     t.exchange(ab, input);
     EXPECT(false, "offered a virtual region as peer USM");
   } catch (const std::logic_error &) {
+  }
+}
+
+void spare() {
+  ze::Runtime old(1, {}, {"A"});
+  Drain d(Transfer::staging);
+  auto &up = d.reader(old, 0);
+  auto block = reinterpret_cast<Drain::Block>(old.vm_reserve(0, bytes));
+  const auto original = block;
+  d.spare(old, 0, block, bytes);
+  d.source(old, 0, up, bytes);
+  {
+    ze::Runtime next(1, {}, {"A"});
+    d.track(next, 0, bytes, 0);
+    next.alloc_usm(0, bytes);
+    EXPECT(old.device_bytes(0) == 0, "held unused backing during a drain");
+    d.reverse();
+  }
+  d.restore();
+  EXPECT(block != original && old.device_bytes(0) == bytes, "stale spare handle after rollback");
+}
+
+void shrink() {
+  ze::Runtime old(1, {}, {"A"});
+  Drain d(Transfer::staging);
+  auto &up = d.reader(old, 0);
+  old.alloc_usm(0, bytes);
+  d.source(old, 0, up, 4 * bytes);
+  ze::Runtime next(1, {}, {"A"});
+  d.track(next, 0, 2 * bytes, bytes);
+  next.alloc_usm(0, bytes);
+  try {
+    next.alloc_usm(0, 1);
+    EXPECT(false, "consumed the replacement's reserve under the old ceiling");
+  } catch (const std::invalid_argument &) {
+    EXPECT(d.device_peak("A") == 2 * bytes, "charged a rejected allocation");
   }
 }
 
@@ -174,6 +213,8 @@ int main() {
   links(true, true);
   links(false, true);
   links(false, false);
+  spare();
+  shrink();
   rollback(false);
   rollback(true);
 }
