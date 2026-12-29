@@ -6,6 +6,7 @@
 #include <span>
 #include <map>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "cpu/experts.h"
@@ -24,16 +25,29 @@ struct ExpertCache {
   int32_t *slot_map = nullptr;
 };
 
-struct HostLayer {
-  HostLayer(shared::ExpertBank bank, const GgufTensor &gate, const GgufTensor &up, const GgufTensor &down);
-  const shared::ExpertBank bank;
-  const CpuProduct product;
+struct ExpertMap {
   std::vector<int32_t> slot_of;              // expert -> slot on the cards, or -1
   std::vector<int32_t> stage_of;             // expert -> its slot in the prompt path's staging, or -1
   std::vector<uint32_t> uncached;            // the experts not on the cards, in staging order
   std::vector<ExpertWeights> weights;        // expert -> its matrices in the arena (misses only)
   std::vector<uint8_t *> arena;              // null on GPU or disk
   std::vector<uint8_t *> pieces;             // staging position -> its piece, for every expert the cards may leave out
+};
+
+struct HostLayer : ExpertMap {
+  HostLayer(shared::ExpertBank bank, const GgufTensor &gate, const GgufTensor &up, const GgufTensor &down);
+  const shared::ExpertBank bank;
+  const CpuProduct product;
+  // Copy indices and views, never weights. Reuse the old storage after publication.
+  ExpertMap pending;
+  void prepare() { pending = *this; }
+  void publish() noexcept { std::swap(static_cast<ExpertMap &>(*this), pending); }
+  struct PieceMove {
+    uint8_t *to;
+    const uint8_t *from;
+    uint64_t bytes;
+  };
+  void refill(uint32_t in, int32_t slot, bool cold, std::vector<PieceMove> &moves);
   const uint64_t gate_bytes, down_bytes, gate_row_bytes;  // one expert in the file
   uint32_t down_parts = 1;                   // down in the arena as one region per card (write_down)
   // An expert in the staging buffer of a card: its half of gate's rows, then of up's, then its region of down.

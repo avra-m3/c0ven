@@ -807,6 +807,7 @@ std::vector<Candidate> Model::prompt(uint32_t slot, uint32_t pos0, const int32_t
 
 std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, uint32_t nruns, const int32_t *next,
                                                        uint32_t next_n) {
+  movement_.require_valid();
   if (ze::queue_stuck()) throw std::runtime_error("cannot run a prompt on a stuck queue");
   if (tmax_ == 0) throw std::runtime_error("the prompt path is off");
   if (nruns == 0 || nruns > PROMPT_MAX_RUNS) throw std::runtime_error("a prompt chunk takes 1 to 4 runs");
