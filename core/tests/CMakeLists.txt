@@ -134,11 +134,17 @@ target_compile_definitions(qwen4_dflash_provider_gpu_test PRIVATE TEST_QWEN4)
 engine_test(dflash_test GPU SOURCES dflash_test.cpp ARGS ${CMAKE_SOURCE_DIR}/reference)
 engine_test(qwen4_dflash_test GPU SOURCES dflash_test.cpp ARGS ${CMAKE_SOURCE_DIR}/reference)
 target_compile_definitions(qwen4_dflash_test PRIVATE TEST_QWEN4)
+add_library(kl_score STATIC kl_score.cpp)
+target_link_libraries(kl_score PRIVATE engine_core engine_warnings)
+engine_test(kl_score_test SOURCES kl_score_test.cpp)
+target_link_libraries(kl_score_test PRIVATE kl_score)
 engine_test(kl_test GPU SOURCES kl_test.cpp ARGS ${CMAKE_SOURCE_DIR}/reference/kl-set.jsonl kl-base-bf16.bin)
+target_link_libraries(kl_test PRIVATE kl_score)
 target_compile_definitions(kl_test PRIVATE KL_REFERENCE_DIR="${CMAKE_SOURCE_DIR}/reference")
 engine_test(qwen4_kl_test GPU SOURCES kl_test.cpp ARGS ${CMAKE_SOURCE_DIR}/reference/kl-set.jsonl
   ${CMAKE_SOURCE_DIR}/reference/qwen4-kl-base-bf16.bin)
 target_compile_definitions(qwen4_kl_test PRIVATE TEST_QWEN4)
+target_link_libraries(qwen4_kl_test PRIVATE kl_score)
 set_tests_properties(kl_test qwen4_kl_test PROPERTIES TIMEOUT 1800)
 
 # Completion accounting needs neither a model nor a card.
