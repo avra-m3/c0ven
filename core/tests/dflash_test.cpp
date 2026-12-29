@@ -20,38 +20,18 @@ namespace tested = engine::qwen4;
 #include "models/qwen4exp/model.h"
 namespace tested = engine::qwen4exp;
 #endif
+#include "quant_reference.h"
+#include "prompt_fixture.h"
 #include "test_util.h"
 
 using namespace engine;
 
 namespace {
 
-std::vector<int32_t> tokens_of(const std::string &line) {
-  std::vector<int32_t> v;
-  size_t p = line.find("\"tokens\":");
-  if (p == std::string::npos) return v;
-  p = line.find('[', p) + 1;
-  while (line[p] != ']') {
-    size_t q;
-    v.push_back(std::stoi(line.substr(p), &q));
-    p += q;
-    if (line[p] == ',') p++;
-    while (line[p] == ' ') p++;
-  }
-  return v;
-}
-
-float bf16f(uint16_t h) {
-  uint32_t u = (uint32_t)h << 16;
-  float f;
-  std::memcpy(&f, &u, 4);
-  return f;
-}
-
 std::vector<float> tensor(const std::string &dir, const std::string &name, size_t n) {
   const std::vector<uint16_t> h = qwen_family::read_df_tensor(dir, name, n);
   std::vector<float> v(n);
-  for (size_t i = 0; i < n; i++) v[i] = bf16f(h[i]);
+  for (size_t i = 0; i < n; i++) v[i] = test::from_bf16(h[i]);
   return v;
 }
 
@@ -219,13 +199,6 @@ std::vector<float> reference(const std::string &dir, const std::vector<std::vect
   return h;
 }
 
-bool same(const std::vector<Candidate> &a, const std::vector<Candidate> &b) {
-  if (a.size() != b.size()) return false;
-  for (size_t i = 0; i < a.size(); i++)
-    if (a[i].token != b[i].token || std::memcmp(&a[i].logit, &b[i].logit, 4) != 0) return false;
-  return true;
-}
-
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -251,7 +224,7 @@ int main(int argc, char **argv) {
   {
     std::ifstream pf(std::string(argv[1]) + "/prompts.jsonl");
     std::string line;
-    while (toks.size() < 64 && std::getline(pf, line)) toks = tokens_of(line);
+    while (toks.size() < 64 && std::getline(pf, line)) toks = test::tokens_of(line);
   }
   EXPECT(toks.size() >= 64, "no reference prompt of 64 tokens");
   for (size_t i = toks.size(); i <= N; i++) toks.push_back(toks[i % 64]);
@@ -278,7 +251,7 @@ int main(int argc, char **argv) {
       for (uint32_t r = 0; s == 0 && r < B; r++) {
         auto f = model.df_features(r);
         feat.emplace_back(f.size());
-        for (size_t j = 0; j < f.size(); j++) feat.back()[j] = bf16f(f[j]);
+        for (size_t j = 0; j < f.size(); j++) feat.back()[j] = test::from_bf16(f[j]);
       }
     }
   }
@@ -317,7 +290,7 @@ int main(int argc, char **argv) {
   shared::DfBlock both[2] = {b0, b1};
   auto ab = model.df_pass(nullptr, 0, both, 2);
   uint32_t bad = 0;
-  for (uint32_t k = 0; k < 3; k++) bad += !same(ab[0][k], a0[0][k]) + !same(ab[1][k], a1[0][k]);
+  for (uint32_t k = 0; k < 3; k++) bad += !test::same_candidates(ab[0][k], a0[0][k]) + !test::same_candidates(ab[1][k], a1[0][k]);
   std::printf("two slots in one pass: %u of 6 drafts' candidates differ from alone\n", bad);
   failures += bad != 0;
   return failures ? 1 : 0;

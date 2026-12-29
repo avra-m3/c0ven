@@ -13,6 +13,7 @@
 #include "load/direct.h"
 #include "load/mxfp8.h"
 #include "load/safetensors.h"
+#include "quant_reference.h"
 
 namespace fs = std::filesystem;
 
@@ -45,13 +46,6 @@ void write_shard(const fs::path &p, const std::string &header_json, const std::s
   out.write(header_json.data(), std::streamsize(header_json.size()));
   out.write(payload.data(), std::streamsize(payload.size()));
 }
-
-uint16_t f32_to_bf16(float x) {
-  uint32_t u = std::bit_cast<uint32_t>(x);
-  return uint16_t((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
-}
-
-float bf16_to_f32(uint16_t b) { return std::bit_cast<float>(uint32_t(b) << 16); }
 
 int test_safetensors_loader(const fs::path &dir) {
   write_bytes(dir / "params.json", R"({"dim": 4})");
@@ -198,12 +192,12 @@ int test_disk_backing_and_prefetch(const fs::path &dir) {
 int test_mxfp8() {
   // Valid 32-weight block with scale = 2.0f (exponent 128).
   // E4M3FN max magnitude is 1.75 * 2^8 = 448; with scale 2.0 -> limit = 896.
-  std::vector<uint16_t> w(32, f32_to_bf16(0.0f));
-  w[0] = f32_to_bf16(1.5f);      // exact in E4M3FN
-  w[1] = f32_to_bf16(-3.0f);     // exact negative
-  w[2] = f32_to_bf16(1000.0f);   // clamps to 896.0f
-  w[3] = f32_to_bf16(-1000.0f);  // clamps to -896.0f
-  w[4] = f32_to_bf16(1.0625f);   // midpoint between 1.0 and 1.125 -> ties to even (1.0)
+  std::vector<uint16_t> w(32, test::to_bf16(0.0f));
+  w[0] = test::to_bf16(1.5f);      // exact in E4M3FN
+  w[1] = test::to_bf16(-3.0f);     // exact negative
+  w[2] = test::to_bf16(1000.0f);   // clamps to 896.0f
+  w[3] = test::to_bf16(-1000.0f);  // clamps to -896.0f
+  w[4] = test::to_bf16(1.0625f);   // midpoint between 1.0 and 1.125 -> ties to even (1.0)
   float sc = 2.0f;
   std::vector<uint8_t> wbytes(64), sbytes(4);
   std::memcpy(wbytes.data(), w.data(), 64);
@@ -211,11 +205,11 @@ int test_mxfp8() {
 
   engine::mxfp8_roundtrip(wbytes, sbytes);
   std::memcpy(w.data(), wbytes.data(), 64);
-  if (bf16_to_f32(w[0]) != 1.5f) return fail("mxfp8 exact value");
-  if (bf16_to_f32(w[1]) != -3.0f) return fail("mxfp8 exact negative");
-  if (bf16_to_f32(w[2]) != 896.0f) return fail("mxfp8 positive clamp");
-  if (bf16_to_f32(w[3]) != -896.0f) return fail("mxfp8 negative clamp");
-  if (bf16_to_f32(w[4]) != 1.0f) return fail("mxfp8 ties-to-even");
+  if (test::from_bf16(w[0]) != 1.5f) return fail("mxfp8 exact value");
+  if (test::from_bf16(w[1]) != -3.0f) return fail("mxfp8 exact negative");
+  if (test::from_bf16(w[2]) != 896.0f) return fail("mxfp8 positive clamp");
+  if (test::from_bf16(w[3]) != -896.0f) return fail("mxfp8 negative clamp");
+  if (test::from_bf16(w[4]) != 1.0f) return fail("mxfp8 ties-to-even");
 
   // Incomplete block rejected.
   std::vector<uint8_t> short_w(32, 0);

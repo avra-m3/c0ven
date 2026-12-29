@@ -11,27 +11,12 @@
 #include <vector>
 
 #include "models/qwen4exp/model.h"
+#include "prompt_fixture.h"
 #include "test_util.h"
 
 using namespace engine;
 
 namespace {
-
-std::vector<int32_t> ints_after(const std::string &line, const std::string &key) {
-  std::vector<int32_t> v;
-  size_t p = line.find("\"" + key + "\":[");
-  if (p == std::string::npos) p = line.find("\"" + key + "\": [");
-  if (p == std::string::npos) return v;
-  p = line.find('[', p) + 1;
-  while (line[p] != ']') {
-    size_t q;
-    v.push_back(std::stoi(line.substr(p), &q));
-    p += q;
-    if (line[p] == ',') p++;
-    if (line[p] == ' ') p++;
-  }
-  return v;
-}
 
 // A line's "id", with or without a space after the colon.
 std::string id_of(const std::string &line) {
@@ -39,13 +24,6 @@ std::string id_of(const std::string &line) {
   if (p == std::string::npos) return "";
   p = line.find('"', p + 5) + 1;
   return line.substr(p, line.find('"', p) - p);
-}
-
-bool same(const std::vector<Candidate> &a, const std::vector<Candidate> &b) {
-  if (a.size() != b.size()) return false;
-  for (size_t i = 0; i < a.size(); i++)
-    if (a[i].token != b[i].token || std::memcmp(&a[i].logit, &b[i].logit, 4) != 0) return false;
-  return true;
 }
 
 constexpr int32_t kImagePad = 248056;  // <|image_pad|>, as core/api/engine_api.cpp writes an image's block
@@ -65,7 +43,7 @@ int main(int argc, char **argv) {
   {
     std::ifstream pf(std::string(argv[1]) + "/prompts.jsonl");
     std::string line;
-    while (std::getline(pf, line)) prompts[id_of(line)] = ints_after(line, "tokens");
+    while (std::getline(pf, line)) prompts[id_of(line)] = test::tokens_of(line);
   }
   std::vector<std::vector<int32_t>> seqs(S);
   for (uint32_t s = 0; s < S; s++) {
@@ -102,7 +80,7 @@ int main(int argc, char **argv) {
   };
   auto differ = [&](const std::vector<std::vector<Candidate>> &a, const std::vector<std::vector<Candidate>> &b) {
     uint32_t bad = 0;
-    for (size_t i = 0; i < a.size(); i++) bad += !same(a[i], b[i]);
+    for (size_t i = 0; i < a.size(); i++) bad += !test::same_candidates(a[i], b[i]);
     return bad;
   };
   // Alone, each prompt whole; and gpqa-2 in two pieces.

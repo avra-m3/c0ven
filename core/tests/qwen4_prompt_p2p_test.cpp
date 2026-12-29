@@ -9,6 +9,7 @@
 #include "ggml.h"
 #include "models/qwen4/kernel_sizes.h"
 #include "models/qwen4/layout.h"
+#include "quant_reference.h"
 #include "test_util.h"
 #include "ze/library.h"
 
@@ -18,20 +19,6 @@ namespace {
 
 constexpr uint32_t kExperts = 383;
 constexpr uint16_t kSentinel = 0xa5a5;
-
-uint16_t f32_to_bf16(float f) {
-  uint32_t u;
-  std::memcpy(&u, &f, 4);
-  if ((u & 0x7fffffffu) > 0x7f800000u) return static_cast<uint16_t>((u >> 16) | 64);
-  return static_cast<uint16_t>((u + (0x7fffu + ((u >> 16) & 1))) >> 16);
-}
-
-float bf16_to_f32(uint16_t h) {
-  uint32_t u = static_cast<uint32_t>(h) << 16;
-  float f;
-  std::memcpy(&f, &u, 4);
-  return f;
-}
 
 float host_sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 
@@ -193,11 +180,11 @@ int main() {
             const float ref = ref_mix(t, i);
             const float got16 = ggml_fp16_to_fp32(d_x16[idx]);
             const float want16 = ggml_fp16_to_fp32(ggml_fp32_to_fp16(ref));
-            const float gotb = bf16_to_f32(d_xb[idx]);
-            const float wantb = bf16_to_f32(f32_to_bf16(ref));
+            const float gotb = test::from_bf16(d_xb[idx]);
+            const float wantb = test::from_bf16(test::to_bf16(ref));
             EXPECT(std::fabs(got16 - want16) <= 2e-3f, "p_hc_mix x16 mismatch at t=%u i=%u", t, i);
             EXPECT(std::fabs(gotb - wantb) <= 2e-2f, "p_hc_mix xb mismatch at t=%u i=%u", t, i);
-            if (i == 0) EXPECT(d_xb[idx] == f32_to_bf16(1.004f), "p_hc_mix double rounding at t=%u", t);
+            if (i == 0) EXPECT(d_xb[idx] == test::to_bf16(1.004f), "p_hc_mix double rounding at t=%u", t);
             if (with_peer) EXPECT(d_xbp[idx] == d_xb[idx], "p_hc_mix xbp mirror mismatch at t=%u i=%u", t, i);
             if (with_peer) EXPECT(d_x16p[idx] == d_x16[idx], "p_hc_mix x16p mirror mismatch at t=%u i=%u", t, i);
           } else {

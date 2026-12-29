@@ -17,26 +17,13 @@
 #include "models/qwen4/kernel_sizes.h"
 #include "models/qwen4/layout.h"
 #include "step.h"
+#include "quant_reference.h"
 #include "test_util.h"
 #include "ze/library.h"
 
 using namespace engine;
 
 namespace {
-
-uint16_t to_bf16(float f) {
-  uint32_t u;
-  std::memcpy(&u, &f, 4);
-  if ((u & 0x7fffffffu) > 0x7f800000u) return static_cast<uint16_t>((u >> 16) | 64);
-  return static_cast<uint16_t>((u + (0x7fffu + ((u >> 16) & 1u))) >> 16);
-}
-
-float from_bf16(uint16_t h) {
-  uint32_t u = static_cast<uint32_t>(h) << 16;
-  float f;
-  std::memcpy(&f, &u, 4);
-  return f;
-}
 
 float sigmoid_f(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 
@@ -82,15 +69,15 @@ int main() {
       } while (std::fabs(x) < 0.25f);
     }
     for (uint16_t &x : h_a) x = ggml_fp32_to_fp16(normal(rng));
-    for (uint16_t &x : h_W) x = to_bf16(0.05f * normal(rng));
+    for (uint16_t &x : h_W) x = test::to_bf16(0.05f * normal(rng));
 
     // Adversarial boundary rows on both sides of the split: acc = 1.004f -> BF16(1.004f) = 0x3f81 != BF16(FP16(1.004f)) = 0x3f80.
     // Make rows 1023 and 1024 also flip top-k router winner between expert 7 and expert 19 if xb loses BF16 precision.
     const uint32_t adv_rows[] = {0u, half - 1, half, T - 1};
     for (uint32_t i = 0; i < 256; i++) {
       for (uint32_t s = 0; s < Q_HC; s++) h_gamma[s * Q_EMBD + i] = 1.0f;
-      h_W[7 * Q_EMBD + i] = to_bf16(1.0f);
-      h_W[19 * Q_EMBD + i] = to_bf16(1.00390625f);
+      h_W[7 * Q_EMBD + i] = test::to_bf16(1.0f);
+      h_W[19 * Q_EMBD + i] = test::to_bf16(1.00390625f);
     }
     for (uint32_t i = 256; i < Q_EMBD; i++) {
       h_W[7 * Q_EMBD + i] = 0;
@@ -214,8 +201,8 @@ int main() {
     }
 
     // Verify adversarial 1.004f boundary rows match exact single-rounded BF16(1.004f) = 0x3f81 on both cards.
-    const uint16_t want_bf16 = to_bf16(1.004f), want_f16 = ggml_fp32_to_fp16(1.004f);
-    EXPECT(want_bf16 == 0x3f81 && to_bf16(ggml_fp16_to_fp32(want_f16)) == 0x3f80, "test boundary assumption");
+    const uint16_t want_bf16 = test::to_bf16(1.004f), want_f16 = ggml_fp32_to_fp16(1.004f);
+    EXPECT(want_bf16 == 0x3f81 && test::to_bf16(ggml_fp16_to_fp32(want_f16)) == 0x3f80, "test boundary assumption");
     for (uint32_t t : adv_rows) {
       for (uint32_t i = 0; i < 256; i++) {
         const size_t idx = (size_t)t * Q_EMBD + i;
@@ -240,8 +227,8 @@ int main() {
         }
         acc *= Q_HC_MEAN;
         const size_t idx = (size_t)t * Q_EMBD + i;
-        const uint16_t rb = to_bf16(acc), rf = ggml_fp32_to_fp16(acc);
-        EXPECT(signed_ulp16(out_xb[0][idx], rb) <= 1 || std::fabs(from_bf16(out_xb[0][idx]) - from_bf16(rb)) <= 1e-5f,
+        const uint16_t rb = test::to_bf16(acc), rf = ggml_fp32_to_fp16(acc);
+        EXPECT(signed_ulp16(out_xb[0][idx], rb) <= 1 || std::fabs(test::from_bf16(out_xb[0][idx]) - test::from_bf16(rb)) <= 1e-5f,
                "p_hc_mix xb row %u col %u: got %04x ref %04x", t, i, out_xb[0][idx], rb);
         EXPECT(signed_ulp16(out_x16[0][idx], rf) <= 1 ||
                    std::fabs(ggml_fp16_to_fp32(out_x16[0][idx]) - ggml_fp16_to_fp32(rf)) <= 1e-5f,
@@ -313,7 +300,7 @@ int main() {
           ref_rr[t * Q_HC + s] = r;
           for (uint32_t i = 0; i < Q_EMBD; i++) {
             const size_t idx = (size_t)t * Q_HC_DIM + s * Q_EMBD + i;
-            ref_outb[idx] = to_bf16((ref_R[idx] * r) * h_gamma[s * Q_EMBD + i]);
+            ref_outb[idx] = test::to_bf16((ref_R[idx] * r) * h_gamma[s * Q_EMBD + i]);
           }
         }
       }
@@ -355,7 +342,7 @@ int main() {
         if (t < r0 || t >= std::min(r1, pp_n)) {
           EXPECT(got_outb[i] == guard16, "p_hc_combine_norm wrote outb outside [%u, %u) at row %u", r0, pp_n, t);
         } else {
-          const float g = from_bf16(got_outb[i]), r = from_bf16(ref_outb[i]);
+          const float g = test::from_bf16(got_outb[i]), r = test::from_bf16(ref_outb[i]);
           EXPECT((signed_ulp16(got_outb[i], ref_outb[i]) <= 1 || std::fabs(g - r) <= 1e-5f) &&
                      std::fabs(g - r) <= 1e-2f * std::max(1.0f, std::fabs(r)),
                  "p_hc_combine_norm outb[%zu]: got %04x (%g) ref %04x (%g)", i, got_outb[i], g, ref_outb[i], r);
