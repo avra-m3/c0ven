@@ -235,7 +235,10 @@ void prefetch_cards(ze::Runtime &rt, Router router, Residency &w) {
   Moe moe(rt, router, w, 1, 1);
   EXPECT(moe.can_prefetch(), "expected whole-layer prefetch");
   std::vector<float> counts(Moe::layers * Router::experts);
-  moe.enable_routing(nullptr, &counts);
+  std::vector<uint32_t> profile(counts.size() - 1);
+  invalid([&] { moe.enable_routing(nullptr, &counts, &profile); }, "truncated routing profile");
+  profile.resize(counts.size());
+  moe.enable_routing(nullptr, &counts, &profile);
   Pair pair(rt, router.hc.lib, 1);
   pair.begin();
   for (unsigned c : {0, 1}) moe.prefetch_gate(pair.list(c), c, 0, 1, nullptr);
@@ -248,7 +251,7 @@ void prefetch_cards(ze::Runtime &rt, Router router, Residency &w) {
   moe.run_pair(0, 1, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, true);
   EXPECT(gates == recorded, "invalid call consumed the prefetched gate");
   // The recording driver leaves the router output at zero.
-  EXPECT(counts[0] == Router::used, "prefetched prompt did not count each route once");
+  EXPECT(counts[0] == Router::used && profile[0] == Router::used, "prefetched prompt did not count each route once");
   for (auto &e : w.experts) {
     e.tier = Tier::disk;
     e.slot = UINT32_MAX;

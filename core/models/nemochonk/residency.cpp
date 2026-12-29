@@ -13,7 +13,9 @@
 
 #include "api/model.h"
 #include "load/mxfp8.h"
+#include "models/nemochonk/experts.h"
 #include "models/nemochonk/gguf.h"
+#include "models/nemochonk/router.h"
 #include "load/split.h"
 #include "quant.h"
 #include "ze/ze.h"
@@ -22,8 +24,9 @@ namespace engine::nemochonk {
 namespace {
 
 constexpr uint64_t gib = 1ull << 30, slice = 32ull << 20, alignment = 256;
-constexpr uint32_t layers = 28, per_layer = 512, slots = 10;
-constexpr uint64_t values = 4096 * 768, codes = values / 2, scales = values / quant_block_values(QT_MXFP4);
+constexpr uint32_t per_layer = Router::experts, slots = Router::used;
+constexpr uint64_t values = Experts::hidden * Router::latent;
+constexpr uint64_t codes = values / 2, scales = values / quant_block_values(QT_MXFP4);
 constexpr uint64_t packed = 2 * (codes + scales);
 // Each part is a whole number of blocks. An unaligned start adds at most one block.
 static_assert(codes % DirectReader::kAlign == 0 && scales % DirectReader::kAlign == 0);
@@ -31,17 +34,22 @@ constexpr uint64_t slot_bytes = packed + 4 * DirectReader::kAlign;
 constexpr uint64_t scratch_bytes = slice + slice / 16 + 2 * DirectReader::kAlign;
 static_assert(slots * packed <= slice);
 static_assert((packed / 2) % alignment == 0);
-static_assert(gib + layers * per_layer / (gib / packed) * (gib % packed) +
+static_assert(gib + routed_layers * per_layer / (gib / packed) * (gib % packed) +
               slots * slot_bytes + scratch_bytes < 3 * gib);
 
-uint64_t host_budget(const ze::Runtime &rt, const std::vector<LayerPlan> &plan, bool dual, bool hugetlb) {
+uint64_t host_budget(const ze::Runtime &rt, const std::vector<LayerPlan> &plan, shared::BankRows banks,
+                     bool dual, bool hugetlb) {
   if (rt.ncards() != (dual ? 2u : 1u))
     throw std::invalid_argument("Nano residency needs a split for exactly two visible cards or one card without it");
-  if (plan.size() != layers) throw std::invalid_argument("expected 28 Nano MoE layers");
+  if (plan.size() != routed_layers || banks.size() != plan.size())
+    throw std::invalid_argument("expected 28 Nano MoE layers");
   std::set<uint32_t> seen;
   uint64_t count = 0;
-  for (const auto &p : plan) {
-    if (!seen.insert(p.layer).second || uint64_t(p.gpu) + p.host + p.disk != per_layer)
+  for (uint32_t i = 0; i < plan.size(); ++i) {
+    const auto &p = plan[i];
+    const auto width = banks.range(i).count;
+    if (p.layer >= draft_layer || width != per_layer || !seen.insert(p.layer).second ||
+        uint64_t(p.gpu) + p.host + p.disk != width)
       throw std::invalid_argument("duplicate layer or wrong expert count at layer " + std::to_string(p.layer));
     if (!p.order.empty()) {
       std::bitset<per_layer> ids;
@@ -288,11 +296,12 @@ void Residency::report_huge_pages(LoadInfo &info) const {
 
 Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerPlan> &plan,
                      std::span<const SplitTensor> split, bool hugetlb_arena, bool share_kv,
-                     std::shared_ptr<ExpertArena> shared_arena)
-    : dense_width(w.shape.hidden_dim), split_host(rt.ncards() == 2),
+                     std::shared_ptr<ExpertArena> shared_arena, shared::BankRows rows)
+    : banks(rows.size() ? rows : shared::BankRows(plan.size(), per_layer)),
+      dense_width(w.shape.hidden_dim), split_host(rt.ncards() == 2),
       host_(std::move(shared_arena)),
       pool_([&]() -> HostPool & {
-        const auto budget = host_budget(rt, plan, !split.empty(), hugetlb_arena);
+        const auto budget = host_budget(rt, plan, banks, !split.empty(), hugetlb_arena);
         if (!host_) host_ = std::make_shared<ExpertArena>(budget);
         return host_->pool;
       }()),
@@ -304,15 +313,18 @@ Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerP
   for (const auto &d : split)
     if (!descriptors.emplace(d.name, &d).second) throw std::invalid_argument(d.name + ": duplicate Nano split");
   ExpertLayout strides{};
-  experts.reserve(layers * per_layer);
+  experts.reserve(banks.experts());
   size_t owned = 0;
-  for (const auto &p : plan) {
+  for (uint32_t i = 0; i < plan.size(); ++i) {
+    const auto &p = plan[i];
+    const auto width = banks.range(i).count;
     if (!p.owned) {
-      experts.insert(experts.end(), per_layer, ResidentExpert{UINT32_MAX, 0, Tier::disk, nullptr, {}});
+      experts.insert(experts.end(), width, ResidentExpert{UINT32_MAX, 0, Tier::disk, nullptr, {}});
       continue;
     }
+    rows_by_layer_[p.layer] = banks.range(i);
     ++owned;
-    for (uint32_t slot = 0; slot < per_layer; ++slot) {
+    for (uint32_t slot = 0; slot < width; ++slot) {
       const auto id = p.order.empty() ? slot : p.order[slot];
       const auto tier = shared::TierCounts{p.gpu, p.host, p.disk}.at(slot);
       experts.push_back({p.layer, id, tier, nullptr, expert_spans(w, p.layer, id)});
@@ -374,8 +386,8 @@ Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerP
 }
 
 shared::SwapTables Residency::swap_tables() const {
-  return shared::build_swap_tables(layers, per_layer, [&](uint32_t row, uint32_t id) {
-    const auto &e = experts[size_t(row) * per_layer + id];
+  return shared::build_swap_tables(banks, [&](uint32_t i, uint32_t id) {
+    const auto &e = row(i)[id];
     return std::pair{e.tier, int32_t(e.slot)};
   });
 }
@@ -477,7 +489,7 @@ void Residency::load_device(ze::Runtime &rt, bool first) {
     const auto card_bytes = packed / cards;
     uint8_t *cache = nullptr, *cache1 = nullptr;
     if (share_kv_ && is_target) {
-      const uint64_t whole = shared::vm_cdiv(uint64_t(per_layer) * card_bytes, vm_blk_) * vm_blk_;
+      const uint64_t whole = shared::vm_cdiv(layer.size() * card_bytes, vm_blk_) * vm_blk_;
       const uint64_t fixed = p.gpu ? shared::vm_cdiv(uint64_t(p.gpu) * card_bytes, vm_blk_) * vm_blk_ : 0;
       for (uint32_t card = 0; card < cards; ++card) {
         auto *va = static_cast<uint8_t *>(rt.vm_reserve(card, whole));
@@ -539,20 +551,20 @@ void Residency::load_device(ze::Runtime &rt, bool first) {
     }
   };
   if (!draft_experts.empty()) load_layer(draft_experts, {0, per_layer, 0, 0}, false);
-  size_t off = 0;
-  for (const auto &p : layer_plans_) {
+  uint64_t count = draft_experts.size();
+  for (uint32_t i = 0; i < layer_plans_.size(); ++i) {
+    const auto &p = layer_plans_[i];
     if (p.owned) {
-      load_layer(std::span(experts).subspan(off, per_layer), p, true);
+      const auto entries = row(i);
+      count += entries.size();
+      load_layer(entries, p, true);
     } else if (share_kv_) {
       // Cache and routing tables use global MoE ordinals even on a group that owns a suffix.
       for (uint32_t c = 0; c < cards; ++c) vm_cache_floor_[c].emplace_back();
     }
-    off += per_layer;
   }
   // Loading continues on this context, so a failed free must abort it.
   rt.free(stage.release());
-  const auto count = std::count_if(layer_plans_.begin(), layer_plans_.end(),
-                                   [](const auto &p) { return p.owned; }) * per_layer + draft_experts.size();
   if (first) {
     uint64_t used = 0;
     for (const auto &piece : arena_.pieces()) used += piece.used;

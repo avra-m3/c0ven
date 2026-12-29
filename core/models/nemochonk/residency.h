@@ -78,14 +78,20 @@ struct ExpertArena {
 
 class Residency {
  public:
-  // rt must outlive this object. Other inputs are borrowed during loading. For two cards,
+  // rt and any bank offsets must outlive this object. Other inputs are borrowed during loading. For two cards,
   // supply one slice per loaded file tensor, including expert scales but excluding qscale.
   // hugetlb_arena permits reserved pages up to the plan's whole arena pieces.
   Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerPlan> &plan,
             std::span<const SplitTensor> split = {}, bool hugetlb_arena = false, bool share_kv = false,
-            std::shared_ptr<ExpertArena> shared_arena = {});
+            std::shared_ptr<ExpertArena> shared_arena = {}, shared::BankRows rows = {0, 0});
 
+  const shared::BankRows banks;
   shared::SwapTables swap_tables() const;
+  shared::BankRange checkpoint_row(uint32_t layer) const {
+    return layer < draft_layer ? rows_by_layer_[layer] : shared::BankRange{};
+  }
+  std::span<ResidentExpert> row(uint32_t i) { return banks.range(i).row(std::span(experts)); }
+  std::span<const ResidentExpert> row(uint32_t i) const { return banks.range(i).row(std::span(experts)); }
   std::span<const uint32_t> order(uint32_t row) const { return layer_plans_.at(row).order; }
   bool owns(uint32_t row) const { return layer_plans_.at(row).owned; }
   std::vector<ResidentExpert> experts;  // [plan row][expert ID], independent of cache slot
@@ -112,6 +118,7 @@ class Residency {
   const std::vector<shared::VmRegion<ze_physical_mem_handle_t>> &vm_cache_regions(uint32_t card) const;
 
  private:
+  std::array<shared::BankRange, draft_layer> rows_by_layer_{};
   struct TrunkLayout {
     uint64_t bytes = 0, stride = 0;
   };
