@@ -8,7 +8,8 @@ namespace engine::qwen4exp {
 using namespace qwen_family::detail;
 
 Model::Model(const std::string &path, const Options &opt) : Runtime(path, opt) {
-  initialize(path, {read_shape, shape_mismatches, module, ENGINE_QWEN4EXP_ROUTING_PROFILE, kTap, packet<MissJob>});
+  initialize(path, {read_shape, shape_mismatches, module, ENGINE_QWEN4EXP_ROUTING_PROFILE, kTap, packet<MissJob>,
+                    {.att_slots = Q_ATT_SLOTS, .chunked_gdn = true, .reuse_ple = false}});
 }
 
 std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, bool window, StepInput input) {

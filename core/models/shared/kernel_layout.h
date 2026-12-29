@@ -2,7 +2,6 @@
 #pragma once
 
 #include <algorithm>
-#include <cctype>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -46,16 +45,6 @@ struct RouteCapacity {
   }
 };
 
-namespace detail {
-
-inline std::string lower_label(uint32_t type) {
-  std::string s = ggml_type_label(type);
-  for (char &ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-  return s;
-}
-
-}  // namespace detail
-
 struct GemmLayout {
   std::string module;
   const char *kernel = "gemm";
@@ -68,8 +57,8 @@ struct GemmLayout {
   uint32_t groups_t(uint32_t rows) const { return (rows + tile_t - 1) / tile_t; }
 };
 
-inline GemmLayout select_gemm(const ze::ArchProfile &arch, bool bf16, uint32_t n, uint32_t k, uint32_t rows,
-                              uint32_t tm = 8, uint32_t tn = 2, uint32_t sg = 4, bool qwen4_band_rule = false) {
+inline GemmLayout select_gemm(const ze::ArchProfile &arch, bool bf16, uint32_t n, uint32_t k,
+                              uint32_t tm = 8, uint32_t tn = 2, uint32_t sg = 4) {
   GemmLayout g;
   g.module = bf16 ? "gemm_bf16" : "gemm_f16";
   if (tm != 8 || tn != 2) g.module += "_t" + std::to_string(tm) + "n" + std::to_string(tn);
@@ -78,7 +67,7 @@ inline GemmLayout select_gemm(const ze::ArchProfile &arch, bool bf16, uint32_t n
   g.tile_t = 8 * tm;
   g.local_x = arch.vector_sg * sg;
   const uint64_t bytes = static_cast<uint64_t>(n) * k * 2;
-  g.band = qwen4_band_rule ? (bytes >= (4u << 20) && rows >= 512 ? 4u : 0u) : (bytes > (18u << 20) ? 4u : 0u);
+  g.band = bytes > (18u << 20) ? 4u : 0u;
   return g;
 }
 
@@ -87,7 +76,7 @@ inline GemmLayout select_nano_gemm(const ze::ArchProfile &arch, uint32_t n, uint
   const bool small_t = rows <= 64;
   const uint32_t tm = (small_n || small_t) ? 4u : 8u;
   const uint32_t tn = small_n ? 1u : 2u;
-  GemmLayout g = select_gemm(arch, true, n, k, rows, tm, tn, 4u);
+  GemmLayout g = select_gemm(arch, true, n, k, tm, tn);
   g.band = (!small_n && !small_t && n >= 512 && rows >= 128) ? 4u : 0u;
   return g;
 }
@@ -235,7 +224,7 @@ struct QgemmLayout {
 inline QgemmLayout select_qgemm_gate_up(const ze::ArchProfile &arch, uint32_t type, uint32_t ff, uint32_t embd,
                                         bool file_layout, bool is_spirv, bool has_wide_module = true) {
   QgemmLayout out;
-  out.module = "qgemm_" + detail::lower_label(type) + (file_layout ? "_file" : "");
+  out.module = model_ops::qgemm_module(type, file_layout);
   const bool wide_type =
       file_layout ? (type == QT_IQ2_S) : (type == QT_IQ2_S || type == QT_IQ3_XXS || type == QT_IQ3_S);
   if (arch.prefer_qgemm_wide && !is_spirv && ff == 320 && embd == 2560 && has_wide_module && wide_type) {
@@ -249,7 +238,7 @@ inline QgemmLayout select_qgemm_gate_up(const ze::ArchProfile &arch, uint32_t ty
 inline QgemmLayout select_qgemm_down(const ze::ArchProfile &arch, uint32_t type, bool file_layout, bool allow_bands,
                                      bool has_banded_module = true) {
   QgemmLayout out;
-  out.module = "qgemm_" + detail::lower_label(type) + (file_layout ? "_file" : "");
+  out.module = model_ops::qgemm_module(type, file_layout);
   const bool band_type = (type == QT_Q5_K || type == QT_Q6_K);
   if (!file_layout && allow_bands && arch.prefer_qgemm_down_bands && has_banded_module && band_type) {
     out.module += "_banded";

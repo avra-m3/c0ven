@@ -98,7 +98,7 @@ void DflashRecorder::prompt(ze::List &L, DflashCardBuffers &D, const PromptPlan 
   const auto *count = &packed->n;
   const uint32_t E = shape.embd, kd = D.nkv * shape.head_dim, qd = D.nq * shape.head_dim;
   auto product = [&](const uint16_t *w, uint32_t n, uint32_t k, const uint16_t *x, uint32_t tn) {
-    const auto gl = kernel_layout::select_gemm(lib.arch(device), true, n, k, rows, 4, tn);
+    const auto gl = kernel_layout::select_gemm(lib.arch(device), true, n, k, 4, tn);
     if (trace) L.label("gemm_bf16 " + std::to_string(n) + "x" + std::to_string(k));
     L.launch(lib.get(device, gl.module, gl.kernel),
              {w, n, k, k, x, k, count, scratch, n, 0u, 0u, 1.f, nullptr, gl.band, 0u, 0u},

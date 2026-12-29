@@ -51,18 +51,18 @@ int main() {
 
   // GEMM layout selection and banding rules.
   {
-    const auto g = kl::select_gemm(b60, true, 2560, 4096, 1024);
+    const auto g = kl::select_gemm(b60, true, 2560, 4096);
     EXPECT(g.module == "gemm_bf16" && g.tile_n == 128 && g.tile_t == 64 && g.local_x == 64 && g.band == 4,
            "B60 default BF16 GEMM");
     EXPECT(g.groups_n(2560) == 20 && g.groups_t(1024) == 16, "GEMM group counts");
 
-    const auto gs = kl::select_gemm(b60, true, 324, 320, 64, 4, 2, 11);
+    const auto gs = kl::select_gemm(b60, true, 324, 320, 4, 2, 11);
     EXPECT(gs.module == "gemm_bf16_t4n2s11" && gs.tile_n == 352 && gs.tile_t == 32 && gs.local_x == 176 && gs.band == 0,
            "BF16 t4n2s11 GEMM");
 
-    const auto q4_small = kl::select_gemm(b60, false, 2048, 1024, 256, 8, 2, 4, true);
-    const auto q4_big = kl::select_gemm(b60, false, 2048, 1024, 512, 8, 2, 4, true);
-    EXPECT(q4_small.band == 0 && q4_big.band == 4, "qwen4 band threshold at 512 rows / 4 MiB");
+    EXPECT(kl::select_gemm(b60, false, 2048, 1024).band == 0, "Qwen4 gate stays unbanded");
+    EXPECT(kl::select_gemm(b60, false, 3072, 3072).band == 0, "dense GEMM at the band threshold");
+    EXPECT(kl::select_gemm(b60, false, 3072, 3104).band == 4, "dense GEMM above the band threshold");
 
     const auto nano_n = kl::select_nano_gemm(b60, 128, 2048, 256);
     const auto nano_t = kl::select_nano_gemm(b60, 512, 2048, 64);

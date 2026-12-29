@@ -59,6 +59,7 @@ void Runtime::initialize(const std::string &path, const Binding &binding) {
     throw std::runtime_error(path + ": this build cannot run a file of this shape: " + why);
   }
   default_profile_ = binding.default_profile;
+  prompt_layout_ = binding.prompt;
   if (opt_.max_ctx % shape_.idx_block) throw std::runtime_error("max_ctx must be a multiple of 4");
   const bool dflash = !opt_.draft_dir.empty() && shared::is_dflash_dir(opt_.draft_dir);
   if (!opt_.draft_dir.empty() && !dflash) mtp_shape_ = open_mtp_shape(opt_.draft_dir, shape_, gguf_, binding.module);

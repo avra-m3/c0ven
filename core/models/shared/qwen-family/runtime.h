@@ -206,6 +206,11 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   template <class Job>
   static constexpr Packet packet{std::extent_v<decltype(Job::ids)>, std::extent_v<decltype(Job::x)>, sizeof(Job)};
 
+  struct PromptLayout {
+    uint32_t att_slots;
+    bool chunked_gdn;
+    bool reuse_ple;
+  };
   struct Binding {
     Shape (*read)(const Metadata &, const Tensors &);
     std::vector<std::string> (*check)(const Shape &, const Tensors &);
@@ -213,6 +218,7 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
     const char *default_profile;
     shared::DfFeature feature;
     Packet misses;
+    PromptLayout prompt;
   };
 
   Runtime(const std::string &path, const Options &opt);
@@ -221,7 +227,6 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   std::vector<std::vector<Candidate>> step_rows(const StepIn *rows, uint32_t n, bool window, StepInput input);
 
   // Bound at open or on a new prompt width. Submission uses the recorded lists directly.
-  virtual void load_prompt(Card &card) = 0;
   virtual void record_steps(Card &card) = 0;
   virtual void record_mtp(Card &card, uint32_t width, uint32_t rest, bool chain) = 0;
   virtual void record_prompt(ze::List &list, Card &card, uint32_t width, uint32_t runs) = 0;
@@ -235,6 +240,9 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   struct MtpCard;
   struct DfCard;
   struct PromptCard;
+  struct PromptGemm;
+  enum Idle { idleA, idleB };
+  void load_prompt(Card &card);
 
   void wait_commit();  // until the last commit has run
   // rope_[slot] for a step whose first row of slot is at cell; check: refuse a cell of an image.
@@ -371,6 +379,7 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   Shape shape_;  // the file's sizes; those still fixed at build time equal it once the constructor has checked them
   std::string layer_module_, prompt_module_, df_module_, vision_module_;
   const char *default_profile_ = nullptr;
+  PromptLayout prompt_layout_{};
   std::unique_ptr<HostPool> host_pool_;
   GgufTensor token_embedding_;
   std::unique_ptr<ze::Runtime> rt_;

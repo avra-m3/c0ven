@@ -278,7 +278,7 @@ void Vision::encode(const Image &im, float *out, ze::Library &lib, Pool &pool) {
   auto vk = [&](uint32_t c, const char *name) { return lib.get(cards_[c]->dev, module_, name); };
   auto gemm = [&](uint32_t c, const uint8_t *w, uint32_t n, uint32_t k, uint32_t ldw, const uint16_t *x, uint32_t ldx,
                   const uint32_t *ntok, uint32_t rows, float *y) {
-    const auto gl = kernel_layout::select_gemm(lib.arch(cards_[c]->dev), true, n, k, rows);
+    const auto gl = kernel_layout::select_gemm(lib.arch(cards_[c]->dev), true, n, k);
     cards_[c]->list->launch(lib.get(cards_[c]->dev, gl.module, gl.kernel),
                                 {w, n, k, ldw, x, ldx, ntok, y, n, zero, zero, one, (uint16_t *)nullptr, gl.band, zero, zero},
                                 gl.groups_n(n), gl.groups_t(rows), 1, gl.local_x);

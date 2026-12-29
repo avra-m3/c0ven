@@ -37,13 +37,18 @@ inline uint16_t bf16_bits(float f) {
 // Lanes per row for matvec_bf16 (common.cl): 8 values per lane per read, so short rows share a sub-group.
 inline uint32_t bf16_lanes(uint32_t K) { return K >= 1024 ? 16 : K >= 256 ? 4 : 2; }
 
-// kernels/quant/matvec.cl's module for a weight type and lanes per row, for up to ntok tokens a weight read: 8, or 16
-// (the _t16 modules) past 8.
-inline std::string mv_module(uint32_t type, uint32_t lanes, uint32_t ntok = 1) {
-  std::string s = std::string("matvec_") + ggml_type_label(type) + "_l" + std::to_string(lanes);
-  if (ntok > 8) s += "_t16";
-  for (auto &c : s) c = (char)std::tolower(c);
+inline std::string lower_label(uint32_t type) {
+  std::string s = ggml_type_label(type);
+  for (char &ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
   return s;
+}
+
+inline std::string qgemm_module(uint32_t type, bool file = false) {
+  return "qgemm_" + lower_label(type) + (file ? "_file" : "");
+}
+
+inline std::string mv_module(uint32_t type, uint32_t lanes, uint32_t ntok = 1) {
+  return "matvec_" + lower_label(type) + "_l" + std::to_string(lanes) + (ntok > 8 ? "_t16" : "");
 }
 
 struct MvEntry {
@@ -78,9 +83,7 @@ inline std::string moe_module(uint32_t type, uint32_t W, bool down) {
                         type == QT_IQ2_XXS || type == QT_IQ2_XS || type == QT_IQ1_S || type == QT_IQ1_M ||
                         type == QT_Q2_K;
   if (!has) return "";
-  std::string s = std::string("moe_") + ggml_type_label(type) + "_g" + std::to_string(W);
-  for (auto &c : s) c = (char)std::tolower(c);
-  return s;
+  return "moe_" + lower_label(type) + "_g" + std::to_string(W);
 }
 
 inline std::string blk(uint32_t l, const char *name) { return "blk." + std::to_string(l) + "." + name; }
