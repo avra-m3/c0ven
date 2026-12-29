@@ -296,121 +296,95 @@ async def stream(model: Model, engine: Engine, request: Request, prompt: Prompt)
         }
 
     done_pieces: tuple[int, ...] = ()
+
+    def error(message: str) -> End:
+        return End(
+            Finish.ERROR,
+            len(prompt.ids),
+            generated,
+            cached,
+            error=message,
+            receive_gaps_ns=gap_summary(),
+            prompt_pieces=done_pieces,
+        )
+
     async with aclosing(engine.generate(prompt.ids, max_new, request.settings, prompt.images)) as events:
         async for event in events:
-            match event:
-                case protocol.Resume(reused=reused):
-                    cached = reused
-                case protocol.Tokens(ids=ids):
-                    if collect_timing and ids:
+            if isinstance(event, protocol.Resume):
+                cached = event.reused
+                continue
+            if isinstance(event, protocol.Error):
+                yield error(event.message)
+                return
+
+            # Parse the whole batch before emitting any of it: a malformed tool call rejects the batch.
+            try:
+                if isinstance(event, protocol.Tokens):
+                    if collect_timing and event.ids:
                         arrived = time.monotonic_ns()
                         if last_receive is not None:
                             gaps.append(arrived - last_receive)
                         last_receive = arrived
-                    generated += len(ids)
-                    try:
-                        pieces = list(parser.tokens(detok, ids, model.stop_ids))
-                    except ToolCallError as exc:
-                        yield End(
-                            Finish.ERROR,
-                            len(prompt.ids),
-                            generated,
-                            cached,
-                            error=str(exc),
-                            receive_gaps_ns=gap_summary(),
-                        )
-                        return
-                    for piece in pieces:
-                        if isinstance(piece, Content):
-                            out, hit = stops.push(piece.text)
-                            if out:
-                                yield Content(out)
-                            if hit is not None:
-                                yield End(
-                                    Finish.STOP_STRING,
-                                    len(prompt.ids),
-                                    generated,
-                                    cached,
-                                    stop_string=hit,
-                                    receive_gaps_ns=gap_summary(),
-                                    prompt_pieces=done_pieces,
-                                )
-                                return
-                        else:
-                            yield piece
-                case protocol.Done(finish=finish, reused=reused, prompt_ms=prompt_ms, decode_ms=decode_ms) as done:
-                    done_pieces = done.pieces
-                    cached = reused or cached
-                    try:
-                        tail = list(parser.feed(detok.flush()))
-                        tail.extend(parser.finish(cut=finish is not protocol.Finish.STOP))
-                    except ToolCallError as exc:
-                        yield End(
-                            Finish.ERROR,
-                            len(prompt.ids),
-                            generated,
-                            cached,
-                            error=str(exc),
-                            receive_gaps_ns=gap_summary(),
-                            prompt_pieces=done_pieces,
-                        )
-                        return
-                    for piece in tail:
-                        if isinstance(piece, Content):
-                            out, hit = stops.push(piece.text)
-                            if out:
-                                yield Content(out)
-                            if hit is not None:
-                                yield End(
-                                    Finish.STOP_STRING,
-                                    len(prompt.ids),
-                                    generated,
-                                    cached,
-                                    stop_string=hit,
-                                    receive_gaps_ns=gap_summary(),
-                                    prompt_pieces=done_pieces,
-                                )
-                                return
-                        else:
-                            yield piece
-                    if rest := stops.flush():
-                        yield Content(rest)
-                    why = {
-                        protocol.Finish.STOP: Finish.STOP,
-                        protocol.Finish.LENGTH: Finish.LENGTH,
-                        protocol.Finish.CANCEL: Finish.CANCEL,
-                    }[finish]
-                    if why is Finish.STOP and parser.calls:
-                        why = Finish.TOOL_CALLS
+                    generated += len(event.ids)
+                    pieces = list(parser.tokens(detok, event.ids, model.stop_ids))
+                elif isinstance(event, protocol.Done):
+                    done_pieces = event.pieces
+                    cached = event.reused or cached
+                    pieces = list(parser.feed(detok.flush()))
+                    pieces.extend(parser.finish(cut=event.finish is not protocol.Finish.STOP))
+                else:
+                    continue
+            except ToolCallError as exc:
+                yield error(str(exc))
+                return
+
+            for piece in pieces:
+                if not isinstance(piece, Content):
+                    yield piece
+                    continue
+                out, hit = stops.push(piece.text)
+                if out:
+                    yield Content(out)
+                if hit is not None:
                     yield End(
-                        why,
+                        Finish.STOP_STRING,
                         len(prompt.ids),
                         generated,
                         cached,
-                        prompt_ms=prompt_ms,
-                        decode_ms=decode_ms,
-                        queue_ms=done.queue_ms,
-                        steps=done.steps,
-                        drafts=done.drafts,
-                        accepted=done.accepted,
-                        lookup_drafts=done.lookup_drafts,
-                        lookup_accepted=done.lookup_accepted,
+                        stop_string=hit,
                         receive_gaps_ns=gap_summary(),
-                        prompt_pieces=done.pieces,
+                        prompt_pieces=done_pieces,
                     )
                     return
-                case protocol.Error(message=message):
-                    yield End(
-                        Finish.ERROR,
-                        len(prompt.ids),
-                        generated,
-                        cached,
-                        error=message,
-                        receive_gaps_ns=gap_summary(),
-                    )
-                    return
-                case _:
-                    pass
+
+            if not isinstance(event, protocol.Done):
+                continue
+            if rest := stops.flush():
+                yield Content(rest)
+            why = {
+                protocol.Finish.STOP: Finish.STOP,
+                protocol.Finish.LENGTH: Finish.LENGTH,
+                protocol.Finish.CANCEL: Finish.CANCEL,
+            }[event.finish]
+            if why is Finish.STOP and parser.calls:
+                why = Finish.TOOL_CALLS
+            yield End(
+                why,
+                len(prompt.ids),
+                generated,
+                cached,
+                prompt_ms=event.prompt_ms,
+                decode_ms=event.decode_ms,
+                queue_ms=event.queue_ms,
+                steps=event.steps,
+                drafts=event.drafts,
+                accepted=event.accepted,
+                lookup_drafts=event.lookup_drafts,
+                lookup_accepted=event.lookup_accepted,
+                receive_gaps_ns=gap_summary(),
+                prompt_pieces=event.pieces,
+            )
+            return
 
 
 async def collect(pieces: AsyncIterator[Piece | End]) -> Result:
