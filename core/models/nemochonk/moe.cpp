@@ -1258,12 +1258,6 @@ void Moe::finish_evictions() {
   m.evictions.clear();
 }
 
-void Moe::evict_expert(uint32_t layer_idx, uint32_t expert_id) {
-  const shared::LayerEvict one{layer_idx, 0, {expert_id}, {}};
-  prepare_evictions({&one, 1});
-  finish_evictions();
-}
-
 void Moe::move_expert_slot(uint32_t layer_idx, uint32_t from_slot, uint32_t to_slot) {
   auto &m = *impl_;
   if (layer_idx >= layers || from_slot >= N || to_slot >= N)

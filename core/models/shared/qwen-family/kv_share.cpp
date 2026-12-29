@@ -21,7 +21,6 @@ using shared::vm_cdiv;
 
 }  // namespace
 
-Runtime::Region &Runtime::kv_home(uint32_t x) { return group_card(kv_g_[x], 0).kv[x]; }
 const Runtime::Region &Runtime::kv_home(uint32_t x) const { return group_card(kv_g_[x], 0).kv[x]; }
 
 // Region x of the KV pool on a card: addresses for the whole pool, its fixed part backed (load_cards' warm-up runs a
