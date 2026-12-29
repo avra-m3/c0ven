@@ -271,34 +271,8 @@ REQD_SG __kernel void gdn_output(__global const float *o, __global const float *
     a8_store(vload2(sg_lane(), os + 32 * sg), oa + (ulong)r * (K + K / 8), K, lv * (Q_GDN_D / 32) + sg);
 }
 
-// The commit of a window's DeltaNet state: each run's accepted rows replayed on its slot's state from the window's u
-// (rows nch apart) and gb. Each group owns the same columns as gdn_recur.
-REQD_SG __kernel void gdn_commit(__global const float *u, uint nch, __global const float *gb, __global float *S,
-                                 ulong slot_stride, uint nkh, uint nvh, __global const CommitPlan *cp) {
-  __local float q[Q_GDN_D], k[Q_GDN_D];
-  const uint lv = get_group_id(0), tile = get_group_id(2), lid = get_local_id(0), p = lid % GDN_PARTS;
-  const uint j = tile * (Q_GDN_D / GDN_TILES) + lid / GDN_PARTS;
-  const uint kh = lv % nkh;
-  for (uint run = 0; run < cp->nruns; run++) {
-    __global const CommitRun *cr = cp->runs + run;
-    __global float *s = S + cr->slot * slot_stride + ((ulong)lv * Q_GDN_D + j) * Q_GDN_D;
-    float st[GDN_PER];
-    gdn_load(s, p, st);
-    for (uint r = cr->row0; r < cr->row0 + cr->n; r++) {
-      __global const float *ur = u + (ulong)r * nch;
-      barrier(CLK_LOCAL_MEM_FENCE);
-      if (lid < Q_GDN_D) {
-        q[lid] = ur[kh * Q_GDN_D + lid];
-        k[lid] = ur[(nkh + kh) * Q_GDN_D + lid];
-      }
-      barrier(CLK_LOCAL_MEM_FENCE);
-      float v = ur[(2 * nkh + lv) * Q_GDN_D + j];
-      float decay = exp(gb[(ulong)r * 2 * nvh + lv]), beta = gb[(ulong)r * 2 * nvh + nvh + lv];
-      (void)gdn_step(st, p, k, q, v, decay, beta);
-    }
-    gdn_store(s, p, st);
-  }
-}
+#include "qwen-family/gdn_commit.h"
+
 // Sparse attention (section 3). Local query head lh reads KV head lh / (nq / nkv).
 
 #include "qwen-family/decode_keys.h"
