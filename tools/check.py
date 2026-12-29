@@ -1958,7 +1958,8 @@ class Check:
         model_var = "QWEN4_35B_GGUF" if self.qwen4 else "FLASH_MODEL"
         env = self._gpu_env() | {model_var: str(self.args.model)}
         test = "qwen4_kl_test" if self.qwen4 else "kl_test"
-        base = self.b / "reference/qwen4-kl-base-bf16.bin" if self.qwen4 else self.ref_dir / "kl-base-bf16.bin"
+        spec = check_cases.profile_for(self.args.test_profile)
+        base = (self.b / "reference" if spec.bundled else self.ref_dir) / spec.kl_base
         root = self.out.parent if self.pieces else self.out
         dumps = {arm: root / f"{prefix}-{arm}.bin" for arm in "AB"}
         for arm, dump in dumps.items():
