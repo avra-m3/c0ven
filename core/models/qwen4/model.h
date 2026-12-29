@@ -306,6 +306,9 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
     bool host_only = false;
   };
   static constexpr uint32_t kNoExpert = UINT32_MAX;
+  void join_round();
+  void discard_round();
+  void upload_maps(uint32_t layer);
   void swap_maps(const SwapPlan &w);
   uint32_t apply_round();  // the last round's choice; returns the swaps and refills made
   void start_round(std::vector<float> use = {}, uint32_t max_swaps = 0);  // a thread readies the choice behind the steps
@@ -346,12 +349,6 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   void finish_remap();
   void reap_remap();
   void plan_refills(uint32_t max);
-  struct PieceMove {
-    uint8_t *to;
-    const uint8_t *from;
-    uint64_t bytes;
-  };
-  void refill_maps(const SwapPlan &w, std::vector<PieceMove> &moves);
   void install_copies();
   void log_share(const char *why, std::chrono::steady_clock::time_point t0 = {});
   void fill_piece(uint32_t l, uint32_t e, uint8_t *piece);  // expert e's matrices from the file, as the arena holds them

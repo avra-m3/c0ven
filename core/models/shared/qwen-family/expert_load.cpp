@@ -103,6 +103,31 @@ void place_experts(HostLayer &hl, const ExpertPlacement &plan, std::span<const u
   while (hl.pieces.size() < positions) hl.pieces.push_back(hl.pieces.size() < cap ? piece(payload) : nullptr);
 }
 
+// Fill holes from the end, in descending staging order. Several holes can take
+// the same survivor in turn. Parallel copies must all read its original piece.
+void HostLayer::refill(uint32_t in, int32_t slot, bool cold, std::vector<PieceMove> &moves) {
+  auto &map = pending;
+  const uint32_t pos = uint32_t(map.stage_of[in]), last = uint32_t(map.uncached.size()) - 1;
+  if (pos != last) {
+    const uint32_t x = map.uncached[last];
+    if (cold) {
+      std::swap(map.pieces[pos], map.pieces[last]);
+    } else {
+      uint8_t *p = map.pieces[pos];
+      moves.push_back({p, arena[x], 2 * gate_bytes + down_bytes});
+      map.arena[x] = p;
+      map.weights[x] = view(p);
+    }
+    map.stage_of[x] = int32_t(pos);
+    map.uncached[pos] = x;
+  }
+  map.uncached.pop_back();
+  map.stage_of[in] = -1;
+  map.arena[in] = nullptr;
+  map.weights[in] = {};
+  map.slot_of[in] = slot;
+}
+
 std::array<DiskSpan, 3> HostLayer::spans(uint32_t expert) const {
   if (expert >= slot_of.size()) throw std::out_of_range("invalid cold expert ID");
   auto offsets = matrices;

@@ -1,12 +1,61 @@
 // Expert batch errors, bounded cold leases and staging from the checkpoint layout.
 #include <unistd.h>
 
+#include <cstring>
+
+#include "models/shared/expert_movement.h"
+
 #include "models/shared/qwen-family/expert_batch.h"
 #include "models/shared/qwen-family/expert_load.h"
 #include "quant.h"
 #include "test_util.h"
 
 namespace {
+
+void staging() {
+  using namespace engine;
+  const shared::ExpertBank bank{5, 2, 3, 1, 4, 2, 4};
+  const GgufTensor gate{"gate", QT_F16, {4, 2, 3}, 0, 1, 48}, up{"up", QT_F16, {4, 2, 3}, 0, 65, 48};
+  const GgufTensor down{"down", QT_F32, {2, 4, 3}, 0, 129, 96};
+  for (bool cold : {false, true}) {
+    qwen_family::HostLayer layer(bank, gate, up, down);
+    layer.cache_layout(1);
+    uint8_t arena[3][64]{{1}, {2}, {3}};
+    unsigned next = 0;
+    qwen_family::place_experts(layer, {0, 3, 3}, {}, [&](uint64_t bytes) {
+      EXPECT(bytes == 64 && next < 3, "piece size");
+      return arena[next++];
+    });
+    std::vector<qwen_family::HostLayer::PieceMove> copies;
+    auto prepare = [&] {
+      layer.prepare();
+      layer.refill(1, 0, cold, copies);
+      layer.refill(0, 1, cold, copies);
+    };
+    auto old = [&] {
+      EXPECT(layer.uncached.size() == 3 && layer.stage_of[2] == 2 && layer.slot_of[1] == -1 &&
+                 layer.weights[2].gate == arena[2], "published before both uploads");
+    };
+    shared::ExpertMovement failed;
+    try {
+      failed.publish(2, prepare, [&](size_t c) {
+        old();
+        if (c) throw std::runtime_error("rank 1");
+      }, [&] { layer.publish(); });
+      EXPECT(false, "ignored upload failure");
+    } catch (const std::runtime_error &) {
+    }
+    old();
+    copies.clear();
+    shared::ExpertMovement movement;
+    movement.publish(2, prepare, [&](size_t) { old(); }, [&] { layer.publish(); });
+    EXPECT(copies.size() == (cold ? 0 : 2), "wrong staging copies");
+    for (auto it = copies.rbegin(); it != copies.rend(); ++it) std::memcpy(it->to, it->from, it->bytes);
+    EXPECT(layer.uncached.size() == 1 && layer.uncached.front() == 2 && layer.stage_of[2] == 0 &&
+               layer.slot_of[0] == 1 && layer.slot_of[1] == 0 && layer.weights[2].gate == layer.pieces[0] &&
+               layer.weights[2].gate[0] == 3, "parallel compaction lost the last expert");
+  }
+}
 
 void cold_experts() {
   using namespace engine;
@@ -58,6 +107,7 @@ void cold_experts() {
 }  // namespace
 
 int main() {
+  staging();
   char path[] = "qwen4_expert_read.XXXXXX";
   const int fd = mkstemp(path);
   EXPECT(fd >= 0, "creating the empty shard failed");

@@ -405,18 +405,10 @@ void Model::load_cards(bool first) {
 void Model::sleep() {
   if (asleep_) return;
   wait_commit();
-  movement_.join_swap();
+  join_round();
   settle_moves();
   finish_remap();
-  // A swap round's choice not yet applied: its pieces go back to the spares; its halves were for these cards.
-  for (const SwapPlan &w : swap_next_) {
-    const HostLayer &hl = *host_layers_[w.l];
-    if (w.piece) spares_[cold_ ? 0 : align256(2 * hl.gate_bytes + hl.down_bytes)].push_back(w.piece);
-  }
-  swap_next_.clear();
-  evict_next_.clear();  // its victims stay cached; their pieces stay free positions
-  next_copies_.clear();
-  retired_.clear();
+  discard_round();
   vision_.unbind();
   for (auto &card : cards_) {
     for (auto &[w, ts] : card->trace) rt_->free(ts);
@@ -1511,6 +1503,7 @@ bool step_fits_ring(const StepIn *rows, uint32_t n, bool streamed, uint32_t row_
 }
 
 std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, bool window, StepInput input) {
+  movement_.require_valid();
   if (n == 0 || n > STEP_MAX_ROWS) throw std::runtime_error("a step takes 1 to STEP_MAX_ROWS rows");
   const bool head = input != StepInput::prompt_prefix;
   if (!head && n != STEP_MAX_RUN) throw std::logic_error("a prompt prefix must fill its window");
