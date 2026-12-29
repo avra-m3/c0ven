@@ -64,12 +64,6 @@ class KvShareVm {
     return cache_slots(l, cards.at(0).cache.at(l).blocks.size());
   }
 
-  uint32_t max_cap() const {
-    uint32_t cap = 0;
-    for (const auto &s : kv_specs) cap = std::max(cap, s.cap);
-    return cap;
-  }
-
   uint32_t own_pages() const {
     if (kv_specs.empty()) return 0;
     uint32_t own = UINT32_MAX;

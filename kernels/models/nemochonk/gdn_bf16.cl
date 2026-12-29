@@ -8,11 +8,6 @@
 #include "nano_hc.h"
 #include "step.h"
 
-__kernel void gdn_project(__global const float *m, __global ushort *x) {
-  ulong i = get_group_id(1) * get_global_size(0) + get_global_id(0);
-  x[i] = f32_to_bf16(m[i]);
-}
-
 static inline uint gdn_first(__global const StepPlan *step, uint t) {
   while (t && step->rows[t - 1].slot == step->rows[t].slot) --t;
   return t;

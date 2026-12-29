@@ -140,7 +140,6 @@ class Moe {
   // Return borrowed slots to their backing tiers. Only host-bound victims require a download.
   void prepare_evictions(std::span<const shared::LayerEvict> plan);
   void finish_evictions();
-  void evict_expert(uint32_t layer_idx, uint32_t expert_id);
   void move_expert_slot(uint32_t layer_idx, uint32_t from_slot, uint32_t to_slot);
 
  private:

@@ -333,15 +333,6 @@ struct Exchange {
   }
 };
 
-// The caller supplies lists in submission order. Host work may signal events
-// between submission and the completion waits.
-template <class ListAt>
-void submit_step(const EventPool *events, uint32_t count, ListAt list_at) {
-  if (events)
-    for (uint32_t i = 0; i < events->size(); ++i) ZE_CHECK(zeEventHostReset((*events)[i]));
-  for (uint32_t i = 0; i < count; ++i) list_at(i).execute();
-}
-
 template <class ListAt>
 void wait_step(uint32_t count, ListAt list_at) {
   for (uint32_t i = 0; i < count; ++i) list_at(i).synchronize();

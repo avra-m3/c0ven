@@ -728,15 +728,6 @@ void Mixers::write_pages(const uint32_t *pages, uint32_t n, const uint8_t *src) 
   for (auto &c : m.cards) c->list.synchronize();
 }
 
-GDP::Cache Mixers::gdp_cache(uint32_t schedule_index, uint32_t slot) {
-  auto &card = *impl_->cards.front();
-  const auto index = card.layers.at(schedule_index).gdp;
-  if (impl_->pair || index == gdp_layers) throw std::invalid_argument("expected a single-card Nano GDP layer");
-  if (slot >= impl_->mapped.size()) throw std::invalid_argument("invalid Nano slot");
-  auto *cache = card.state<1>(slot) + index;
-  return {cache->history, cache->state};
-}
-
 void Mixers::capture_cells(uint32_t *host_cells, float *host_scores) {
   impl_->capture = host_cells;
   impl_->scores = host_scores;

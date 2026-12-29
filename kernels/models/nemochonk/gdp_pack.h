@@ -86,29 +86,3 @@ REQD_SG __kernel void p_gdp_conv_pack_wy(__global const ushort *x, __global cons
     v0 = v1; v1 = v2; v2 = v3;
   }
 }
-
-// Grid: (nvh, rows, 1), local: 128.
-// Packs Nano's FP32 u [rows, nvh*(128 + 3*128 + 3*64)] and gb [rows, 4*nvh] into
-// 3*rows standard GDN steps: u16 [3*rows, nvh*(128+128+64)] and gb3 [3*rows, 2*nvh].
-__kernel void p_gdp_pack_wy(__global const float *u, uint src_nch, __global const float *gb,
-                            uint nvh, __global half *u16, __global float *gb3) {
-  const uint h = get_group_id(0), t = get_group_id(1), d = get_local_id(0);
-  const uint dst_nch = nvh * (2 * GDN_K + GDN_V);
-  __global const float *ur = u + (ulong)t * src_nch;
-  __global const float *gr = gb + (ulong)t * (1 + GDN_U) * nvh;
-  const float qv = ur[h * GDN_K + d];
-  for (uint s = 0; s < GDN_U; s++) {
-    const ulong step = (ulong)t * GDN_U + s;
-    __global half *dst = u16 + step * dst_nch;
-    dst[h * GDN_K + d] = (s == GDN_U - 1) ? convert_half(qv) : (half)0.0h;
-    dst[(nvh + h) * GDN_K + d] = convert_half(ur[(nvh + h * GDN_U + s) * GDN_K + d]);
-    if (d < GDN_V) {
-      dst[2 * nvh * GDN_K + h * GDN_V + d] =
-          convert_half(ur[(1 + GDN_U) * nvh * GDN_K + (h * GDN_U + s) * GDN_V + d]);
-    }
-    if (d == 0) {
-      gb3[step * 2 * nvh + h] = (s == 0) ? gr[h] : 0.0f;
-      gb3[step * 2 * nvh + nvh + h] = gr[nvh + h * GDN_U + s];
-    }
-  }
-}

@@ -362,7 +362,6 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   const Card &group_card(uint32_t g, uint32_t c) const { return *cards_[groups_[g].devs[c]]; }
   Card &home(uint32_t l) { return group_card(layer_group_[l], 0); }
   const Card &home(uint32_t l) const { return group_card(layer_group_[l], 0); }
-  Region &kv_home(uint32_t x);
   const Region &kv_home(uint32_t x) const;
 
   Options opt_;
