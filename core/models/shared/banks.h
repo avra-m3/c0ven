@@ -1,7 +1,7 @@
 // Routed expert geometry at open. Only target banks enter the flat placement and routing tables.
 #pragma once
 
-#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <stdexcept>
@@ -82,6 +82,28 @@ class BankLayout {
   std::vector<uint32_t> cuts_;
   std::vector<ExpertBank> draft_;
   std::vector<uint32_t> offsets_;
+};
+
+// Non-owning row index for a checked layout, or the rectangular tables of direct callers.
+class BankRows {
+ public:
+  BankRows(const BankLayout &layout) : offsets_(layout.offsets()), size_(uint32_t(layout.target().size())) {}
+  BankRows(BankLayout &&) = delete;
+  BankRows(size_t size, uint32_t width) : size_(uint32_t(size)), width_(width) {
+    if (size && (!width || size > UINT32_MAX / width)) throw std::invalid_argument("invalid uniform bank layout");
+  }
+
+  uint32_t size() const { return size_; }
+  uint32_t experts() const { return width_ ? size_ * width_ : (offsets_.empty() ? 0 : offsets_.back()); }
+  BankRange range(uint32_t i) const {
+    if (i >= size_) throw std::out_of_range("invalid expert bank");
+    if (width_) return {i * width_, width_};
+    return {offsets_[i], offsets_[i + 1] - offsets_[i]};
+  }
+
+ private:
+  std::span<const uint32_t> offsets_;
+  uint32_t size_, width_ = 0;
 };
 
 }  // namespace engine::shared
