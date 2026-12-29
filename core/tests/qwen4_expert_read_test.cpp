@@ -85,7 +85,7 @@ void cold_experts() {
     EXPECT(false, "bound an incomplete matrix");
   } catch (const std::invalid_argument &) {
   }
-  qwen_family::ExpertLeases leases{&store, {}};
+  qwen_family::ExpertLeases leases(&store);
   const auto w = leases.get(layer, 1);
   EXPECT(leases.get(layer, 1).gate == w.gate, "repeated row borrowed a second slot");
   EXPECT(w.gate[0] == 17 && w.up[0] == 81 && w.down[0] == 161, "wrong span offset");
@@ -100,7 +100,20 @@ void cold_experts() {
     for (uint32_t i = 0; i < 16; ++i)
       EXPECT(stage[pair.down_off + i] == 161 + 8 * (i / 4) + 4 * rank + i % 4, "down row slice");
   }
-  leases.held.clear();
+  try {
+    leases.get(layer, 2);
+    EXPECT(false, "returned the first slot before retirement");
+  } catch (const std::runtime_error &) {
+  }
+  leases.retire();
+  const auto spans = layer.matrices;
+  layer.matrices[1].offset = data.size();
+  try {
+    leases.get(layer, 2);
+    EXPECT(false, "accepted truncated up matrix");
+  } catch (const std::runtime_error &) {
+  }
+  layer.matrices = spans;
   EXPECT(leases.get(layer, 2).down[0] == 193, "the next layer could not reuse the ring");
 }
 

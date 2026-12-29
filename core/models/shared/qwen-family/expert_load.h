@@ -4,7 +4,6 @@
 #include <array>
 #include <functional>
 #include <span>
-#include <map>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -13,6 +12,7 @@
 #include "load/direct.h"
 #include "load/gguf.h"
 #include "models/shared/banks.h"
+#include "models/shared/expert_misses.h"
 #include "models/shared/expert_residency.h"
 #include "ze/ze.h"
 
@@ -62,11 +62,14 @@ struct HostLayer : ExpertMap {
 };
 
 // One layer's CPU jobs borrow a lease per distinct cold expert until compute_many returns.
-struct ExpertLeases {
-  shared::ExpertResidency *storage = nullptr;
-  std::map<uint32_t, DiskBacking::Lease> held;
-
+class ExpertLeases {
+ public:
+  explicit ExpertLeases(shared::ExpertResidency *store) : leases_(store ? &store->backing() : nullptr) {}
   ExpertWeights get(const HostLayer &layer, uint32_t expert);
+  void retire() noexcept { leases_.retire(); }
+
+ private:
+  shared::MissLeases leases_;
 };
 
 std::vector<std::unique_ptr<HostLayer>> bind_experts(const GgufModel &file, const shared::BankLayout &banks);

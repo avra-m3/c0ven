@@ -148,10 +148,8 @@ ExpertWeights HostLayer::view(const uint8_t *p) const {
 ExpertWeights ExpertLeases::get(const HostLayer &layer, uint32_t e) {
   if (e >= layer.weights.size()) throw std::out_of_range("invalid expert miss");
   if (layer.weights[e].gate) return layer.weights[e];
-  if (!storage || layer.slot_of[e] >= 0) throw std::logic_error("no backing for expert miss");
-  auto [it, fresh] = held.try_emplace(e);
-  auto &lease = it->second;
-  if (fresh) lease = storage->backing().acquire(layer.spans(e));
+  if (layer.slot_of[e] >= 0) throw std::logic_error("cached expert in miss list");
+  const auto &lease = leases_.acquire(e, [&](uint32_t id) { return layer.spans(id); });
   ExpertWeights w{lease.part(0).data(), lease.part(1).data(), lease.part(2).data(), layer.down_parts};
   w.row_major_down = true;
   return w;
