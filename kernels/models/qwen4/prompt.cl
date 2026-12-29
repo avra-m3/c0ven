@@ -21,41 +21,6 @@
 #include "math.h"
 
 #include "qwen-family/kv16.h"
-#include "qwen-family/rotary.h"
-
-// The table's entry for chunk row t.
-static inline uint pos_entry(__global const PromptPlan *pp, uint t) { return pp->pos0 % Q_IDX_BLOCK + t; }
-
-static inline void q8_0_store(__local const float *x, __global uchar *dst) {
-  float amax = 0.0f;
-  for (uint i = 0; i < 32; i++) amax = fmax(amax, fabs(x[i]));
-  float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
-  vstore_half(d, 0, (__global half *)dst);
-  for (uint i = 0; i < 32; i++) ((__global char *)dst)[2 + i] = (char)round(x[i] * id);
-}
-
-static inline void q8_0_store_local(__local const float *x, __local uchar *dst) {
-  float amax = 0.0f;
-  for (uint i = 0; i < 32; i++) amax = fmax(amax, fabs(x[i]));
-  float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
-  vstore_half(d, 0, (__local half *)dst);
-  for (uint i = 0; i < 32; i++) ((__local char *)dst)[2 + i] = (char)round(x[i] * id);
-}
-
-// The same block from 8 lanes at once (lane d < 8 quantises x + 32 d), written as 17 16-byte words by lanes d < 17
-// (the streamed path's staging and resident copy, p_attn_prep). All 256 lanes of the group call it; scratch holds
-// the head's KV_HEAD_BYTES.
-static inline void q8_0_store_head(__local const float *x, __local uint4 *scratch, __global uchar *dst, uint d) {
-  if (d < Q_ATT_D / 32) q8_0_store_local(x + 32 * d, (__local uchar *)scratch + d * Q8_BLOCK);
-  barrier(CLK_LOCAL_MEM_FENCE);
-  if (d < KV_HEAD_BYTES / 16) ((__global uint4 *)dst)[d] = scratch[d];
-  barrier(CLK_LOCAL_MEM_FENCE);
-}
-
-static inline float q8_0_load(__global const uchar *row, uint d) {
-  __global const uchar *b = row + (d / 32) * Q8_BLOCK;
-  return vload_half(0, (__global const half *)b) * (float)((__global const char *)b)[2 + d % 32];
-}
 
 #define ROW_OR_RETURN(t) \
   if ((t) >= pp->n) return;
@@ -233,25 +198,13 @@ __kernel void p_take_last(__global const float *R, __global const PromptPlan *ru
 }
 // Gated DeltaNet: the convolution, norms and gates. Channels of m and u as in layer.cl.
 
+#include "qwen-family/convolution.h"
+
 // u[t][ch] = silu(conv over m at positions p-3 .. p): rows of the chunk, or the state for positions before it.
 // Groups (ceil(nch / 64), T), 64.
 __kernel void p_gdn_conv(__global const float *m, __global const float *w, __global const float *state,
                          ulong slot_stride, uint nch, __global const PromptPlan *runs, __global float *u) {
-  uint ch = get_global_id(0), t = get_group_id(1);
-  RUN_OF_ROW(t)
-  m += (ulong)pp->row0 * nch;
-  u += (ulong)pp->row0 * nch;
-  if (ch >= nch) return;
-  uint pos = pp->pos0 + t;
-  __global const float *st = state + pp->slot * slot_stride;
-  float mv[Q_GDN_CONV];
-  for (uint d = 1; d <= Q_GDN_HIST; d++)
-    mv[Q_GDN_HIST - d] = t >= d ? m[(ulong)(t - d) * nch + ch] : st[((pos + Q_GDN_HIST - d) % Q_GDN_HIST) * nch + ch];
-  mv[Q_GDN_HIST] = m[(ulong)t * nch + ch];
-  __global const float *k = w + ch * Q_GDN_CONV;
-  float acc = k[0] * mv[0];
-  for (uint j = 1; j < Q_GDN_CONV; j++) acc += k[j] * mv[j];
-  u[(ulong)t * nch + ch] = silu(acc);
+  gdn_conv_prompt(m, w, state, slot_stride, nch, runs, u);
 }
 
 // The state keeps m at position p in slot p % Q_GDN_HIST: the chunk's last Q_GDN_HIST rows go in. Groups ceil(nch / 64), 64.
@@ -310,6 +263,8 @@ __kernel void p_gdn_out(__global const float *raw, __global const float *z, __gl
 // Groups (nq + nkv, T), 256.
 // The queries also go out as fp16 scaled by 1/16 to qt, dimension-major with hp slots per dimension, Q_ATT_SLOTS a KV
 // head (p_attn_xmx).
+#include "qwen-family/prompt_keys.h"
+
 __kernel void p_attn_prep(__global float *Q, __global const float *K, __global const float *V,
                           __global const float *qn, __global const float *kn, uint nq, uint nkv, __global uchar *kc,
                           __global uchar *vc, __global const uint *pt, uint npp, __global const PromptPlan *runs,
@@ -318,54 +273,8 @@ __kernel void p_attn_prep(__global float *Q, __global const float *K, __global c
                           uint yh) {
   __local float x[Q_ATT_D], y[Q_ATT_D], red[64];
   __local uint4 blk[KV_HEAD_BYTES / 16];
-  uint g = get_group_id(0), t = get_group_id(1), d = get_local_id(0);
-  RUN_OF_ROW(t)
-  __global const uint *ppos = ppos_all + (ulong)ri * pstride;
-  const ulong r0 = pp->row0;
-  Q += r0 * nq * 2 * Q_ATT_D;
-  K += r0 * nkv * Q_ATT_D;
-  V += r0 * nkv * Q_ATT_D;
-  qt += r0 * Q_ATT_D * hp;
-  uint pos = pp->pos0 + t;
-  bool is_q = g < nq;
-  __global float *q = Q + (ulong)t * nq * 2 * Q_ATT_D;
-  float v = is_q ? q[g * 2 * Q_ATT_D + d] : K[((ulong)t * nkv + g - nq) * Q_ATT_D + d];
-  float ss = wg_sum(v * v, red);
-  x[d] = v * rsqrt(ss / (float)Q_ATT_D + Q_EPS) * (is_q ? qn[d] : kn[d]);
-  barrier(CLK_LOCAL_MEM_FENCE);
-  float r = rope_at(x, d, ppos, pos_entry(pp, t), fs, yl, yh);
-  if (is_q) {
-    q[g * 2 * Q_ATT_D + d] = r;
-    const uint slot = g / (Q_ATT_H / Q_ATT_KV) * Q_ATT_SLOTS + g % (Q_ATT_H / Q_ATT_KV);
-    qt[((ulong)t * Q_ATT_D + d) * hp + slot] = convert_half(r * Q_ATT_SCALE);
-    return;
-  }
-  uint c = g - nq;
-  const uint page = kv_page(pt, npp, pp->slot, pos);
-  ulong cell = (kv_cell(page, pos) * nkv + c) * KV_HEAD_BYTES;
-  // Streamed (kh given): kh and vh are the chunk's staging, [row][nkv] (p_kv_flush copies it to the host copy), and
-  // the resident copy is written where the page has one (layer.cl, kvs_claim).
-  const uint rs = kh ? where[page] : KV_NO_PAGE;
-  ulong rcell = rs != KV_NO_PAGE ? (kv_cell(rs, pos) * nkv + c) * KV_HEAD_BYTES : 0;
-  if (kh) cell = ((r0 + t) * nkv + c) * KV_HEAD_BYTES;
-  __global uchar *k1 = (kh ? kh : kc) + cell, *v1 = (kh ? vh : vc) + cell;
-  y[d] = r;
-  barrier(CLK_LOCAL_MEM_FENCE);
-  if (kh) {
-    q8_0_store_head(y, blk, k1, d);
-    if (rs != KV_NO_PAGE && d < KV_HEAD_BYTES / 16) ((__global uint4 *)(kc + rcell))[d] = blk[d];
-  } else if (d < Q_ATT_D / 32) {
-    q8_0_store(y + 32 * d, k1 + d * Q8_BLOCK);
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
-  y[d] = V[((ulong)t * nkv + c) * Q_ATT_D + d];
-  barrier(CLK_LOCAL_MEM_FENCE);
-  if (kh) {
-    q8_0_store_head(y, blk, v1, d);
-    if (rs != KV_NO_PAGE && d < KV_HEAD_BYTES / 16) ((__global uint4 *)(vc + rcell))[d] = blk[d];
-  } else if (d < Q_ATT_D / 32) {
-    q8_0_store(y + 32 * d, v1 + d * Q8_BLOCK);
-  }
+  prepare_prompt_heads(Q, K, V, qn, kn, nq, nkv, kc, vc, pt, npp, runs, ppos_all, pstride, qt, hp, kh, vh, where,
+                       fs, yl, yh, x, y, red, blk);
 }
 
 // Streamed: the chunk's new K and V cells from p_attn_prep's staging (sk, sv: [row][nkv] heads) to the host copies.
@@ -375,18 +284,7 @@ __kernel void p_attn_prep(__global float *Q, __global const float *K, __global c
 // out as runs of whole lines. Groups (rows / 16), 256.
 __kernel void p_kv_flush(__global const uint4 *sk, __global const uint4 *sv, __global uchar *hk, __global uchar *hv,
                          __global const uint *pt, uint npp, uint nkv, __global const PromptPlan *runs) {
-  const uint W = nkv * KV_HEAD_BYTES / 16, t0 = get_group_id(0) * 16;
-  for (uint i = get_local_id(0); i < 2 * 16 * W; i += get_local_size(0)) {
-    const bool is_v = i >= 16 * W;
-    const uint j = is_v ? i - 16 * W : i, t = t0 + j / W, w = j % W;
-    uint ri = 0;
-    while (ri + 1 < PROMPT_MAX_RUNS && t >= runs[ri].row0 + runs[ri].n) ri++;
-    __global const PromptPlan *pp = runs + ri;
-    if (t < pp->row0 || t - pp->row0 >= pp->n) continue;
-    const uint pos = pp->pos0 + (t - pp->row0);
-    const ulong cell = kv_cell(kv_page(pt, npp, pp->slot, pos), pos) * nkv * KV_HEAD_BYTES;
-    ((__global uint4 *)((is_v ? hv : hk) + cell))[w] = (is_v ? sv : sk)[(ulong)t * W + w];
-  }
+  flush_prompt_kv(sk, sv, hk, hv, pt, npp, nkv, runs);
 }
 
 // The indexer's keys are split by position between the cards as in the decode step (layer.cl): block b belongs to
@@ -398,24 +296,7 @@ __kernel void p_idx_prep(__global float *iq, __global const float *qn, __global 
                          uint npp, __global const PromptPlan *runs, __global const uint *ppos_all, uint pstride,
                          uint c, uint C, float fs, uint yl, uint yh) {
   __local float x[Q_IDX_D], red[64];
-  uint g = get_group_id(0), t = get_group_id(1), d = get_local_id(0);
-  RUN_OF_ROW(t)
-  __global const uint *ppos = ppos_all + (ulong)ri * pstride;
-  uint pos = pp->pos0 + t, b = pos / Q_IDX_BLOCK;
-  __global float *r = iq + ((ulong)pp->row0 + t) * (Q_IDX_H + 1) * Q_IDX_D;
-  if (g < Q_IDX_H) {
-    float v = r[g * Q_IDX_D + d];
-    float ss = wg_sum(v * v, red);
-    x[d] = v * rsqrt(ss / (float)Q_IDX_D + Q_EPS) * qn[d];
-    barrier(CLK_LOCAL_MEM_FENCE);
-    r[g * Q_IDX_D + d] = rope_at(x, d, ppos, pos_entry(pp, t), fs, yl, yh);
-    return;
-  }
-  if (b % C != c) return;
-  x[d] = r[Q_IDX_H * Q_IDX_D + d];
-  barrier(CLK_LOCAL_MEM_FENCE);
-  ulong lp = kv_cell(kv_page(pt, npp, pp->slot, pos) / C, pos);
-  if (d < Q_IDX_D / 32) q8_0_store(x + 32 * d, raw + lp * IDX_KEY_BYTES + d * Q8_BLOCK);
+  prompt_index_key(iq, qn, raw, pt, npp, runs, ppos_all, pstride, c, C, fs, yl, yh, x, red);
 }
 
 // Pools every block of this card the chunk completes: block b = pos0 / 4 + group, when 4b + 3 lies in the chunk;
@@ -424,20 +305,7 @@ __kernel void p_idx_pool(__global const uchar *raw, __global const uint *pt, uin
                          __global float *pooled, __global const PromptPlan *runs, __global const uint *ppos_all,
                          uint pstride, uint c, uint C, float fs, uint yl, uint yh) {
   __local float blk[Q_IDX_D], red[64];
-  RUN_OF_GROUP()
-  __global const uint *ppos = ppos_all + (ulong)ri * pstride;
-  uint b = pp->pos0 / Q_IDX_BLOCK + get_group_id(0), d = get_local_id(0);
-  uint last = Q_IDX_BLOCK * b + Q_IDX_BLOCK - 1;
-  if (last < pp->pos0 || last >= pp->pos0 + pp->n || b % C != c) return;
-  const uint lpage = kv_page(pt, npp, pp->slot, Q_IDX_BLOCK * b) / C;
-  __global const uchar *rk = raw + kv_cell(lpage, 0) * IDX_KEY_BYTES;
-  float mean = 0.0f;
-  for (uint t = 0; t < Q_IDX_BLOCK; t++) mean += q8_0_load(rk + (ulong)t * IDX_KEY_BYTES, d);
-  mean *= 1.0f / Q_IDX_BLOCK;
-  float ss = wg_sum(mean * mean, red);
-  blk[d] = mean * rsqrt(ss / (float)Q_IDX_D + Q_EPS) * kn[d];
-  barrier(CLK_LOCAL_MEM_FENCE);
-  pooled[(ulong)lpage * Q_IDX_D + d] = rope_at(blk, d, ppos, Q_IDX_BLOCK * get_group_id(0), fs, yl, yh);
+  prompt_index_pool(raw, pt, npp, kn, pooled, runs, ppos_all, pstride, c, C, fs, yl, yh, blk, red);
 }
 
 // The pooled keys of the blocks the runs' rows score, each split in two fp16 terms, x = hi + lo (p_idx_score_xmx):
@@ -760,67 +628,24 @@ REQD_SG __kernel void p_moe_combine(__global const half *y, __global const uint 
 }
 // The PLE module on layer 1, per row. pk[t] = W_k u[t] (Q_HC_DIM), pv[t] = W_v u[t] (Q_EMBD).
 
-// Groups (Q_HC, T), 256.
+#include "qwen-family/ple.h"
+
 __kernel void p_ple_gate(__global const float *k, __global const float *R, __global const float *gk,
                          __global const float *gq, __global const PromptPlan *pp, __global float *gates) {
   __local float red[64];
-  uint s = get_group_id(0), t = get_group_id(1);
-  ROW_OR_RETURN(t)
-  __global const float *ks = k + (ulong)t * Q_HC_DIM + s * Q_EMBD;
-  __global const float *rs = R + (ulong)t * Q_HC_DIM + s * Q_EMBD;
-  float kk = 0.0f, rr = 0.0f;
-  for (uint i = get_local_id(0); i < Q_EMBD; i += get_local_size(0)) {
-    kk += ks[i] * ks[i];
-    rr += rs[i] * rs[i];
-  }
-  kk = rsqrt(wg_sum(kk, red) / (float)Q_EMBD + Q_EPS);
-  rr = rsqrt(wg_sum(rr, red) / (float)Q_EMBD + Q_EPS);
-  float dot = 0.0f;
-  for (uint i = get_local_id(0); i < Q_EMBD; i += get_local_size(0))
-    dot += ks[i] * kk * gk[s * Q_EMBD + i] * rs[i] * rr * gq[s * Q_EMBD + i];
-  float a = wg_sum(dot, red) * rsqrt((float)Q_EMBD);
-  if (get_local_id(0) == 0) gates[t * Q_HC + s] = sigmoid(sign(a) * sqrt(fmax(fabs(a), 1e-6f)));
+  ple_gate_row(k, R, gk, gq, pp->n, gates, red);
 }
 
-// Groups (Q_HC, T), 256.
 __kernel void p_ple_norm(__global const float *v, __global const float *gates, __global const float *gc,
                          __global const PromptPlan *pp, __global float *N) {
   __local float red[64];
-  uint s = get_group_id(0), t = get_group_id(1);
-  ROW_OR_RETURN(t)
-  float gate = gates[t * Q_HC + s];
-  __global const float *vr = v + (ulong)t * Q_EMBD;
-  float ss = 0.0f;
-  for (uint i = get_local_id(0); i < Q_EMBD; i += get_local_size(0)) ss += gate * vr[i] * gate * vr[i];
-  float r = rsqrt(wg_sum(ss, red) / (float)Q_EMBD + Q_EPS);
-  for (uint i = get_local_id(0); i < Q_EMBD; i += get_local_size(0))
-    N[(ulong)t * Q_HC_DIM + s * Q_EMBD + i] = gate * vr[i] * r * gc[s * Q_EMBD + i];
+  ple_norm_row(v, gates, gc, pp->n, N, red);
 }
 
-// The dilated convolution over N at positions p-9, p-6, p-3, p (rows of the chunk, or the history before it), then
-// R[t] += G + silu(C). Groups (Q_HC_DIM / 64, T), 64.
 __kernel void p_ple_conv(__global const float *N, __global const float *v, __global const float *gates,
                          __global const float *w, __global const float *hist, ulong slot_stride,
                          __global const PromptPlan *runs, __global float *R) {
-  uint ch = get_global_id(0), t = get_group_id(1);
-  RUN_OF_ROW(t)
-  const ulong r0 = pp->row0;
-  N += r0 * Q_HC_DIM;
-  v += r0 * Q_EMBD;
-  gates += r0 * Q_HC;
-  R += r0 * Q_HC_DIM;
-  uint pos = pp->pos0 + t;
-  __global const float *h = hist + pp->slot * slot_stride;
-  float nv[Q_GDN_CONV];
-  for (uint j = 0; j < Q_GDN_HIST; j++) {
-    uint d = Q_PLE_DIL * (Q_GDN_HIST - j);
-    nv[j] = t >= d ? N[(ulong)(t - d) * Q_HC_DIM + ch] : h[((pos + Q_PLE_HIST - d) % Q_PLE_HIST) * Q_HC_DIM + ch];
-  }
-  nv[Q_GDN_HIST] = N[(ulong)t * Q_HC_DIM + ch];
-  __global const float *k = w + ch * Q_GDN_CONV;
-  float acc = k[0] * nv[0];
-  for (uint j = 1; j < Q_GDN_CONV; j++) acc += k[j] * nv[j];
-  R[(ulong)t * Q_HC_DIM + ch] += gates[t * Q_HC + ch / Q_EMBD] * v[(ulong)t * Q_EMBD + ch % Q_EMBD] + silu(acc);
+  ple_history_prompt(N, v, gates, w, hist, slot_stride, runs, R);
 }
 
 // The history keeps N at position p in slot p % 9: the chunk's last nine rows go in. Groups Q_HC_DIM / 64, 64.
