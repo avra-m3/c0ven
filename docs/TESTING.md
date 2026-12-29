@@ -62,6 +62,12 @@ The test takes each card out and puts it back with two slots and three requests.
 event counts and the process lifetime. To exercise different budgets, set
 [`ENGINE_GPU_LIMITS`](OPTIONS.md). Set `ENGINE_NO_P2P=1` to exercise host staging between cards.
 
+Set `ENGINE_RESHARD_MIXED_MODEL` to run the capacity test in the same file. Choose two unequal
+budgets that leave experts in RAM with equal cuts and let the larger rank hold more with unequal
+cuts. Both configurations must fit without disk spill. The test compares useful expert bytes at
+load, checks the corresponding drop in RAM, reverses the pair twice and decodes in each order.
+It does not require the model to fit on a single card.
+
 ### Nano checks
 
 `tools.check_nano` verifies the [pinned files](MODEL_FILES.md#nemochonk-nano) and plans a placement on the
