@@ -3,10 +3,65 @@
 from dataclasses import dataclass, replace
 from typing import Literal
 
-from tools.check_ctest import REQUIRED
-
 _FAMILIES = ("Xe2", "Xe-HPG")
-_QUANTS = {"flash-next": ("IQ3_S",), "qwen4": ("UD-Q4_K_XL", "UD-Q6_K_XL")}
+_SHARED = """ze_smoke moe step_rows topk gemm qgemm swiglu_limit dflash_attn attn yarn_kernel kv16"""
+_FLASH = """matvec gdn_chunk qwen4exp_hugetlb_kv_ckpt batch pack mtp_provider_gpu
+            dflash_provider_gpu dflash kl nemochonk_kernels pixtral_gpu"""
+_QWEN = """qwen4_gdn qwen4_features qwen4_hc qwen4_prompt_p2p qwen4_qsa_selection qwen4_gdn_chunk
+           qwen4_dflash_provider_gpu qwen4_dflash qwen4_mtp_provider_gpu qwen4_kl hugetlb_kv_ckpt"""
+
+
+def _suite(step: str, stems: str) -> tuple[str, tuple[str, ...]]:
+    return step, tuple(f"{stem}_test" for stem in stems.split())
+
+
+@dataclass(frozen=True)
+class Profile:
+    """Pinned check inputs. Implementation and width identify the GGUF; prefix locates assets in downloads.json.
+    Quants name supported shards, api_quants those with greedy tokens. Suites pair each step with ordered CTests.
+    The KL base is relative to the reference root, or the checkout when bundled.
+    """
+
+    implementation: str
+    width: int
+    prefix: str
+    quants: tuple[str, ...]
+    api_quants: tuple[str, ...]
+    suites: tuple[tuple[str, tuple[str, ...]], ...]
+    kl_base: str
+    bundled: bool
+
+
+PROFILES = {
+    "flash-next": Profile(
+        "qwen4exp",
+        2560,
+        "",
+        ("IQ3_S",),
+        ("IQ3_S",),
+        (_suite("gpu", f"{_SHARED} {_FLASH}"), _suite("edges", "api vision encoder")),
+        "kl-base-bf16.bin",
+        bundled=False,
+    ),
+    "qwen4": Profile(
+        "qwen4",
+        2048,
+        "qwen4/",
+        ("UD-Q4_K_XL", "UD-Q6_K_XL"),
+        ("UD-Q4_K_XL",),
+        (_suite("gpu", f"{_SHARED} {_QWEN}"), _suite("matvec", "matvec"), _suite("edges", "qwen4_api qwen4_encoder")),
+        "qwen4-kl-base-bf16.bin",
+        bundled=True,
+    ),
+}
+
+
+def profile_for(name: str, quantization: str | None = None) -> Profile:
+    """Look up a check profile. Raise ValueError for an unknown name or an unsupported quantization."""
+    profile = PROFILES.get(name)
+    if not profile or (quantization is not None and quantization not in profile.quants):
+        raise ValueError(f"unsupported check model: {name} {quantization or ''}".rstrip())
+    return profile
 
 
 @dataclass(frozen=True)
@@ -213,7 +268,7 @@ def _ctest(step: str, name: str, model: tuple[str, str]) -> Case:
         case "api":
             # The final shared-KV open is larger than the initial 1024-token open.
             api = load(65536, 2, "mtp", "dflash", "checkpoints", "shared-kv")
-            if qwen and model[1] != "UD-Q4_K_XL":
+            if model[1] not in profile_for(profile).api_quants:
                 return replace(api, blocker=f"api_test.c has no greedy reference for {model[1]}")
             return api
         case "encoder":
@@ -236,10 +291,9 @@ def inventory(profile: str, quantization: str, *, served: Served | None = None) 
     Supply resolved server choices or served cases block. Sizes follow check.CONFIGS; validate size overrides
     separately. Raise ValueError for unknown models or an unclassified trusted test.
     """
-    if quantization not in _QUANTS.get(profile, ()):
-        raise ValueError(f"unsupported check model: {profile} {quantization}")
+    spec = profile_for(profile, quantization)
     model = (profile, quantization)
-    tests = tuple(_ctest(step, name, model) for step, names in REQUIRED[profile].items() for name in names)
+    tests = tuple(_ctest(step, name, model) for step, names in spec.suites for name in names)
     # The smoke probe needs a pair. Neither a positive peer result nor a second device is needed for smoke itself.
     peer = Case("subcase", "ze_smoke_test:peer_access", devices="pair")
     deployed = Case(
