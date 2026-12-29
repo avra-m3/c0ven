@@ -4,6 +4,8 @@
 #include "hc.h"
 #include "math.h"
 
+// The low-rank BF16 input is zero-padded to eight rows. The value-major projection puts
+// all stream gates together. Each group mixes 32 outputs in stream order for BF16 and A8.
 static inline void hc_up_mix_xmx_impl(__global const ushort *W, __global const ushort *lrb,
                                       __global const float *n, __global const StepPlan *plan, __global float *x,
                                       __global uchar *xa, __global ushort *xb, __local float xs[STEP_ROWS][32]) {

@@ -397,11 +397,8 @@ void Runtime::Unmap::operator()(void *map) const noexcept {
   if (map) munmap(map, bytes);
 }
 
-// need bytes of the arena, in pieces of 1 GiB, as small pieces are slower to allocate and to read
-// (docs/measurements/MEASUREMENTS.md#2026-10-13-design-inputs). With Options::anon_arena (the default, ADR-0035) a piece is the
-// process's own memory, 2 MiB aligned for huge pages, which the driver cannot take from the CPU; without it, the
-// driver's host memory (DESIGN.md, section 6). With Options::hugetlb_arena a piece comes from the host's reserved huge
-// pages first, and from the process's own memory once they run out.
+// Large pieces reduce allocation and read overhead (docs/measurements/MEASUREMENTS.md).
+// Anonymous allocations use reserved huge pages first, then aligned process memory (ADR-0035).
 uint8_t *Runtime::arena_piece(uint64_t need) {
   if (arena_left_ < need) {
     const bool reserved_piece = opt_.anon_arena && opt_.hugetlb_arena && anon_pieces_.size() < opt_.arena_huge_pieces;

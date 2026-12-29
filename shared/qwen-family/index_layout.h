@@ -33,11 +33,7 @@ SHARED_ASSERT(sizeof(SlotRope) == 32, "SlotRope layout");
 #define KV_HEAD_BYTES ((Q_ATT_D / 32) * Q8_BLOCK)
 #define IDX_KEY_BYTES ((Q_IDX_D / 32) * Q8_BLOCK)
 
-// The KV cache in pages (docs/DESIGN.md, section 4). A page is 4 cells, one indexer block. Each attention layer of a
-// card has one pool of pages; cell 4p + j of the pool is cell j of page p, with K and V for the card's KV heads. A
-// slot's row of the page table maps its logical page i (cells 4i .. 4i + 3) to a page of the pool, the same id on
-// both cards; Python keeps the table and decides it. The indexer's keys are split by position: with C cards, page p's
-// raw and pooled keys live on card p % C at local page p / C, so logical page i maps only to a page with
-// p % C == i % C. The draft layer's KV is not paged: its kernels get no table, and slot s's logical page i is page
-// s npp + i of its own pool.
+// One page holds four KV cells on each card. For C cards, only card p % C stores page p's
+// indexer keys, at p / C. Logical page i must map to a physical page p with i % C == p % C.
+// Draft KV is contiguous: slot s starts at page s * npp (docs/DESIGN.md, section 4).
 #endif

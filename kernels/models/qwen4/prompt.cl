@@ -70,11 +70,8 @@ __kernel void p_hc_lr(__global const float *lri, uint lri_w, __global const Prom
   }
 }
 
-// x[t][i] = 1/4 sum_s n[t][s][i] sigma(a[t][i][s]), with n = R * rr * gamma recomputed (p_hc_norm) and a in fp16,
-// value-major (the core reorders the up projection's rows so); written as fp16 (for the quantised products) and bf16
-// (for the BF16 ones), and into the other card's x16p and xbp when set. A sub-group takes 64 consecutive values, lane l
-// values 16 k + l, so a row goes out in 128-byte block stores, which cross to the other card far faster than 2-byte
-// ones (docs/measurements/MEASUREMENTS.md#2026-10-17-hc-split). Groups (Q_EMBD / 256, r1 - r0), 64.
+// Recompute n = R * rr * gamma. The FP16 gate is value-major: sum n * sigmoid(a) across streams.
+// Lanes store adjacent values in blocks so peer writes span full lines (docs/measurements/MEASUREMENTS.md).
 REQD_SG __kernel void p_hc_mix(__global const float *R, __global const float *rr, __global const float *gamma,
                                __global const half *a, __global const PromptPlan *pp, __global half *x16,
                                __global ushort *xb, uint r0, uint r1, __global half *x16p, __global ushort *xbp) {
@@ -258,11 +255,6 @@ __kernel void p_gdn_out(__global const float *raw, __global const float *z, __gl
 }
 // Sparse attention
 
-// Per row: groups [0, nq) norm and rotate the queries in place; [nq, nq + nkv) norm and rotate the keys and store keys
-// and values in the 8-bit cache at the row's position, in the page the table pt gives it (layout.h).
-// Groups (nq + nkv, T), 256.
-// The queries also go out as fp16 scaled by 1/16 to qt, dimension-major with hp slots per dimension, Q_ATT_SLOTS a KV
-// head (p_attn_xmx).
 #include "qwen-family/prompt_keys.h"
 
 __kernel void p_attn_prep(__global float *Q, __global const float *K, __global const float *V,
@@ -277,11 +269,6 @@ __kernel void p_attn_prep(__global float *Q, __global const float *K, __global c
                        fs, yl, yh, x, y, red, blk);
 }
 
-// Streamed: the chunk's new K and V cells from p_attn_prep's staging (sk, sv: [row][nkv] heads) to the host copies.
-// p_attn_prep writing each head's 272 bytes to host memory itself, in bytes or in 16-byte words, took 7.2-8.0 s of a
-// 255k prompt (122-135 ms a 4,352-row chunk against 23 ms on main); through the staging, p_attn_prep and this
-// kernel take 1.2 s and 0.08 s. Each group writes 16 rows, its lanes' 16-byte words in order, so a page's cells go
-// out as runs of whole lines. Groups (rows / 16), 256.
 __kernel void p_kv_flush(__global const uint4 *sk, __global const uint4 *sv, __global uchar *hk, __global uchar *hv,
                          __global const uint *pt, uint npp, uint nkv, __global const PromptPlan *runs) {
   flush_prompt_kv(sk, sv, hk, hv, pt, npp, nkv, runs);
@@ -534,11 +521,6 @@ __kernel void p_moe_count(__global const int *ids, __global const PromptPlan *pp
   moe_prompt_count(ids, pp->n * Q_USED, cnt);
 }
 
-// One work-group of MOE_SCAN_WG: each expert's first row (base, an exclusive scan of the counts in expert order),
-// and its tiles of MOE_TILE rows, into the list of cached experts (slot_map[e] >= 0, the cache slot) or of staged
-// experts (stage_map[e] >= 0, the staging slot). Resets the counts and sets the fill cursors.
-// With prof (the routing profile being gathered), adds the counts to it. An uncached expert of cpu_rows rows or fewer
-// gets no tiles: the CPU computes it and writes its rows of yg.
 __kernel void p_moe_scan(__global uint *cnt, __global const int *slot_map, __global const int *stage_map,
                          __global uint *base, __global uint *cursor, __global MoeTile *tiles_c,
                          __global uint *ntiles_c, __global MoeTile *tiles_s, __global uint *ntiles_s,
@@ -580,11 +562,8 @@ __kernel void p_swiglu(__global const float *g, __global const float *u, uint ff
   h16[(ulong)t * ff + i] = convert_half(silu(g[(ulong)t * ff + i]) * u[(ulong)t * ff + i]);
 }
 
-// This card's partial sum of the block for row t: the routed experts' outputs y (fp16, in expert order, found through
-// inv) weighted in rank order, then the shared expert's s gated by sigma(rl[t][experts]); as fp16 into out (rows
-// [r0, r1)), and into out2 (rows [y2_r0, y2_r1)) when set (the other card's buffer). Sub-group block reads and writes
-// take 128 values per sub-group (256 bytes), so peer stores cross PCIe at full rate
-// (docs/measurements/MEASUREMENTS.md#2026-10-15-prompt-exchange-stores). Groups (Q_EMBD / 512, T), 64.
+// Accumulate routed outputs in rank order before the gated shared expert.
+// Local and peer buffers may need different row ranges. Block stores keep peer writes contiguous.
 REQD_SG __kernel void p_moe_combine(__global const half *y, __global const uint *inv, __global const float *w,
                                     __global const float *s, __global const float *rl, __global const PromptPlan *pp,
                                     __global half *out, __global half *out2, uint r0, uint r1, uint y2_r0,

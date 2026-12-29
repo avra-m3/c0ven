@@ -1,9 +1,6 @@
-// Level 3 (docs/TESTING.md): the qwen4exp and qwen4 image encoder kernels (kernels/models/qwen4exp/vision.cl,
-// kernels/models/qwen4/vision.cl, and their attention modules) against the rules of
-// docs/spec/MODEL_VISION.md in double precision, on random inputs: v_embed, v_norm, v_qkv, v_attn, v_bias_gelu,
-// v_residual and v_bias. Tolerances (TESTING.md, "Tolerances"): 1e-5 of the largest |reference| for f32 outputs,
-// 2e-3 for fp16 ones, 1e-2 for bf16 ones. The GELU is checked at every fp16 value from -12 to 12 against ggml's
-// table (section 3.4), exactly.
+// Check both Qwen image encoders against the double-precision rules in docs/spec/MODEL_VISION.md.
+// Use the type-specific tolerances in docs/TESTING.md. GELU must match the ggml table exactly
+// at every FP16 input from -12 to 12.
 #include <algorithm>
 #include <cmath>
 #include <cstring>

@@ -297,7 +297,7 @@ owns is copied to the other. Only the exchanges and the CPU's answers cross.
 | The token embedding | Half of every row on each card |
 | Experts no card caches | Whole, in the host's expert arena, computed by the CPU |
 
-The rule for each tensor is in `engine/models/qwen4exp/split.py`.
+[The Qwen placement rules](../engine/models/qwen_family.py) assign each tensor to a split.
 
 ```mermaid
 %%{init: {"theme": "base", "themeVariables": {"fontSize": "14px", "lineColor": "#8b5cf6", "textColor": "#ffffff", "titleColor": "#8b5cf6", "clusterBkg": "transparent", "clusterBorder": "#8b5cf6", "edgeLabelBackground": "#6d28d9"}, "flowchart": {"curve": "basis", "nodeSpacing": 40, "rankSpacing": 44, "padding": 16}}}%%

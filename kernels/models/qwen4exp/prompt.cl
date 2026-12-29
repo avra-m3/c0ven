@@ -1,9 +1,6 @@
-// qwen4exp's prompt-path kernels: a chunk of runs of consecutive tokens, each of one sequence (PromptPlan) in one
-// pass. The maths is the decode kernels' (layer.cl); here the products run on the XMX units (kernels/gemm.cl,
-// kernels/quant/qgemm.cl) with 16-bit activations, and the experts' assignments are grouped by expert. Row t of a
-// "[T][w]" buffer is at t * w; grids are recorded for the list's chunk size and a work-group past n returns. A kernel
-// that follows a sequence takes one run's plan, its row t being the chunk's row0 + t. The recurrence (prompt_gdn.cl)
-// and attention (prompt_attn.cl) are modules of their own.
+// Flash-Next prompt kernels. A run covers consecutive tokens of one sequence starting at row0.
+// Grids cover the recorded chunk width; groups past n return. Products use 16-bit activations
+// and group assignments by expert. Recurrence and attention have separate modules.
 #include "builtins.h"
 #include "attention_cells.h"
 #include "layout.h"
@@ -76,11 +73,8 @@ __kernel void p_hc_lr(__global const float *lri, uint lri_w, __global const Prom
   }
 }
 
-// x[t][i] = 1/4 sum_s n[t][s][i] sigma(a[t][i][s]), with n = R * rr * gamma recomputed (p_hc_norm) and a in fp16,
-// value-major (the core reorders the up projection's rows so); written as fp16 (for the quantised products) and bf16
-// (for the BF16 ones), and into the other card's x16p and xbp when set. A sub-group takes 64 consecutive values, lane l
-// values 16 k + l, so a row goes out in 128-byte block stores, which cross to the other card far faster than 2-byte
-// ones (docs/measurements/MEASUREMENTS.md#2026-10-17-hc-split). Groups (Q_EMBD / 256, r1 - r0), 64.
+// Recompute n = R * rr * gamma. The FP16 gate is value-major: sum n * sigmoid(a) across streams.
+// Lanes store adjacent values in blocks so peer writes span full lines (docs/measurements/MEASUREMENTS.md).
 REQD_SG __kernel void p_hc_mix(__global const float *R, __global const float *rr, __global const float *gamma,
                                __global const half *a, __global const PromptPlan *pp, __global half *x16,
                                __global ushort *xb, uint r0, uint r1, __global half *x16p, __global ushort *xbp) {
@@ -229,11 +223,6 @@ __kernel void p_gdn_out(__global const float *raw, __global const float *z, __gl
 
 // Sparse attention
 
-// Per row: groups [0, nq) norm and rotate the queries in place; [nq, nq + nkv) norm and rotate the keys and store keys
-// and values in the 8-bit cache at the row's position, in the page the table pt gives it (layout.h).
-// Groups (nq + nkv, T), 256.
-// The queries also go out as fp16 scaled by 1/16 to qt, dimension-major with hp slots per dimension, Q_ATT_SLOTS a KV
-// head (p_attn_xmx).
 #include "qwen-family/prompt_keys.h"
 
 __kernel void p_attn_prep(__global float *Q, __global const float *K, __global const float *V,
@@ -248,11 +237,6 @@ __kernel void p_attn_prep(__global float *Q, __global const float *K, __global c
                        fs, yl, yh, x, y, red, blk);
 }
 
-// Streamed: the chunk's new K and V cells from p_attn_prep's staging (sk, sv: [row][nkv] heads) to the host copies.
-// p_attn_prep writing each head's 272 bytes to host memory itself, in bytes or in 16-byte words, took 7.2-8.0 s of a
-// 255k prompt (122-135 ms a 4,352-row chunk against 23 ms on main); through the staging, p_attn_prep and this
-// kernel take 1.2 s and 0.08 s. Each group writes 16 rows, its lanes' 16-byte words in order, so a page's cells go
-// out as runs of whole lines. Groups (rows / 16), 256.
 __kernel void p_kv_flush(__global const uint4 *sk, __global const uint4 *sv, __global uchar *hk, __global uchar *hv,
                          __global const uint *pt, uint npp, uint nkv, __global const PromptPlan *runs) {
   flush_prompt_kv(sk, sv, hk, hv, pt, npp, nkv, runs);
