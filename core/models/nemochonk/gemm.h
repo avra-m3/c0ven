@@ -11,15 +11,15 @@ namespace engine::nemochonk {
 // Larger prompts use GEMM when the device can read their total row count.
 inline void project_bf16(ze::List &list, ze::Library &lib, uint32_t card, const void *w, uint32_t n, uint32_t k,
                          uint32_t rows, const uint32_t *counts, const uint32_t *ntok, const uint16_t *x,
-                         float *y_f32, uint32_t ldy, uint16_t *y_bf16, float * /*mv_scratch*/ = nullptr,
-                         uint32_t mode = 0u, void *y2_peer = nullptr, bool ordered = false) {
+                         float *y_f32, uint32_t ldy, uint16_t *y_bf16,
+                         uint32_t mode = 0u, float *y2_peer = nullptr, bool ordered = false) {
   if (rows <= 8 || !ntok) {
     const auto mv_l = kernel_layout::select_nano_mv_xmx(lib.arch(card), k, ordered);
     auto mv = lib.get(card, "common_r8", "mv_xmx_bf16_ks");
     for (uint32_t r = 0; r < rows; r += 8) {
       float *yf = y_f32 ? y_f32 + size_t(r) * ldy : nullptr;
       uint16_t *yb = y_bf16 ? y_bf16 + size_t(r) * ldy : nullptr;
-      float *y2 = y2_peer ? static_cast<float *>(y2_peer) + size_t(r) * ldy : nullptr;
+      float *y2 = y2_peer ? y2_peer + size_t(r) * ldy : nullptr;
       list.launch(mv, {w, n, k, k, x + size_t(r) * k, counts + r / 8, yf, ldy, mode, 1.f, mv_l.ksplit, yb, ldy, y2},
                   mv_l.groups_n(n), 1, 1, mv_l.local_x);
     }

@@ -32,6 +32,7 @@
 #include "models/shared/kv_stream.h"
 #include "models/shared/mtp_drafter.h"
 #include "models/shared/mxfp4_head.h"
+#include "models/shared/quant_ops.h"
 #include "models/nemochonk/checkpoints.h"
 #include "models/nemochonk/dflash.h"
 #include "models/nemochonk/experts.h"
@@ -65,7 +66,7 @@ uint64_t expert_budget(uint64_t total, uint64_t allocated, uint64_t cached, uint
 namespace {
 using Candidates = std::vector<Candidate>;
 using Batch = std::vector<Candidates>;
-constexpr uint32_t E = Router::E, ffn_tile = 1024;
+constexpr uint32_t E = Router::E;
 
 [[noreturn]] void unsupported() { throw std::runtime_error("unsupported Nano operation"); }
 
@@ -227,7 +228,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
   struct Lane : HeadBuffers<E>, Receives {
     uint16_t *residual = nullptr, *shortcut = nullptr, *block = nullptr, *sum = nullptr;
     uint16_t *target = nullptr, *deferred = nullptr, *draft_hidden[2]{};
-    uint8_t *draft_head = nullptr;
+    uint8_t *draft_head = nullptr, *draft_a8 = nullptr;
     uint32_t *ids = nullptr, *counts = nullptr, *ffn_counts = nullptr, *one = nullptr;
     uint32_t *indices = nullptr, *got = nullptr;
     float *logits = nullptr, *values = nullptr, *partial = nullptr;
@@ -240,7 +241,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       residual = shortcut = block = sum = target = deferred = nullptr;
       draft_hidden[0] = draft_hidden[1] = nullptr;
       collapsed = norm = nullptr;
-      draft_head = nullptr;
+      draft_head = draft_a8 = nullptr;
       ids = counts = ffn_counts = one = nullptr;
       logits = partial = nullptr;
       scratch = {};
@@ -324,8 +325,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       const void *none = nullptr;
       const auto *input = d.input(q, row, rows, normalized);
       if (use_draft_head && d.draft_head) {
-        auto *a8 = reinterpret_cast<uint8_t *>(d.scratch.down);
-        shared::mxfp4_head::launch_from_bf16(q, lib, c, d.draft_head, width, E, input, a8, rows, logits);
+        shared::mxfp4_head::launch_from_bf16(q, lib, c, d.draft_head, width, E, input, d.draft_a8, rows, logits);
       } else {
         q.launch(lib.get(c, "common_r8", "mv_xmx_bf16_ks"),
                  {h.trunk().at("output.weight"), width, E, E, input,
@@ -397,8 +397,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
 
   // Regular lists borrow both sources through submission. Replay reads the same addresses.
   void prepare_counts(uint32_t n) {
-    for (uint32_t r = 0; r < n; r += 8) host_counts[r / 8] = std::min(8u, n - r);
-    for (uint32_t r = 0; r < n; r += ffn_tile) host_ffn_counts[r / ffn_tile] = std::min(ffn_tile, n - r);
+    FFN::set_counts(n, host_counts, host_ffn_counts);
   }
 
   void place_images(uint32_t slot, uint32_t pos, uint32_t n, uint32_t streams, Nano &owner) {
@@ -411,7 +410,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
   void embed(const int32_t *tokens, uint32_t n, uint32_t streams) {
     record([&](ze::List &q, Lane &d, const Connections &h) {
       q.copy(d.counts, host_counts, (n + 7) / 8 * sizeof(uint32_t));
-      q.copy(d.ffn_counts, host_ffn_counts, (n + ffn_tile - 1) / ffn_tile * sizeof(uint32_t));
+      q.copy(d.ffn_counts, host_ffn_counts, FFN::tile_count(n) * sizeof(uint32_t));
       q.copy(d.ids, tokens, n * 4);
       if (!active_pair) {
         auto local = h;
@@ -538,7 +537,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     } else {
       record([&](ze::List &q, Lane &d, const Connections &h) {
         q.copy(d.counts, host_counts, (n + 7) / 8 * sizeof(uint32_t));
-        q.copy(d.ffn_counts, host_ffn_counts, (n + ffn_tile - 1) / ffn_tile * sizeof(uint32_t));
+        q.copy(d.ffn_counts, host_ffn_counts, FFN::tile_count(n) * sizeof(uint32_t));
         q.copy(d.residual, owner.transit, bytes);
         if (dflash_)
           for (const auto &[layer, rows] : tap_rows)
@@ -610,11 +609,8 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
           if (tag != '-') return;
           FFN dense{lib, weights, h.card};
           if (!pair) return dense.record(q, i, false, n, d.counts, d.norm, d.scratch, d.block);
-          if (lib.peer_access() && dense.bf16_hidden &&
-              (n <= 8 || (prompt && d.scratch.tile > 8 && d.scratch.ntok &&
-                          (n % d.scratch.tile == 0 || n % d.scratch.tile > 8)))) {
-            dense.record_partial_y2(q, i, false, n, d.counts, d.norm, d.scratch, d.partial,
-                                    lanes[1 - h.card].remote);
+          if (lib.peer_access() && (n <= 8 || (prompt && d.scratch.peer_prompt(n)))) {
+            dense.record_partial(q, i, false, n, d.counts, d.norm, d.scratch, d.partial, lanes[1 - h.card].remote);
             active_pair->reduce_y2(h.card, chain ? round : 0, d.partial, d.remote, d.block, n * E);
           } else {
             dense.record_partial(q, i, false, n, d.counts, d.norm, d.scratch, d.partial);
@@ -1279,7 +1275,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       prompt_use_.assign(banks_.experts(), 0.0f);
     }
     const size_t rows = HeadBuffers<E>::padded_rows(capacity);
-    const size_t tiles = (rows + ffn_tile - 1) / ffn_tile;
+    const size_t tiles = FFN::tile_count(rows);
     host_counts = static_cast<uint32_t *>(rt.alloc_host((rows / 8 + tiles) * sizeof(uint32_t)));
     host_ffn_counts = host_counts + rows / 8;
     load.cards = rt.ncards();
@@ -1426,7 +1422,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
   void allocate_device(bool first) {
     if (!first && dflash_) dflash_->reload_device();
     const size_t rows = HeadBuffers<E>::padded_rows(capacity);
-    const size_t tiles = (rows + ffn_tile - 1) / ffn_tile;
+    const size_t tiles = FFN::tile_count(rows);
     const bool peer = lib.peer_access();
     if (load.cards == 2) {
       pair.emplace(rt, lib, Moe::rounds);
@@ -1499,6 +1495,8 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
         const uint32_t width = V / rt.ncards();
         d.draft_head = static_cast<uint8_t *>(rt.alloc_device(h.card, shared::mxfp4_head::packed_bytes(width, E)));
         d.device_ptrs.push_back(d.draft_head);
+        d.draft_a8 = static_cast<uint8_t *>(rt.alloc_device(h.card, kRows * model_ops::a8_bytes(E)));
+        d.device_ptrs.push_back(d.draft_a8);
         shared::mxfp4_head::build_from_bf16(q, lib, h.card, h.trunk().at("output.weight"), d.draft_head, width, E);
       }
       d.block = bf(rows * E);
@@ -1516,8 +1514,8 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
         d.values = static_cast<float *>(rt.alloc_host(writers * k * 4));
         d.got = static_cast<uint32_t *>(rt.alloc_host(writers * 4));
       }
-      const size_t intermediate = ffn_tile * std::max(weights.dense_width, FFN::shared);
-      d.scratch = {fp(intermediate), fp(8 * E), bf(intermediate), ffn_tile, d.ffn_counts};
+      const size_t intermediate = FFN::tile * std::max(weights.dense_width, FFN::shared);
+      d.scratch = {bf(intermediate), d.ffn_counts};
       if (pair) {
         d.partial = fp(rows * E);
         if (first) {

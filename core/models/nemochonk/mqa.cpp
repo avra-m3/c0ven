@@ -2,10 +2,8 @@
 #include "models/nemochonk/gemm.h"
 #include "models/nemochonk/rows.h"
 
-#include <algorithm>
-#include <cstdlib>
 #include <stdexcept>
-#include <string_view>
+#include <string>
 
 namespace engine::nemochonk {
 
@@ -13,26 +11,20 @@ namespace {
 // A draft cell written by a short commit can fall inside a full GEMM tile on replay.
 // Accumulate its key, value and index in GEMM order, with no split across K.
 void project(ze::List &list, const MQA &m, const std::string &name, uint32_t rows, const uint32_t *counts,
-             const uint32_t *ntok, uint32_t n, uint32_t k, const uint16_t *x, uint16_t *dest, float *scratch,
+             const uint32_t *ntok, uint32_t n, uint32_t k, const uint16_t *x, uint16_t *dest,
              bool draft_cell = false) {
   auto *w = (m.card ? m.weights.trunk1 : m.weights.trunk).at(name);
-  project_bf16(list, m.lib, m.card, w, n, k, rows, counts, ntok, x,
-               dest ? nullptr : scratch, n, dest, scratch, 0u, nullptr, draft_cell);
+  project_bf16(list, m.lib, m.card, w, n, k, rows, counts, ntok, x, nullptr, n, dest, 0u, nullptr, draft_cell);
 }
 }  // namespace
 
-bool MQA::default_fp32_prompt() {
-  const char *mode = std::getenv("NANO_ATTN_FP32");
-  return mode && std::string_view(mode) == "1";
-}
-
 void MQA::store_index(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *counts, uint32_t pos,
                       uint32_t slot, const uint16_t *input, Cache cache, uint16_t *index_cache, IndexScratch s,
-                      float *projection, const StepPlan *step, const uint32_t *ntok) const {
+                      const StepPlan *step, const uint32_t *ntok) const {
   const auto prefix = layer_prefix(layer) + "attention.indexer.";
   const auto &trunk = card ? weights.trunk1 : weights.trunk;
   const uint32_t cards = weights.trunk1.empty() ? 1 : 2;
-  project(list, *this, prefix + "wk.weight", rows, counts, ntok, 128, E, input, s.key, projection, layer == draft_layer);
+  project(list, *this, prefix + "wk.weight", rows, counts, ntok, 128, E, input, s.key, layer == draft_layer);
   list.launch(lib.get(card, "index_bf16", "index_norm"),
               {s.key, trunk.at(prefix + "k_norm.weight"), trunk.at(prefix + "k_norm.bias"),
                128u, index_cache, cache.pages, cache.npp, slot, pos, cards, card, step,
@@ -41,7 +33,7 @@ void MQA::store_index(ze::List &list, uint32_t layer, uint32_t rows, const uint3
 
 void MQA::select(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *counts, uint32_t pos, uint32_t slot,
                  const uint16_t *input, Cache cache, uint16_t *index_cache, Selection selected, IndexScratch s,
-                 float *projection, const StepPlan *step, const uint32_t *ntok) const {
+                 const StepPlan *step, const uint32_t *ntok) const {
   if (!rows || rows > cache.pool_cells || pos > cache.pool_cells - (step ? 1 : rows))
     throw std::invalid_argument("invalid index span");
   const auto prefix = layer_prefix(layer) + "attention.indexer.";
@@ -53,9 +45,9 @@ void MQA::select(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
               trunk.at(prefix + "q_input_norm.bias"), E, s.norm, cache.pages, 0u, slot, pos, cards, card, step,
                                       nullptr, 0u, nullptr},
               rows, 1, 1, 128);
-  project(list, *this, prefix + "wq_b.weight", rows, counts, ntok, 512, E, s.norm, s.query, projection);
-  store_index(list, layer, rows, counts, pos, slot, input, cache, index_cache, s, projection, step, ntok);
-  project(list, *this, prefix + "weights_proj.weight", rows, counts, ntok, 4, E, input, s.weights, projection);
+  project(list, *this, prefix + "wq_b.weight", rows, counts, ntok, 512, E, s.norm, s.query);
+  store_index(list, layer, rows, counts, pos, slot, input, cache, index_cache, s, step, ntok);
+  project(list, *this, prefix + "weights_proj.weight", rows, counts, ntok, 4, E, input, s.weights);
   const uint32_t pages = (length + KV_PAGE_CELLS - 1) / KV_PAGE_CELLS;
   const uint32_t span = ((pages + cards - 1) / cards) * KV_PAGE_CELLS;
   if (!step && rows >= 2 && (uintptr_t(s.query) & 63u) == 0) {
@@ -91,29 +83,12 @@ void MQA::causal(ze::List &list, uint32_t pos, uint32_t rows, Selection selected
   list.launch(lib.get(card, "attention_bf16", "attn_causal"), {pos, selected.cells, selected.count, step}, rows, 1, 1, 128);
 }
 
-void MQA::record_prompt(ze::List &list, uint32_t rows, const PromptPlan *prompt, Cache cache,
-                        Selection selected, Scratch s) const {
-  const uint32_t h = weights.trunk1.empty() ? H : H / 2;
-  const uint32_t group_rows = (fp32_prompt ? 16u : 8u) / (h / 8);
-  const uint32_t groups = (rows + group_rows - 1) / group_rows;
-  if (fp32_prompt) {
-    if (!s.prompt_context) throw std::invalid_argument("missing FP32 prompt context");
-    list.launch(lib.get(card, "attention_bf16", "p_attn_fp32"),
-                {s.qt, cache.pages, cache.key, cache.value, h, h, 1u, selected.cells, selected.count, prompt,
-                 s.prompt_context, cache.npp, cache.host_key, cache.host_value, cache.resident}, 1, groups, 1, lib.arch(card).vector_sg * 16u);
-  } else {
-    list.launch(lib.get(card, "attention_bf16", "p_attn_xmx"),
-                {s.qt, cache.pages, cache.key, cache.value, h, h, 1u, selected.cells, selected.count, prompt,
-                 s.context, cache.npp, cache.pool_cells, cache.host_key, cache.host_value, cache.resident}, 1, groups, 1, lib.arch(card).vector_sg * 16u);
-  }
-}
-
 void MQA::store(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *counts, const PromptPlan *prompt,
                 const StepPlan *step, const uint16_t *input, Cache cache, Scratch s) const {
   const auto prefix = layer_prefix(layer) + "attention.";
   const uint32_t *ntok = prompt ? &prompt->n : nullptr;
-  project(list, *this, prefix + "wk.weight", rows, counts, ntok, D, E, input, s.key, s.projection, layer == draft_layer);
-  project(list, *this, prefix + "wv.weight", rows, counts, ntok, D, E, input, s.value, s.projection, layer == draft_layer);
+  project(list, *this, prefix + "wk.weight", rows, counts, ntok, D, E, input, s.key, layer == draft_layer);
+  project(list, *this, prefix + "wv.weight", rows, counts, ntok, D, E, input, s.value, layer == draft_layer);
   list.launch(lib.get(card, "attention_bf16", "attn_store"),
               {s.key, s.value, cache.key, cache.value, cache.pages, cache.npp, prompt, step,
                cache.host_key, cache.host_value, cache.resident, cache.physical}, rows, 1, 1, D);
@@ -141,12 +116,17 @@ void MQA::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
                 {s.key, s.value, cache.key, cache.value, cache.pages, cache.npp, prompt, step,
                cache.host_key, cache.host_value, cache.resident, cache.physical}, rows, 1, 1, D);
   } else {
-    project(list, *this, prefix + "wq.weight", rows, counts, ntok, q, E, input, s.query, s.projection);
+    project(list, *this, prefix + "wq.weight", rows, counts, ntok, q, E, input, s.query);
     store(list, layer, rows, counts, prompt, step, input, cache, s);
   }
   if (prompt) {
     list.launch(kernel("attn_transpose"), {s.query, s.qt}, h, rows, 1, D);
-    record_prompt(list, rows, prompt, cache, selected, s);
+    const uint32_t group_rows = 8 / (h / 8);
+    const uint32_t groups = (rows + group_rows - 1) / group_rows;
+    list.launch(kernel("p_attn_xmx"),
+                {s.qt, cache.pages, cache.key, cache.value, h, h, 1u, selected.cells, selected.count, prompt,
+                 s.context, cache.npp, cache.pool_cells, cache.host_key, cache.host_value, cache.resident},
+                1, groups, 1, lib.arch(card).vector_sg * 16u);
   } else {
     list.launch(kernel(dual ? "attn_split8" : "attn_split"),
                 {s.query, cache.key, cache.value, cache.pages, cache.npp, h, 1u, selected.cells, selected.count,
@@ -154,27 +134,9 @@ void MQA::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
     list.launch(kernel(dual ? "attn_merge8" : "attn_merge"), {h, selected.count, step, s.part, s.context},
                 h, rows, 1, D);
   }
-  if (prompt && fp32_prompt) {
-    // Keep PV in FP32 through Wo to avoid rounding the context and the mixer separately.
-    auto *wo = (card ? weights.trunk1 : weights.trunk).at(prefix + "wo.weight");
-    for (uint32_t r = 0; r < rows; r += 8) {
-      uint32_t n = std::min(8u, rows - r);
-      const auto bf = kernel_layout::select_matvec_bf16(lib.arch(card), 16u);
-      list.launch(lib.get(card, "common_r8", "matvec_bf16"),
-                  {wo, E, q, s.prompt_context + r * q, q, n, dual ? s.out + r * E : s.projection, E, 0u, 1.f, bf.lpr},
-                  bf.groups_n(E), 1, 1, bf.local_x);
-      if (dual) continue;
-      list.launch(lib.get(card, "common_r8", "to_bf16_rows"),
-                  {s.projection, E, E, counts + r / 8, output + r * E}, E / 64, n, 1, 64);
-    }
-  } else if (dual && s.peer_out && (!prompt || !fp32_prompt)) {
-    auto *wo = (card ? weights.trunk1 : weights.trunk).at(prefix + "wo.weight");
-    project_bf16(list, lib, card, wo, E, q, rows, counts, ntok, s.context,
-                 s.out, E, nullptr, s.out, 0u, s.peer_out);
-  } else {
-    project(list, *this, prefix + "wo.weight", rows, counts, ntok, E, q, s.context, dual ? nullptr : output,
-            dual ? s.out : s.projection);
-  }
+  auto *wo = (card ? weights.trunk1 : weights.trunk).at(prefix + "wo.weight");
+  project_bf16(list, lib, card, wo, E, q, rows, counts, ntok, s.context, dual ? s.out : nullptr,
+               E, dual ? nullptr : output, 0u, dual ? s.peer_out : nullptr);
 }
 
 }  // namespace engine::nemochonk

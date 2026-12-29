@@ -231,8 +231,7 @@ void live_cells(uint32_t context, size_t expected) {
   EXPECT(m.state_hash(0, 1).page_bytes == KV_PAGE_CELLS * expected, "wrong whole-page audit size");
 }
 
-void packed_writer(uint32_t cards, bool fp32) {
-  setenv("NANO_ATTN_FP32", fp32 ? "1" : "0", 1);
+void packed_writer(uint32_t cards) {
   ze::Runtime rt(cards);
   ze::Library lib(rt);
   Residency weights(rt, {}, {});
@@ -249,7 +248,7 @@ void packed_writer(uint32_t cards, bool fp32) {
   record(1, false, 1);
   const auto solo = attention;
   record(2, true, 0);
-  EXPECT(attention == std::vector<std::string>(cards, fp32 ? "p_attn_fp32" : "p_attn_xmx"), "wrong prompt kernels");
+  EXPECT(attention == std::vector<std::string>(cards, "p_attn_xmx"), "wrong prompt kernels");
   EXPECT(table[0] == 0, "wrong companion slot");
   record(1, true, 1);
   EXPECT(attention == solo, "packed writer and solo decode took different attention paths");
@@ -418,7 +417,6 @@ void stuck_teardown() {
 }  // namespace engine::nemochonk
 
 int main() {
-  unsetenv("NANO_ATTN_FP32");
   engine::nemochonk::exchanges(true, true);
   engine::nemochonk::exchanges(false, false);
   engine::nemochonk::exchanges(false, true);
@@ -427,8 +425,7 @@ int main() {
   engine::nemochonk::live_cells(2048, 8192);
   engine::nemochonk::live_cells(2052, 10240);
   for (auto cards : {1u, 2u}) {
-    engine::nemochonk::packed_writer(cards, false);
-    engine::nemochonk::packed_writer(cards, true);
+    engine::nemochonk::packed_writer(cards);
   }
   engine::nemochonk::kv_disk_roundtrip(1, 2048);
   engine::nemochonk::kv_disk_roundtrip(1, 4096);

@@ -17,7 +17,7 @@ void GDP::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
   auto mv = [&](const char *name, uint32_t n, uint32_t k, const uint16_t *x, float *y, uint32_t stride,
                 uint16_t *yb = nullptr) {
     project_bf16(list, lib, card, weight(name), n, k, rows, counts, ntok, x,
-                 yb ? nullptr : y, stride, yb, y);
+                 yb ? nullptr : y, stride, yb);
   };
   if (rows <= 8 && !ntok) {
     const uint32_t nq = q, nk = q * updates, nv = v * updates, nz = v, na = h, nb = h * updates;
@@ -101,7 +101,7 @@ void GDP::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
     list.launch(kernel("gdn_gated_bf16"), {s.raw, s.z, norm, s.gated}, h, rows, 1, value);
   if (h != heads && s.peer_out) {
     project_bf16(list, lib, card, weight("wo.weight"), E, v, rows, counts, ntok, s.gated,
-                 s.out, E, nullptr, s.out, 0u, s.peer_out);
+                 s.out, E, nullptr, 0u, s.peer_out);
   } else {
     mv("wo.weight", E, v, s.gated, s.out, E, h == heads ? output : nullptr);
   }
