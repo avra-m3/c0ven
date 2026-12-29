@@ -229,6 +229,11 @@ REQD_SG __kernel void gdn_recur(__global const float *u, uint nch, __global cons
 
 #include "qwen-family/gdn_commit.h"
 
+REQD_SG __kernel void gdn_commit(__global const float *u, uint nch, __global const float *gb, __global float *S,
+                                 ulong slot_stride, uint nkh, uint nvh, __global const CommitPlan *cp) {
+  gdn_commit_rows(u, nch, gb, S, slot_stride, nkh, nvh, cp);
+}
+
 // Sparse attention (section 3). This card's share: nq query heads (12 per card on two cards) and nkv KV heads; local
 // query head lh reads local KV head lh / 12.
 

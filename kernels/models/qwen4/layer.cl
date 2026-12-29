@@ -273,6 +273,11 @@ REQD_SG __kernel void gdn_output(__global const float *o, __global const float *
 
 #include "qwen-family/gdn_commit.h"
 
+REQD_SG __kernel void gdn_commit(__global const float *u, uint nch, __global const float *gb, __global float *S,
+                                 ulong slot_stride, uint nkh, uint nvh, __global const CommitPlan *cp) {
+  gdn_commit_rows(u, nch, gb, S, slot_stride, nkh, nvh, cp);
+}
+
 // Sparse attention (section 3). Local query head lh reads KV head lh / (nq / nkv).
 
 #include "qwen-family/decode_keys.h"
