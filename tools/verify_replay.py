@@ -90,11 +90,6 @@ class Replay:
         return tuple(turn for turn in self.turns if turn.cold is False)
 
     @property
-    def unknown_cache(self) -> tuple[TurnRecord, ...]:
-        """Turns whose cached token count was unavailable, so cold or follow-up stays unknown."""
-        return tuple(turn for turn in self.turns if turn.cold is None)
-
-    @property
     def injected_wait_ns(self) -> int:
         """Total injected delay or tool wait, kept separate from engine response time."""
         return sum(turn.injected_wait_ns for turn in self.turns)
