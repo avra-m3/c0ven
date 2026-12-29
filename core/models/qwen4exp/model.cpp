@@ -113,6 +113,7 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   const bool dflash = !opt_.draft_dir.empty() && is_dflash_dir(opt_.draft_dir);
   if (!opt_.draft_dir.empty() && !dflash) mtp_shape_ = read_mtp_shape(opt_.draft_dir, shape_, gguf_);
   banks_ = qwen_family::bank_layout(shape_, mtp_shape_);
+  host_layers_ = qwen_family::bind_experts(gguf_, *banks_);
   rt_ = std::make_unique<ze::Runtime>(1);
   if (opt_.max_cards > kMaxCards) throw std::runtime_error(too_many_cards_error(opt_.max_cards));
   if (opt_.max_cards == kMaxCards && rt_->ncards() > kMaxCards)
@@ -934,23 +935,12 @@ void Model::load_experts(bool first) {
   // Bytes per slot and staging bytes per layer (following the group that holds the layer).
   std::vector<uint64_t> slot_bytes(shape_.layers), stg_bytes(shape_.layers);
   for (uint32_t l = 0; l < shape_.layers; l++) {
-    const GgufTensor &gt = gguf_.tensor(blk(l, "ffn_gate_exps.weight")),
-                     &dt = gguf_.tensor(blk(l, "ffn_down_exps.weight"));
-    const uint32_t g = layer_group_[l], W = group_width(g);
-    const Card &c0 = group_card(g, 0);
-    const uint64_t gb = runs_bytes(gt.type, (uint64_t)c0.ff * (shape_.embd / quant_block_values(gt.type)));
-    const uint64_t db = runs_bytes(dt.type, (uint64_t)shape_.embd * (c0.ff / quant_block_values(dt.type)));
-    for (uint32_t r = 0; r < W; r++) {
-      Layer &L = group_card(g, r).layers[l];
-      L.gu_type = gt.type;
-      L.down_type = dt.type;
-      L.up_off = align256(gb);
-      L.down_off = L.up_off + align256(gb);
-      L.slot_bytes = L.down_off + align256(db);
-    }
-    slot_bytes[l] = c0.layers[l].slot_bytes;
-    const uint64_t gh = align256((uint64_t)c0.ff * gt.row_bytes());
-    stg_bytes[l] = 2 * gh + align256(dt.bytes / shape_.experts / W);
+    const uint32_t g = layer_group_[l], width = group_width(g);
+    const auto cache = host_layers_[l]->cache_layout(width);
+    for (uint32_t r = 0; r < width; ++r)
+      static_cast<qwen_family::ExpertCache &>(group_card(g, r).layers[l]) = cache;
+    slot_bytes[l] = cache.slot_bytes;
+    stg_bytes[l] = host_layers_[l]->stg_bytes;
   }
   const uint32_t ng = ngroups();
   std::vector<uint64_t> budget(ng, UINT64_MAX);
@@ -999,7 +989,7 @@ void Model::load_experts(bool first) {
   }
 
   if (first && !opt_.host_experts.empty()) {
-    cold_ = qwen_family::disk_tier(gguf_, opt_.host_experts, *banks_, ncards_);
+    cold_ = qwen_family::disk_tier(gguf_, opt_.host_experts, host_layers_, ncards_);
     // A disk error can then release every waiting list without relying on a GPU polling timeout.
     host_poll_ = false;
   }
@@ -1008,14 +998,13 @@ void Model::load_experts(bool first) {
     if (first) {
       const auto &bank = banks_->target()[l];
       const qwen_family::ExpertPlacement placement{
-          bank, group_width(layer_group_[l]), count[l], cold_ ? opt_.host_experts[l] : bank.experts,
-          share_ ? bank.experts - cache_slots(l, 0) : 0, stg_bytes[l]};
+          count[l], cold_ ? opt_.host_experts[l] : bank.experts, share_ ? bank.experts - cache_slots(l, 0) : 0};
       std::span<const uint64_t> row;
       if (!profile.empty()) row = banks_->range(l).row(std::span<const uint64_t>(profile));
-      host_layers_.push_back(qwen_family::place_experts(gguf_, placement, row, [&](uint64_t payload) {
+      qwen_family::place_experts(*host_layers_[l], placement, row, [&](uint64_t payload) {
         info_.arena_bytes += payload;
         return arena_piece(align256(payload));
-      }));
+      });
     }
     auto &layer = layers.emplace_back(host_layers_[l].get(), count[l], std::vector<qwen_family::ExpertRank>{});
     const uint32_t g = layer_group_[l];
@@ -1027,7 +1016,7 @@ void Model::load_experts(bool first) {
       layer.ranks.push_back({&L, card.up.get()});
     }
   }
-  qwen_family::pack_experts(*reader_, *pool_, gguf_, layers, page_classes_, shape_.embd, first);
+  qwen_family::pack_experts(*reader_, *pool_, gguf_, layers, page_classes_, first);
 }
 
 // y[t] = m x[t] for the *ntok tokens of a8 activations (read when the list runs, at most W), rows of m.rows apart.
