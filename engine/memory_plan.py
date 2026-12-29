@@ -170,6 +170,10 @@ class ModelMemory:
     """Recurrent bytes per slot by physical card, for nonuniform device pools."""
     banks: BankLayout | None = None
     """Checked routed products. With a layout, per-layer vectors and group ranges index target banks."""
+    rank_slot_bytes: tuple[tuple[int, ...], ...] = ()
+    """Bytes per expert by target bank then group rank, for nonuniform splits. Replaces cache_slot_bytes."""
+    packed_cache: bool = False
+    """Budget the initial placement in packed bytes. The loader accounts for VM padding when it lends KV."""
 
     def __post_init__(self) -> None:
         if not 0 < self.arena_piece_payload <= ARENA_PIECE:
@@ -185,9 +189,23 @@ class ModelMemory:
         if self.groups and len(self.groups) != len(self.group_layers):
             raise ValueError(f"{len(self.groups)} groups for {len(self.group_layers)} layer ranges")
 
+        if self.layer_expert_bytes and min(self.layer_expert_bytes) <= 0:
+            raise ValueError("expected positive expert sizes")
+        if self.cache_slot_bytes and (len(self.cache_slot_bytes) != self.layers or min(self.cache_slot_bytes) <= 0):
+            raise ValueError("expected one positive slot size per bank")
+        if self.rank_slot_bytes and (
+            self.cache_slot_bytes or not self.banks or len(self.rank_slot_bytes) != self.layers
+        ):
+            raise ValueError("expected one rank-slot vector per bank instead of cache_slot_bytes")
         if self.banks is not None:
+            if not self.layer_expert_bytes and self.expert_bytes <= 0:
+                raise ValueError("expected positive expert sizes")
             if len(self.banks.target) != self.layers or self.banks.offsets[-1] != self.experts:
                 raise ValueError("target banks disagree with the expert budget")
+            if (self.uniform_cache or self.staging_per_uncached) and (
+                self.rank_slot_bytes or len(set(self.expert_counts)) != 1
+            ):
+                raise ValueError("coupled prompt staging requires uniform bank counts and symmetric ranks")
             if self.groups:
                 start = 0
                 for lo, hi in self.group_layers:
@@ -201,6 +219,30 @@ class ModelMemory:
                     or sorted(d for g in self.groups for d in g) != list(range(self.cards))
                 ):
                     raise ValueError("incomplete bank or rank coverage")
+
+            if self.rank_slot_bytes:
+                for devices, (lo, hi) in _groups(self):
+                    for row in self.rank_slot_bytes[lo:hi]:
+                        if len(row) != len(devices) or min(row) <= 0:
+                            raise ValueError("expected a positive bank slot size on each rank")
+
+    @property
+    def expert_counts(self) -> tuple[int, ...]:
+        """Number of local IDs in each target bank, or the uniform count of a legacy model."""
+        if self.banks:
+            return tuple(b.experts for b in self.banks.target)
+        return (self.experts // self.layers,) * self.layers
+
+    @property
+    def expert_sizes(self) -> tuple[int, ...]:
+        """Host bytes per whole expert in target bank order."""
+        return self.layer_expert_bytes or (self.expert_bytes,) * self.layers
+
+    def slots_for(self, lo: int, hi: int, rank: int, width: int) -> tuple[int, ...]:
+        """Packed bytes per local expert for banks [lo, hi), on a zero-based rank of a width-rank group."""
+        if self.rank_slot_bytes:
+            return tuple(row[rank] for row in self.rank_slot_bytes[lo:hi])
+        return self.cache_slot_bytes[lo:hi] or tuple(-(-b // width) for b in self.expert_sizes[lo:hi])
 
     @property
     def weights(self) -> tuple[int, ...]:
@@ -310,27 +352,12 @@ class Tiers:
     """As ModelMemory.routes_per_row."""
     hit_curve: tuple[tuple[float, float], ...] = ()
     """As ModelMemory.hit_curve."""
+    bank_routes: tuple[int, ...] = ()
+    """Selections per token by bank. Empty uses the uniform routes_per_row."""
 
     def bytes_of(self, experts: tuple[int, ...]) -> int:
         """The bytes of one tier's experts, whole."""
         return sum(n * b for n, b in zip(experts, self.layer_expert_bytes, strict=True))
-
-    def with_core(self, experts_per_layer: int) -> Tiers:
-        """The tiers with VRAM at the core's count, which is one figure across the layers: each layer's count scaled by
-        it. The arena keeps what it holds, and the SSD takes the difference."""
-        planned = sum(self.vram)
-        layers = len(self.vram)
-        # The core reports a truncated mean. Do not lose the remainder when the counts agree.
-        if layers and experts_per_layer == planned // layers:
-            return self
-        totals = [v + a + s for v, a, s in zip(self.vram, self.arena, self.ssd, strict=True)]
-        vram = tuple(
-            min(t, round(v * experts_per_layer * layers / planned) if planned else experts_per_layer)
-            for v, t in zip(self.vram, totals, strict=True)
-        )
-        arena = tuple(min(a, t - v) for a, t, v in zip(self.arena, totals, vram, strict=True))
-        ssd = tuple(t - v - a for t, v, a in zip(totals, vram, arena, strict=True))
-        return replace(self, vram=vram, arena=arena, ssd=ssd)
 
     def _served(self, held: float) -> float:
         """The hit curve at a share of a layer's experts."""
@@ -341,26 +368,28 @@ class Tiers:
         return 1.0
 
     def routing_shares(self) -> tuple[float, float, float] | None:
-        """The share of routings VRAM, the arena and the SSD each serve, every layer routing alike; None: no profile."""
+        """Expected routing share by tier, weighted by selections per bank. None without a profile."""
         if not self.hit_curve:
             return None
         vram = arena = 0.0
-        for v, a, s in zip(self.vram, self.arena, self.ssd, strict=True):
+        weights = self.bank_routes or (1,) * len(self.vram)
+        for v, a, s, k in zip(self.vram, self.arena, self.ssd, weights, strict=True):
             total = v + a + s
-            vram += self._served(v / total)
-            arena += self._served((v + a) / total) - self._served(v / total)
-        layers = len(self.vram)
-        return vram / layers, arena / layers, 1.0 - (vram + arena) / layers
+            hot = self._served(v / total)
+            vram += k * hot
+            arena += k * (self._served((v + a) / total) - hot)
+        routes = sum(weights)
+        return vram / routes, arena / routes, 1.0 - (vram + arena) / routes
 
     def ssd_per_token(self) -> tuple[float, float]:
-        """The SSD reads and bytes a token expects at one row, from the hit curve or, without one, at uniform routing,
-        the worst case."""
+        """Expected SSD reads and bytes for one token, using uniform routing without a hit curve."""
         reads = size = 0.0
-        for v, a, s, b in zip(self.vram, self.arena, self.ssd, self.layer_expert_bytes, strict=True):
+        weights = self.bank_routes or (self.routes_per_row,) * len(self.vram)
+        for v, a, s, b, k in zip(self.vram, self.arena, self.ssd, self.layer_expert_bytes, weights, strict=True):
             total = v + a + s
             share = 1.0 - self._served((v + a) / total) if self.hit_curve else s / total
-            reads += self.routes_per_row * share
-            size += self.routes_per_row * share * b
+            reads += k * share
+            size += k * share * b
         return reads, size
 
 
@@ -402,9 +431,8 @@ class MemoryPlan:
     card_free: tuple[int, ...] = ()
     """Each card's memory free for experts; `free_per_card` is the smallest."""
     card_layer_experts: tuple[tuple[int, ...], ...] = ()
-    """Per card, the experts each layer's bytes hold, when the model gives per-layer sizes. Each card holds its share of
-    every cached expert, so the plan caches what the card with the least free holds. Empty: `experts_per_layer` is the
-    one count."""
+    """Each card's independent capacity by target bank. Only counts that fit every rank enter the placement.
+    Empty for coupled staging, where the native loader sets one count per group."""
     tiers: Tiers | None = None
     """Per-layer counts, or None when the plan uses the unbounded two-tier loader."""
     engram_cache_bytes: int = 0
@@ -450,7 +478,7 @@ class MemoryPlan:
 
     @property
     def experts_per_layer(self) -> int:
-        """The experts each layer caches, as the core reports its own count."""
+        """Truncated mean over target banks, in the same units as the core."""
         return self.experts_cached // self.layers
 
     @property
@@ -830,15 +858,16 @@ def _fits(m: ModelMemory, o: PlanOptions, limit: int | None) -> bool:
         return False
 
 
-def _fill(budget: int, sizes: Sequence[int], caps: Sequence[int]) -> tuple[int, ...]:
+def _fill(budget: int, sizes: Sequence[int], caps: Sequence[int], block: int = 1) -> tuple[int, ...]:
     """Whole experts per layer for `budget` bytes: each layer the same bytes, and what a layer cannot use, once it
     holds all `caps` of its experts, goes to the others. `sizes`: bytes of one expert in each layer."""
     out = [0] * len(sizes)
     left = budget
     order = sorted(range(len(sizes)), key=lambda i: caps[i] * sizes[i])
     for done, i in enumerate(order):
-        out[i] = min(caps[i], left // (len(sizes) - done) // sizes[i])
-        left -= out[i] * sizes[i]
+        share = left // (len(sizes) - done) // block * block
+        out[i] = min(caps[i], share // sizes[i])
+        left -= -(-(out[i] * sizes[i]) // block) * block
     return tuple(out)
 
 
@@ -864,32 +893,43 @@ def _arena_budget(m: ModelMemory, o: PlanOptions, pinned_outside_arena: int) -> 
     return reserved + (min(ordinary, locked) if locked is not None else ordinary)
 
 
+def _vm_blocks(m: ModelMemory, o: PlanOptions) -> tuple[int, ...]:
+    blocks = o.vm_blocks or (2 * MIB,) * m.cards
+    if len(blocks) != m.cards or min(blocks) <= 0:
+        raise PlanError("expected a positive VM block size per card")
+    return blocks
+
+
 def _layer_experts(
     m: ModelMemory, o: PlanOptions, card_free: tuple[int, ...], pinned_outside_arena: int
 ) -> tuple[tuple[tuple[int, ...], ...], Tiers]:
-    """What each card could hold a layer, from the same bytes a layer, and the tiers the smallest budget leaves."""
-    sizes = m.layer_expert_bytes or (m.expert_bytes,) * m.layers
-    in_layer = m.experts // m.layers
-    cap = in_layer if o.experts_per_layer is None else o.experts_per_layer
+    """Fill each rank independently, then choose a placement that fits every slice of each logical expert."""
+    counts = m.expert_counts
+    caps = counts if o.experts_per_layer is None else tuple(min(n, o.experts_per_layer) for n in counts)
+    blocks = _vm_blocks(m, o) if m.banks and not m.packed_cache else (1,) * m.cards
     per_card = [[0] * m.layers for _ in range(m.cards)]
     placed = [0] * m.layers
     for devs, (lo, hi) in _groups(m):
-        shares = m.cache_slot_bytes[lo:hi] or tuple(-(-b // len(devs)) for b in sizes[lo:hi])
-        for d in devs:
-            per_card[d][lo:hi] = _fill(card_free[d], shares, [cap] * (hi - lo))
-        # A single rank's fill preserves its byte carry between layers.
-        placed[lo:hi] = per_card[min(devs, key=card_free.__getitem__)][lo:hi]
+        slots = [m.slots_for(lo, hi, rank, len(devs)) for rank in range(len(devs))]
+        for d, sizes in zip(devs, slots, strict=True):
+            per_card[d][lo:hi] = _fill(card_free[d], sizes, caps[lo:hi], blocks[d])
+        # With equal slices and blocks the tightest budget preserves byte carry between banks.
+        if all(s == slots[0] and blocks[d] == blocks[devs[0]] for d, s in zip(devs, slots, strict=True)):
+            placed[lo:hi] = per_card[min(devs, key=card_free.__getitem__)][lo:hi]
+        else:
+            placed[lo:hi] = [min(per_card[d][i] for d in devs) for i in range(lo, hi)]
     on_cards = tuple(tuple(row) for row in per_card)
     return on_cards, _residency(m, o, tuple(placed), pinned_outside_arena)
 
 
 def _residency(m: ModelMemory, o: PlanOptions, vram: tuple[int, ...], pinned: int) -> Tiers:
-    """Split each layer's tail by bytes. The loader places the hottest remaining IDs in the arena."""
-    sizes = m.layer_expert_bytes or (m.expert_bytes,) * m.layers
-    left = tuple(m.experts // m.layers - n for n in vram)
+    """Split each bank's tail by bytes. The loader places the hottest remaining IDs in the arena."""
+    sizes = m.expert_sizes
+    left = tuple(e - n for e, n in zip(m.expert_counts, vram, strict=True))
     arena = _fill(_arena_budget(m, o, pinned), sizes, left) if m.ssd_tier else left
     ssd = tuple(n - a for n, a in zip(left, arena, strict=True))
-    return Tiers(sizes, vram, arena, ssd, m.routes_per_row, m.hit_curve)
+    routes = tuple(b.used for b in m.banks.target) if m.banks else ()
+    return Tiers(sizes, vram, arena, ssd, m.routes_per_row, m.hit_curve, routes)
 
 
 def _groups(m: ModelMemory) -> tuple[tuple[tuple[int, ...], tuple[int, int]], ...]:
@@ -902,23 +942,20 @@ def _kv_placement(
     m: ModelMemory, o: PlanOptions, pages: int, free: tuple[int, ...], cell: tuple[int, ...]
 ) -> tuple[int, int]:
     """Return resident tokens per slot (zero for full VRAM) and physical pages in the host copy."""
-    blocks = o.vm_blocks or (2 * MIB,) * m.cards
-    if len(blocks) != m.cards or min(blocks) <= 0:
-        raise PlanError("expected a positive VM block size per card")
+    blocks = _vm_blocks(m, o)
     classes = m.page_classes or m.cards
     stripe = PAGE_CELLS * classes
     if o.kv_resident is None:
         # A layer's final block cannot hold the next layer's experts. A full pool must fit on every rank.
-        sizes = m.layer_expert_bytes or (m.expert_bytes,) * m.layers
-        count = m.experts // m.layers
+        counts = m.expert_counts
         full = True
         preferred = -(-m.resident_cells // stripe)
         spare = capacity = preferred
         for devs, (lo, hi) in _groups(m):
-            slots = m.cache_slot_bytes[lo:hi] or tuple(-(-b // len(devs)) for b in sizes[lo:hi])
-            for d in devs:
+            for rank, d in enumerate(devs):
                 block = blocks[d]
-                experts = sum(-(-(size * count) // block) for size in slots) * block
+                slots = m.slots_for(lo, hi, rank, len(devs))
+                experts = sum(-(-(size * n) // block) for size, n in zip(slots, counts[lo:hi], strict=True)) * block
                 available = free[d] // block * block
                 full &= experts + cell[d] * pages * PAGE_CELLS <= available
                 if cell[d]:
@@ -927,7 +964,7 @@ def _kv_placement(
                     # Preserve all experts if they leave space for a legal ring. Otherwise leave at least
                     # enough room to stage uncached experts even on a small card.
                     spare = min(spare, (available - experts) // width)
-                    capacity = min(capacity, (available - min(experts, stage * count)) // width)
+                    capacity = min(capacity, (available - min(experts, stage * max(counts[lo:hi]))) // width)
         if full:
             return 0, 0
         minimum = -(-m.min_stream_pages // (o.slots * classes))
@@ -948,8 +985,9 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         raise PlanError("--kv-resident must be a nonnegative uint32")
     if o.prompt_chunk is not None and (not 0 <= o.prompt_chunk <= 131072 or o.prompt_chunk % 64):
         raise PlanError("--prompt-chunk must be zero or a multiple of 64 up to 131072")
-    if o.experts_per_layer is not None and not 0 <= o.experts_per_layer <= m.experts // m.layers:
-        raise PlanError(f"--experts must be between 0 and {m.experts // m.layers}")
+    largest = max(m.expert_counts)
+    if o.experts_per_layer is not None and not 0 <= o.experts_per_layer <= largest:
+        raise PlanError(f"--experts must be between 0 and {largest}")
     if o.slots < 1:
         raise PlanError("at least one slot")
     if m.max_slots is not None and o.slots > m.max_slots:
@@ -1056,12 +1094,12 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         pinned -= streamed - draft_kv_bytes
     if o.checkpoint_hugetlb:
         pinned -= checkpoints
-    if (m.layer_expert_bytes or m.ssd_tier) and not uniform:
+    if (m.banks or m.layer_expert_bytes or m.ssd_tier) and not uniform:
         on_cards, tiers = _layer_experts(m, o, card_free, pinned)
         cached = sum(tiers.vram)
         arena = tiers.bytes_of(tiers.arena)
     elif m.groups:
-        in_layer = m.experts // m.layers
+        in_layer = largest
         cached = 0
         for devs, (l0, l1) in zip(m.groups, m.group_layers, strict=True):
             nl = l1 - l0
@@ -1091,7 +1129,7 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
     else:
         share = -(-m.expert_bytes // m.cards)
         stage = m.staging_per_uncached
-        in_layer = m.experts // m.layers
+        in_layer = largest
         if free < in_layer * stage:
             raise PlanError(
                 f"the cards are {in_layer * stage - free:,} B short of the prompt path's staging: "
