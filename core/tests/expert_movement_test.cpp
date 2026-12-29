@@ -14,9 +14,76 @@ void check(bool ok, const char *why) {
   if (!ok) throw std::runtime_error(why);
 }
 
+void publication() {
+  for (size_t first : {0, 1}) {
+    ExpertMovement movement;
+    unsigned live = 1, pending = 0, commits = 0, ready = 0;
+    movement.start_swap([&] { pending = 2; });
+    movement.join_swap();
+    movement.publish(2, [&] { check(live == 1 && pending == 2, "prepared map"); },
+                     [&](size_t i) {
+                       check(live == 1 && commits == 0, "published before last rank");
+                       ready |= 1u << (i ^ first);
+                     },
+                     [&] {
+                       check(ready == 3, "missing rank");
+                       live = pending;
+                       ++commits;
+                     });
+    check(live == 2 && commits == 1, "publish exactly once");
+  }
+  for (int fail : {-1, 0, 1}) {
+    ExpertMovement movement;
+    unsigned waits[2]{}, commits = 0;
+    try {
+      movement.publish(2, [&] {
+        if (fail < 0) throw std::domain_error("submit");
+      }, [&](size_t i) {
+        ++waits[i];
+        if (int(i) == fail) throw std::domain_error("wait");
+      }, [&] { ++commits; });
+      check(false, "lost transfer failure");
+    } catch (const std::domain_error &) {
+    }
+    check(waits[0] == 1 && waits[1] == 1 && !commits, "failed transaction did not drain");
+    bool stopped = false;
+    try {
+      movement.require_valid();
+    } catch (const std::runtime_error &) {
+      stopped = true;
+    }
+    check(stopped, "used overwritten slots");
+  }
+
+  ExpertMovement movement;
+  unsigned pending = 0, discarded = 0;
+  movement.start_swap([&] {
+    ++pending;
+    throw std::domain_error("late read");
+  });
+  auto discard = [&] { pending = 0; ++discarded; };
+  try {
+    movement.join_swap(discard);
+    check(false, "ignored prepare failure");
+  } catch (const std::domain_error &) {
+  }
+  movement.join_swap(discard);
+  check(!pending && discarded == 1, "preparation not retired exactly once");
+  movement.start_swap([&] { ++pending; });
+  movement.join_swap();
+  discard();
+  check(!pending && discarded == 2, "cancellation");
+  movement.start_swap([] { throw std::domain_error("shutdown"); });
+  movement.start_move([&] { ++pending; });
+  movement.drain();
+  movement.drain();
+  check(!movement.has_swap() && movement.ready() && pending == 1, "shutdown left a worker");
+}
+
 }  // namespace
 
 int main() {
+  publication();
   {
     ExpertMovement movement;
     std::promise<void> gate;
