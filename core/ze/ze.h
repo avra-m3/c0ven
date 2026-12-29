@@ -91,16 +91,9 @@ class Runtime {
   // Device memory on one card; host memory in the context, which every card and the CPU read.
   void *alloc_device(uint32_t card, size_t bytes, size_t align = 256);
   void *alloc_host(size_t bytes, size_t align = 4096);
-  // Device memory the CPU can also write, at `cpu`, with no driver call in between; throws where the system will not
-  // export or map it (ADR-0065). While the memory is on the card, xe maps it write-combining (xe_ttm_io_mem_reserve
-  // sets ttm_write_combined). A full fence then sends the CPU's writes out of its write-combining buffers (Intel SDM
-  // vol. 3A, "Buffering of Write Combining Memory Locations"), and a read of the memory after it returns only once
-  // those writes have arrived, as PCIe does not let a read pass earlier writes on the same path (PCI Express Base
-  // Specification, "Transaction Ordering Rules"). So the writes have reached the card once the CPU has run a full fence
-  // and read the memory back. That holds only for a write-combining or uncached mapping: in a write-back one the writes
-  // would sit in the CPU's cache. Where the driver has pushed the memory out to host memory, the mapping is of host
-  // pages, which the card reads coherently. A page's first write takes a fault. Pages written before the runtime's
-  // first copy into the memory fault again after it, for a reason not known, so touch them after that copy.
+  // Device allocation with a CPU alias at cpu. Throws if export or mapping fails.
+  // Touch pages after the first device copy. Before signalling, fence and read back through a
+  // write-combining or uncached mapping. A write-back mapping is unsafe (ADR-0065, ADR-0082).
   void *alloc_device_mapped(uint32_t card, size_t bytes, uint8_t *&cpu, size_t align = 256);
   void free(void *p);
   // Destructor path. Check each allocation: freeing one may itself report device loss.
@@ -231,13 +224,10 @@ struct ListProfile {
   ListProfile *previous;
 };
 
-// A command list on one card, either immediate (runs as appended) or regular (recorded, then executed as many times
-// as wanted on the card's queue). Each command waits for the ones before it, but in a list made with in_order false
-// the launches recorded between together(true) and together(false) may run at the same time, and the next command
-// waits for all of them (docs/measurements/MEASUREMENTS.md#2026-10-16-decode-launches-together).
-// One thread at a time may call a list, its fence included: Level Zero does not lock them
-// (docs/adr/0077-one-thread-uses-the-cards.md). A build with ENGINE_CHECK_LISTS, or without NDEBUG, throws from a
-// call made while another thread is inside one.
+// An immediate list runs as appended; a regular list can be replayed. Only an out-of-order list can
+// overlap launches within together(true/false). The next command waits for them all.
+// The list and fence have one caller at a time (ADR-0077). Debug and ENGINE_CHECK_LISTS builds
+// throw on concurrent use.
 class List {
  public:
   enum Kind { immediate, regular };

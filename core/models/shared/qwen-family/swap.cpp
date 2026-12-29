@@ -42,12 +42,9 @@ void Runtime::note_prompt_routing(bool add) {
   for (size_t i = 0; i < v.size(); i++) use_[i] += kPromptRouting * (float)v[i];
 }
 
-// A round applies the previous round's choice: the incoming experts' halves into their cache slots and the maps,
-// waited for once. Behind the next steps, a thread copies the outgoing experts into the arena pieces the incoming ones
-// left (settle_moves), and the swap thread chooses the next round's swaps from the counts as they were at this round,
-// builds the incoming experts' halves from the arena and reads the outgoing ones from the file into spare pieces.
-// With Options::share_kv the round first moves memory between the KV pool and the cache (kv_share.cpp): while the KV
-// needs memory or the cache can refill, that is the round's choice instead of swaps, made on the engine thread.
+// Publish the last selection on all ranks. Settle outgoing experts in the freed arena pieces
+// while the swap worker prepares the next selection from a snapshot of the counts.
+// Lending or reclaiming KV blocks takes priority and runs on the engine thread.
 std::optional<uint32_t> Runtime::swap_round(uint32_t max_swaps, SwapMode mode) {
   const bool decay = mode != SwapMode::idle;
   if (!share_) {

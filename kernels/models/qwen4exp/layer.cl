@@ -77,11 +77,6 @@ __kernel void hc_mix(__global const float *n, __global const float *a, __global 
   x[(ulong)r * Q_EMBD + i] = hc_read(r, Q_EMBD, Q_HC_DIM, i, n, a);
 }
 
-// The up projection and hc_mix in one, on the XMX units: dpas up projection of lrb (bf16 rows of Q_HC_LR, in tiles of
-// 8 rows up to the tile that holds the plan's last row, whose rows past it come as zeros as in mv_xmx_bf16;
-// to_bf16_rows), 16 or 8 of W's value-major rows a sub-group (4 values' a for the 4 streams), then hc_mix's sum in
-// stream order. A work-group's sub-groups write 32 values of x, also as bf16 into xb (rows Q_EMBD apart) and as a8
-// into xa (rows Q_EMBD + Q_EMBD / 8 bytes apart). Groups (Q_HC_DIM / 128), 128.
 #define UPM_SGS (128 / XMX_LANES)
 #include "qwen-family/hc_decode.h"
 
@@ -147,11 +142,6 @@ __kernel void hc_combine_norm(__global const float *P, uint ncards, uint width, 
 // Gated DeltaNet (section 2). This card's share: nkh key heads and nvh = 3 nkh value heads, local value head lv
 // reading local key head lv % nkh. Channels of m and u: [q: nkh x 128 | k: nkh x 128 | v: nvh x 128], rows nch apart.
 
-// The causal convolution and SiLU (2.3), row after row, then the L2 norm of the q and k heads (2.4). The ring keeps
-// the last three m by position. In a window (plan->window) it is not written: rows take earlier rows' m of their own
-// run from m, wm keeps the window's m (rows nch apart), and gdn_conv_commit writes the accepted rows'. Groups
-// (nch / 128), 128, one a head of channels; the first nqk (q, k) are normed in sub-groups of 32 as p_gdn_l2norm is,
-// for the same sums.
 #include "qwen-family/convolution.h"
 
 __attribute__((intel_reqd_sub_group_size(32)))
@@ -429,11 +419,6 @@ REQD_SG __kernel void idx_merge(__global const uint *cand_all, uint C, uint widt
   if (lid == 0) ncells[r] = Q_IDX_CELLS;
 }
 
-// Attention over the chosen cells (3.5) and the output gate (3.6), split so every core has work: work-group (KV
-// head, row, s) takes cells [s * ATT_SPLIT, +ATT_SPLIT), found through the page table pt, for the ATT_GQA query heads
-// of that KV head, loading K and V once for all of them, and writes each head's unnormalised output, max and sum into
-// part (ATT_PART floats a head and split); attn_merge combines the splits in order. Groups (nkv, width, ATT_SPLITS),
-// 256.
 REQD_SG __kernel void attn_split(__global const float *Q, __global const uchar *kc, __global const uchar *vc,
                                  __global const uint *pt, uint npp, uint nq, uint nkv, __global const uint *cells_all,
                                  __global const uint *ncells, __global const StepPlan *plan, __global float *part,

@@ -1,9 +1,5 @@
-// Level 6 (docs/TESTING.md): a decode step of several rows gives each row exactly what it gets alone. Eight
-// sequences (the reference prompts' first 24 tokens) run one token per step, alone, then eight, six, four and three
-// per step; then one as windows of 4 positions, one as draft windows with wrong drafts, committing the rows before
-// the first wrong one, and three as draft windows in one step, each committing its own. Gate: every row's 64
-// candidates bit-identical to its single-row run (each row is computed alone in every kernel, the CPU's misses are
-// per row, and a commit replays the accepted rows' state).
+// Each batched or speculative row must match all 64 candidates of its single-row run bit for bit.
+// Draft windows commit independently, up to the first wrong token in each sequence (docs/TESTING.md).
 #include <algorithm>
 #include <cstring>
 #include <fstream>

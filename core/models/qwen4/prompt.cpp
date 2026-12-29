@@ -20,11 +20,8 @@ void Model::record_prompt(ze::List &L, Card &card, uint32_t T, uint32_t runs) {
   const uint32_t zero = 0;
   const uint32_t mt = kernel_layout::route_tiles(T, shape_.used, shape_.experts);
   const PromptGemm gemm{*this, card, L, T};
-  // An exchange: the kernel that makes each card's fp16 partial also writes it into the other card's memory (with peer
-  // access, docs/measurements/MEASUREMENTS.md#2026-10-15-prompt-exchange-stores) or into pinned host memory (pex_,
-  // ADR-0080), and signals; both cards add the two partials in card order, so their residuals stay the same. Exchange
-  // e = 2 l + which uses slot e % 2: a card writes e + 2 only after the other card has sent e + 1, which follows
-  // reading e.
+  // Both cards add FP16 partials in card order, via peer stores or a pinned buffer (ADR-0080).
+  // Reuse slot e % 2 only after the peer sends e + 1: by then it has read exchange e.
   PromptCard *peer = C > 1 && card.p2p ? group_card(card.g, 1 - c).pc.get() : nullptr;
   // From layer 1's PLE module on, a chunk of kHcSplitRows or more splits the hyper-connections' rows between the
   // cards when peer access is available: card c keeps R for rows r0 .. r1 - 1 (prows_[c] of them) and sends the other

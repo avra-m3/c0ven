@@ -9,6 +9,8 @@
 // The first entry is the start of the block containing the run's first cell.
 static inline uint pos_entry(__global const PromptPlan *pp, uint t) { return pp->pos0 % Q_IDX_BLOCK + t; }
 
+// Groups below nq rotate queries in place and store scaled FP16 copies in qt[t][d][slot].
+// The other groups fill the paged Q8 cache or stage the new heads for a host copy.
 static inline void prepare_prompt_heads(__global float *Q, __global const float *K, __global const float *V,
                                         __global const float *qn, __global const float *kn, uint nq, uint nkv,
                                         __global uchar *kc, __global uchar *vc, __global const uint *pt, uint npp,
@@ -67,6 +69,7 @@ static inline void prepare_prompt_heads(__global float *Q, __global const float 
   }
 }
 
+// Flush 16 rows at once, with consecutive lanes writing consecutive 16-byte words to host pages.
 static inline void flush_prompt_kv(__global const uint4 *sk, __global const uint4 *sv, __global uchar *hk,
                                    __global uchar *hv, __global const uint *pt, uint npp, uint nkv,
                                    __global const PromptPlan *runs) {

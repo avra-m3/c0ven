@@ -4,6 +4,7 @@
 #include "math.h"
 #include "plan.h"
 
+// Match the prompt kernel's 32-lane sums when normalizing the Q and K heads.
 // In a window wm holds the inputs for commit. Otherwise each row updates the ring in place.
 static inline void gdn_conv_step(__global const float *m, __global const float *w, __global float *state,
                                  ulong slot_stride, uint nch, uint nqk, __global const StepPlan *plan,
