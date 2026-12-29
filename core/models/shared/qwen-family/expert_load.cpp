@@ -158,10 +158,20 @@ ExpertWeights HostLayer::miss(uint32_t e) const {
   return weights[e];
 }
 
-ExpertWeights ExpertLeases::get(const HostLayer &layer, uint32_t e) {
-  auto w = layer.miss(e);
-  if (w.gate) return w;
-  return layer.view(leases_.acquire(e, [&](uint32_t id) { return layer.spans(id); }));
+void HostLayer::stage_routed(const uint32_t *count, std::span<const uint8_t> done, uint32_t cpu_rows,
+                             shared::MissLeases reads,
+                             const std::function<void(uint32_t, const ExpertWeights &)> &emit) const {
+  auto needed = [&](uint32_t e) { return count[e] > cpu_rows && !done[e]; };
+  auto parts = [&](uint32_t id) { return spans(id); };
+  std::vector<uint32_t> disk;
+  for (uint32_t e : uncached)
+    if (needed(e) && !weights[e].gate) disk.push_back(e);
+  reads.prefetch(disk, parts);
+  for (uint32_t e : uncached)
+    if (needed(e) && weights[e].gate) emit(e, weights[e]);
+  reads.consume(parts, [&](auto ids, const auto &batch, double) {
+    for (size_t i = 0; i < ids.size(); ++i) emit(ids[i], view(batch.leases[i]));
+  });
 }
 
 void ExpertLeases::append(const HostLayer &layer, uint32_t e, uint32_t row, float weight) {

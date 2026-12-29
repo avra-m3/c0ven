@@ -1,8 +1,9 @@
-// A single producer can overlap repeated jobs with its own work without starting a thread per job.
+// One worker runs successive jobs. Callers can overlap their own work with a pending result.
 #pragma once
 
 #include <chrono>
 #include <future>
+#include <mutex>
 #include <semaphore>
 #include <thread>
 #include <utility>
@@ -46,10 +47,10 @@ class SerialWorker {
     if (thread_.joinable()) post({});
   }
 
-  // One caller at a time. Wait for the previous job, if any. The result can outlive the worker.
+  // Concurrent submissions wait for the previous job. The result can outlive the worker.
   Completion<T> submit(auto fn) {
     std::packaged_task<T()> task(std::move(fn));
-    if (!thread_.joinable()) thread_ = std::jthread([this] { run(); });
+    std::call_once(start_, [this] { thread_ = std::jthread([this] { run(); }); });
     Completion<T> result(task.get_future());
     post(std::move(task));
     return result;
@@ -72,6 +73,7 @@ class SerialWorker {
     }
   }
 
+  std::once_flag start_;
   std::binary_semaphore idle_{1}, ready_{0};
   std::packaged_task<T()> next_;
   std::jthread thread_;  // joins before either semaphore is destroyed

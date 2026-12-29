@@ -1,5 +1,6 @@
 #include "backing.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <stdexcept>
@@ -70,6 +71,12 @@ DiskBacking::Lease DiskBacking::acquire(std::span<const DiskSpan> spans) {
     dst += DirectReader::span(s.offset, s.bytes);
   }
   return lease;
+}
+
+size_t DiskBacking::stream_slots(size_t streams) const {
+  if (!streams || streams > capacity()) throw std::invalid_argument("invalid disk stream count");
+  // Two windows let one batch occupy the readers while its predecessor uploads.
+  return std::min(capacity() / streams, 2 * size_t(reader_.pool().size()));
 }
 
 Completion<DiskBacking::Batch> DiskBacking::prefetch(std::vector<std::vector<DiskSpan>> requests) {

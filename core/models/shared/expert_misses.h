@@ -16,23 +16,9 @@ namespace engine::shared {
 
 class MissLeases {
  public:
-  // The backing outlives the owner. A host-only bank can pass null.
-  explicit MissLeases(DiskBacking *backing) : backing_(backing) {}
-
-  // Borrow once per ID until retire(). Resolve the spans only on the first miss.
-  const DiskBacking::Lease &acquire(uint32_t id, auto parts) {
-    if (!backing_ || batch_) throw std::logic_error("expert read outside a synchronous bank");
-    auto [it, fresh] = held_.try_emplace(id);
-    if (fresh) {
-      try {
-        it->second = backing_->acquire(parts(id));
-      } catch (...) {
-        held_.erase(it);
-        throw;
-      }
-    }
-    return it->second;
-  }
+  // The backing outlives the owner. A host-only bank can pass null. Limit counts staging slots.
+  explicit MissLeases(DiskBacking *backing, size_t limit = SIZE_MAX)
+      : backing_(backing), slots_(backing ? std::min(limit, backing->capacity()) : 0) {}
 
   struct Request {
     uint32_t id;
@@ -43,18 +29,15 @@ class MissLeases {
   // Rows with the same ID share a lease until retire(), independent of physical completion order.
   void gather(std::span<const Request> rows, auto parts, auto bind) {
     if (rows.empty()) return;
-    if (!backing_ || batch_ || !held_.empty()) throw std::logic_error("expert bank unavailable");
-    try {
-      std::vector<uint32_t> ids;
-      for (auto row : rows)
-        if (held_.try_emplace(row.id).second) ids.push_back(row.id);
-      auto batch = read(ids, parts).get();
-      for (size_t i = 0; i < ids.size(); ++i) held_.at(ids[i]) = std::move(batch.leases[i]);
-      for (auto [id, index] : rows) bind(index, std::as_const(held_.at(id)));
-    } catch (...) {
-      retire();
-      throw;
-    }
+    if (!slots_ || batch_ || !held_.empty()) throw std::logic_error("expert bank unavailable");
+    std::map<uint32_t, size_t> slot;
+    std::vector<uint32_t> ids;
+    for (auto row : rows)
+      if (slot.try_emplace(row.id, ids.size()).second) ids.push_back(row.id);
+    if (ids.size() > slots_) throw std::invalid_argument("expert bank exceeds staging slots");
+    auto batch = read(ids, parts).get();
+    for (auto [id, index] : rows) bind(index, std::as_const(batch.leases[slot.at(id)]));
+    held_ = std::move(batch.leases);
   }
 
   // Start the first read before activations arrive. Borrow the grouped, distinct IDs in
@@ -62,9 +45,8 @@ class MissLeases {
   void prefetch(std::span<const uint32_t> ids, auto parts) {
     if (batch_ || !held_.empty()) throw std::logic_error("expert leases already in use");
     if (ids.empty()) return;
-    if (!backing_) throw std::logic_error("missing expert backing");
-    const size_t slots = backing_->capacity();
-    batch_ = ids.size() <= slots ? slots : std::max<size_t>(1, slots / 2);
+    if (!slots_) throw std::logic_error("missing expert backing");
+    batch_ = ids.size() <= slots_ ? slots_ : std::max<size_t>(1, slots_ / 2);
     ids_ = ids;
     try {
       issue(parts);
@@ -86,7 +68,7 @@ class MissLeases {
         const double wait = pending ? std::chrono::duration<double>(Clock::now() - start).count() : 0;
         const auto ids = ids_.first(batch.leases.size());
         ids_ = ids_.subspan(ids.size());
-        const bool overlap = backing_->capacity() > 1;
+        const bool overlap = slots_ > 1;
         if (overlap && !ids_.empty()) issue(parts);
         use(ids, std::as_const(batch), wait);
         if (!overlap && !ids_.empty()) {
@@ -123,7 +105,8 @@ class MissLeases {
   }
 
   DiskBacking *backing_;
-  std::map<uint32_t, DiskBacking::Lease> held_;
+  size_t slots_;
+  std::vector<DiskBacking::Lease> held_;
   size_t batch_ = 0;
   std::span<const uint32_t> ids_;
   Completion<DiskBacking::Batch> next_;
