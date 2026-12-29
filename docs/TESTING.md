@@ -47,15 +47,33 @@ The tests that exist ([DEVELOPING.md](DEVELOPING.md#tests) describes each):
 | 2 | `ze_smoke_test`, `topk_test`, `gemm_test`'s DPAS layout check | some builtins |
 | 3 | `matvec_test`, `moe_test`, `step_rows_test`, `gemm_test`, `qgemm_test`, `swiglu_limit_test`, `attn_test`, `kv16_test`, `vision_test`, `pixtral_gpu_test`, `nemochonk_kernels_test` | |
 | 4 | `encoder_test` | a text layer |
-| 5 | `kl_test`, `api_test`, the tokenizer check in `tests/end_to_end/`, `nemochonk_slots` (run by hand) | free-running |
+| 5 | `kl_test`, `api_test`, the tokenizer check in `tests/end_to_end/`, [Nano checks](#nano-checks) | free-running |
 | 6 | `batch_test`, `pack_test`, `hugetlb_kv_ckpt_test`, `qwen4exp_hugetlb_kv_ckpt_test`, `api_test`'s drafting and swap cases | two runs, worker counts |
 
-To check Nano DFlash 2, run `nemochonk_slots MODEL_DIR PROFILE CARDS dflash DRAFT_DIR`.
-Use an indexed Nano checkpoint, a target-only routing profile, [one to eight cards](OPTIONS.md#card-groups) and the
-[Nano DFlash 2 directory](MODEL_FILES.md#nemochonk-nano). The test accepts zero or three of seven proposals
-and compares the committed recurrent state and KV with a serial replay of the same inputs. It repeats
-after sleep and wake. `NANO_TEST_STREAM=1` uses eight resident KV cells per slot. With a
-[vocabulary map](MODEL_FILES.md#a-smaller-dflash-output-vocabulary) the test also checks the draft IDs.
+### Nano checks
+
+`tools.check_nano` verifies the [pinned files](MODEL_FILES.md#nemochonk-nano) and plans a placement on the
+selected cards. Run one case at a time. The default is one card. To hash the files outside a card reservation,
+write an identity cache and reuse it only on the same trusted machine:
+
+```sh
+python -m tools.check_nano --offline --model "$FLASH_NANO_DIR" --write-identities checked.json
+python -m tools.check_nano --model "$FLASH_NANO_DIR" --identities checked.json --dump before.bin
+python -m tools.check_nano --model "$FLASH_NANO_DIR" --identities checked.json --before before.bin --dump after.bin
+```
+
+The default case scores the target alone, from the indexed checkpoint or the MXFP4 GGUF. It reports each
+segment and the four text segments together. The [Nano reference](measurements/REFERENCE_OUTPUTS.md)
+has no absolute gate. `--before` compares matched positions and requires an identical dump, including
+the agent segment. `--prefix N` consumes the first N tokens through the prompt path and scores the suffix.
+Use the same prefix and placement on both runs.
+
+For indexed checkpoints, `--case slots` checks replay, checkpoints and page reuse. `--case mtp` exercises
+the embedded NextN head. `--case dflash --dflash DIR` accepts zero or three of seven proposals and checks
+the committed recurrent state and KV against serial replay, including after sleep and wake. With a
+[vocabulary map](MODEL_FILES.md#a-smaller-dflash-output-vocabulary) it also checks the draft IDs.
+`--streamed` keeps eight KV cells per slot for a state check. Pass `--cards N` for a
+[larger group](OPTIONS.md#card-groups).
 
 ## Tolerances
 

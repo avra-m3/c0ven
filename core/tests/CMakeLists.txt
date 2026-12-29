@@ -172,8 +172,11 @@ set_tests_properties(batch_test pack_test mtp_provider_gpu_test qwen4_mtp_provid
   qwen4_dflash_provider_gpu_test dflash_test qwen4_dflash_test kl_test qwen4_kl_test encoder_test
   qwen4_encoder_test api_test qwen4_api_test PROPERTIES FAIL_REGULAR_EXPRESSION "engine: the arena: no reserved huge pages")
 
-# Full-vocabulary replay, checkpoint and draft checks on the Nano checkpoint. Run by hand with a placement file.
+# Nano needs a placement from the planner. tools/check_nano.py supplies it for the selected case.
+add_executable(nemochonk_kl_test nemochonk_kl.cpp)
+target_link_libraries(nemochonk_kl_test PRIVATE kl_score engine_core engine_ggml engine_warnings)
 add_executable(nemochonk_slots nemochonk_slots.cpp)
 target_link_libraries(nemochonk_slots PRIVATE engine_core engine_ggml engine_warnings)
 get_property(kernels GLOBAL PROPERTY ENGINE_KERNEL_TARGETS)
 add_dependencies(nemochonk_slots ${kernels})
+add_dependencies(nemochonk_kl_test ${kernels})
