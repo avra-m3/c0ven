@@ -52,6 +52,7 @@ struct MoeTimes {
 class Moe {
  public:
   static constexpr uint32_t max_capacity = 1u << 17;
+  static void check_banks(const shared::BankLayout &banks, uint32_t prompt_rows);
 
   Moe(ze::Runtime &rt, Router router, Residency &weights, uint32_t capacity, unsigned threads, bool rare_on_cpu = false);
   ~Moe();

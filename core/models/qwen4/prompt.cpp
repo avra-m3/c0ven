@@ -36,11 +36,6 @@ uint32_t bucket(uint32_t n, uint32_t tmax) {
 // p_kv16's groups along the positions' head rows, each taking every kKv16Groups-th set of 4.
 constexpr uint32_t kKv16Groups = 4096;
 
-// The most tiles the experts' assignments can take: every expert's last tile may be partial.
-uint32_t max_tiles(uint32_t T, uint32_t used, uint32_t experts) {
-  return (T * used + MOE_TILE - 1) / MOE_TILE + experts;
-}
-
 // The hyper-connections' down and inject products share a row padded to 16 floats.
 uint32_t lri_w(const Shape &s) { return (s.hc_lr + s.hc + 15) / 16 * 16; }
 
@@ -139,8 +134,9 @@ void Model::load_prompt(Card &card) {
   P.inv = u32(T * shape_.used);
   P.ntiles_c = u32(1);
   P.ntiles_s = u32(1);
-  P.tiles_c = reinterpret_cast<MoeTile *>(dev(max_tiles((uint32_t)T, shape_.used, shape_.experts) * sizeof(MoeTile)));
-  P.tiles_s = reinterpret_cast<MoeTile *>(dev(max_tiles((uint32_t)T, shape_.used, shape_.experts) * sizeof(MoeTile)));
+  const auto tile_bytes = kernel_layout::route_tiles(uint32_t(T), shape_.used, shape_.experts) * sizeof(MoeTile);
+  P.tiles_c = reinterpret_cast<MoeTile *>(dev(tile_bytes));
+  P.tiles_s = reinterpret_cast<MoeTile *>(dev(tile_bytes));
   P.shg = f32(T * card.ff);
   P.shu = f32(T * card.ff);
   P.shh = u16(T * card.ff);
@@ -464,7 +460,8 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
   const uint32_t pstride = ppos_run();
   const float one = 1.0f;
   const uint32_t zero = 0;
-  const uint32_t nb_max = opt_.max_ctx / shape_.idx_block, mt = max_tiles(T, shape_.used, shape_.experts);
+  const uint32_t nb_max = opt_.max_ctx / shape_.idx_block;
+  const uint32_t mt = kernel_layout::route_tiles(T, shape_.used, shape_.experts);
   // tm tiles of 8 tokens and tn tiles of 16 rows a sub-group, sg sub-groups a work-group (kernels/gemm.cl): 8, 2
   // and 4, or for bf16 4, 2 or 1 and 4 (modules gemm_bf16_t4n<tn>), or 4, 2 and 9 or 11 (gemm_bf16_t4n2s<sg>). y2: a second
   // fp16 output, or null. nt and rows, for x and y from a row other than 0: where the count of tokens is, and the most.

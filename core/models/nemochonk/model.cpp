@@ -2222,6 +2222,7 @@ static std::unique_ptr<Nano> build(const Json &params, const Options &opt, bool 
       (w.shape.vocab_size != ModelShape{}.vocab_size || pattern != target_params().at("hybrid_layer_pattern").string))
     throw std::invalid_argument("Nano DFlash requires its trained layer schedule and vocabulary");
   const auto banks = bank_layout(pattern, draft);
+  Moe::check_banks(banks, opt.prompt_chunk);
   auto plan = read_placement(file, banks, opt.experts_per_layer);
   if (!opt.host_experts.empty()) {
     if (opt.host_experts.size() != plan.size()) throw std::invalid_argument("wrong Nano host expert cap count");

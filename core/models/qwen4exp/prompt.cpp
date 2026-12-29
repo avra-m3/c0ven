@@ -36,11 +36,6 @@ uint32_t bucket(uint32_t n, uint32_t tmax) {
 // p_kv16 strides by groups of four head rows, or by pages for a streamed cache.
 constexpr uint32_t kKv16Groups = 4096;
 
-// The most tiles the experts' assignments can take: every expert's last tile may be partial.
-uint32_t max_tiles(uint32_t T, uint32_t used, uint32_t experts) {
-  return (T * used + MOE_TILE - 1) / MOE_TILE + experts;
-}
-
 // The hyper-connections' down and inject products in one: low_rank + count values per row (324), stored a multiple of
 // 16 apart (336: 64-byte rows).
 uint32_t lri_w(const Shape &s) { return (s.hc_lr + s.hc + 15) / 16 * 16; }
@@ -155,8 +150,9 @@ void Model::load_prompt(Card &card) {
   P.inv = u32(T * shape_.used);
   P.ntiles_c = u32(1);
   P.ntiles_s = u32(1);
-  P.tiles_c = reinterpret_cast<MoeTile *>(dev(max_tiles((uint32_t)T, shape_.used, shape_.experts) * sizeof(MoeTile)));
-  P.tiles_s = reinterpret_cast<MoeTile *>(dev(max_tiles((uint32_t)T, shape_.used, shape_.experts) * sizeof(MoeTile)));
+  const auto tile_bytes = kernel_layout::route_tiles(uint32_t(T), shape_.used, shape_.experts) * sizeof(MoeTile);
+  P.tiles_c = reinterpret_cast<MoeTile *>(dev(tile_bytes));
+  P.tiles_s = reinterpret_cast<MoeTile *>(dev(tile_bytes));
   P.shg = f32(T * card.ff);
   P.shu = f32(T * card.ff);
   P.shh = u16(T * card.ff);
@@ -463,7 +459,8 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
   const uint32_t pstride = ppos_run();
   const float one = 1.0f;
   const uint32_t zero = 0;
-  const uint32_t nb_max = opt_.max_ctx / shape_.idx_block, mt = max_tiles(T, shape_.used, shape_.experts);
+  const uint32_t nb_max = opt_.max_ctx / shape_.idx_block;
+  const uint32_t mt = kernel_layout::route_tiles(T, shape_.used, shape_.experts);
   auto gemm = [&](bool bf16, const uint16_t *W, uint32_t N, uint32_t K, const uint16_t *x, uint32_t ldx, void *y,
                   uint32_t ldy, bool yhalf, uint32_t mode, float scale, ze_event_handle_t sig = nullptr,
                   uint32_t tm = 8, uint32_t tn = 2, uint16_t *y2 = nullptr, uint32_t sg = 4,

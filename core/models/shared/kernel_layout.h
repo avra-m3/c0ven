@@ -3,15 +3,47 @@
 
 #include <cctype>
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 
+#include "cpu/experts.h"
 #include "load/gguf.h"
+#include "models/shared/banks.h"
 #include "models/shared/quant_ops.h"
 #include "moe_tile.h"
 #include "quant.h"
+#include "step.h"
 #include "ze/arch.h"
 
 namespace engine::kernel_layout {
+
+// Each expert may have a partial final tile. Assignment indices and tile counts are u32 in the kernels.
+inline uint32_t route_tiles(uint32_t rows, uint32_t used, uint32_t experts) {
+  const uint64_t jobs = uint64_t(rows) * used;
+  const uint64_t tiles = (jobs + MOE_TILE - 1) / MOE_TILE + experts;
+  if (jobs > UINT32_MAX || tiles > UINT32_MAX) throw std::invalid_argument("expert assignment table overflow");
+  return uint32_t(tiles);
+}
+
+struct RouteCapacity {
+  uint32_t experts;  // zero for a router with a dynamic-width fallback
+  uint32_t used, step_rows;
+  uint32_t packet_ids, packet_inputs;  // elements per row
+  uint32_t group_threads;  // zero without the grouped decode kernel
+  ExpertOutput output;
+
+  void check(const shared::ExpertBank &b, const ExpertProduct &product, uint32_t prompt_rows) const {
+    if (!used || b.used != used || b.experts < used || (experts && b.experts != experts) ||
+        used > MOE_GROUP_WG(1) || used > packet_ids || b.inputs > packet_inputs ||
+        (step_rows != STEP_NARROW_ROWS && step_rows != STEP_MAX_ROWS) ||
+        (group_threads && group_threads != MOE_GROUP_WG(step_rows)))
+      throw std::invalid_argument("expert routes do not fit the compiled step or miss packet");
+    if (product.inputs != b.inputs || product.hidden != b.hidden || product.outputs != b.outputs ||
+        product.output != output)
+      throw std::invalid_argument("expert product does not match the router");
+    route_tiles(prompt_rows, used, b.experts);
+  }
+};
 
 namespace detail {
 
