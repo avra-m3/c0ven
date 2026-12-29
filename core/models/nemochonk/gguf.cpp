@@ -1,7 +1,6 @@
 #include "models/nemochonk/gguf.h"
 
 #include <algorithm>
-#include <array>
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -191,22 +190,6 @@ uint64_t Weight::plane_bytes(bool scales) const {
   uint64_t bytes = type == QT_BF16 ? 2 : 4;
   for (auto dim : shape) bytes *= dim;
   return bytes;
-}
-
-void unpack_expert(std::span<uint8_t> matrix) {
-  if (matrix.size() % 17) throw std::invalid_argument("incomplete ggml MXFP4 block");
-  // Compact forwards: one block is copied before writing through its input. Only scales need scratch.
-  std::vector<uint8_t> scales(matrix.size() / 17);
-  for (size_t i = 0; i < scales.size(); ++i) {
-    scales[i] = matrix[i * 17];
-    std::array<uint8_t, 16> q;
-    std::memcpy(q.data(), matrix.data() + i * 17 + 1, 16);
-    for (int j = 0; j < 8; ++j) {
-      matrix[i * 16 + j] = (q[2 * j] & 15) | (q[2 * j + 1] << 4);
-      matrix[i * 16 + j + 8] = (q[2 * j] >> 4) | (q[2 * j + 1] & 240);
-    }
-  }
-  std::memcpy(matrix.data() + scales.size() * 16, scales.data(), scales.size());
 }
 
 DiskSpan gguf_slice(const Weight &w, uint64_t pos, uint64_t bytes) {

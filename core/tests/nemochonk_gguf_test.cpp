@@ -6,9 +6,11 @@
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
+#include <vector>
 
 #include "gguf_writer.h"
 #include "load/direct.h"
+#include "load/gguf.h"
 #include "models/nemochonk/gguf.h"
 #include "test_util.h"
 
@@ -44,6 +46,27 @@ void mxfp4_opt_in() {
   EXPECT(model.tensor("expert").bytes == 17, "wrong MXFP4 block size");
 }
 
+void code_pairs() {
+  unpack_gguf_mxfp4({});
+  constexpr unsigned blocks = 1 << 16;
+  std::vector<uint8_t> data(17 * blocks + 2, 0x5a);
+  auto matrix = std::span(data).subspan(1, 17 * blocks);
+  auto expected = data;
+  for (unsigned i = 0; i < blocks; ++i) {
+    matrix[17 * i] = expected[1 + 16 * blocks + i] = i & 255;
+    for (unsigned j = 0; j < 8; ++j) {
+      const uint8_t lo = i + j;
+      const uint8_t hi = (i >> 8) + j;
+      expected[1 + 16 * i + j] = lo;
+      expected[1 + 16 * i + j + 8] = hi;
+      matrix[17 * i + 1 + 2 * j] = (lo & 15) | (hi << 4);
+      matrix[17 * i + 2 + 2 * j] = (lo >> 4) | (hi & 240);
+    }
+  }
+  unpack_gguf_mxfp4(matrix);
+  EXPECT(data == expected, "MXFP4 code, scale or guard differs");
+}
+
 void expert_layout() {
   std::array<uint8_t, 34> packed{};
   packed[0] = 127;
@@ -66,7 +89,7 @@ void expert_layout() {
   close(fd);
   DirectReader reader({path}, 2);
   unlink(path);
-  DiskBacking backing(reader, 1, 4096, unpack_expert);
+  DiskBacking backing(reader, 1, 4096, unpack_gguf_mxfp4);
   const std::vector<DiskSpan> request{{0, 17, packed.size()}};
   check(backing.acquire(request).part(0));
   check(backing.prefetch({request}).get().leases[0].part(0));
@@ -117,6 +140,7 @@ void trunk() {
 
 int main() {
   mxfp4_opt_in();
+  code_pairs();
   expert_layout();
   trunk();
   if (const char *path = std::getenv("FLASH_NANO_GGUF")) {
