@@ -7,7 +7,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, cast
 
-from engine.memory_plan import MemoryPlan, ModelMemory, PlanOptions, choose_split, plan
+from engine.memory_plan import MemoryPlan, ModelMemory, PlanError, PlanOptions, choose_split, plan
 from engine.models.qwen4exp.tensors import TensorTable, from_gguf
 from engine.safetensors import index_path, is_safetensors, read_json
 
@@ -148,9 +148,10 @@ def _read(path: Path) -> VisionShape:
 
 
 def planner_with_vision(
-    options: PlanOptions, table: TensorTable, resize: Callable[[PlanOptions], ModelMemory]
+    options: PlanOptions, table: TensorTable, resize: Callable[[PlanOptions, bool], ModelMemory]
 ) -> Callable[[PlanOptions], MemoryPlan]:
     """Read the selected projector once. Return a planner for its host and first-group device allocations.
+    resize(options, spread_keys) sizes a text layout, with optional capacity-weighted recurrent keys.
     Use `table` for the text embedding width. Raise ValueError on mismatch or PlanError for an infeasible plan.
     """
     shape = _read(options.vision) if options.vision and not isinstance(options.vision, bool) else None
@@ -169,7 +170,32 @@ def planner_with_vision(
             )
         return plan(m, o)
 
+    def balanced(o: PlanOptions) -> ModelMemory:
+        return resize(o, False)
+
     def replan(target: PlanOptions) -> MemoryPlan:
-        return choose_split(resize(target), target, resize, size)
+        memory = balanced(target)
+        if not memory.ranks:
+            return size(memory, target)
+        # Try the output and expert cuts first. Moving recurrent work onto the
+        # wider rank is worthwhile if it unlocks an otherwise unavailable fit.
+        try:
+            fast = choose_split(memory, target, balanced, size)
+        except PlanError:
+            return choose_split(resize(target, True), target, balanced, size)
+        if not fast.streamed_kv_bytes and (fast.ranks or fast.experts_cached == fast.experts_total):
+            return fast
+        extra = resize(target, True)
+        if extra.ranks == memory.ranks:
+            return fast
+        try:
+            roomy = choose_split(extra, target, balanced, size)
+        except PlanError:
+            return fast
+        if not fast.ranks or (
+            roomy.streamed_kv_bytes < fast.streamed_kv_bytes and roomy.arena_bytes <= fast.arena_bytes
+        ):
+            return roomy
+        return fast
 
     return replan

@@ -194,11 +194,13 @@ def rank_widths(
     min_hidden: int = 0,
     keys: int = 0,
     key_tile: int = 1,
+    spread_keys: bool = False,
     vocab: int = 0,
 ) -> tuple[Rank, ...]:
     """Plan local tensor widths in physical card order. vram gives per-device limits in bytes;
     fixed gives each group's estimated fixed bytes per rank. alignment is the joint expert tile
     per group. min_hidden bounds a local activation buffer. keys and vocab are optional global dimensions.
+    spread_keys weights recurrent keys by capacity even when other tensors can split unevenly.
     Return () for symmetric planning.
     """
     if not vram or os.environ.get("ENGINE_EQUAL_SPLIT") == "1":
@@ -222,7 +224,7 @@ def rank_widths(
         rows = split_width(head, 256, a, b) if head and head % 256 == 0 and head >= 512 else head // 2
         # Recurrent states synchronize at every layer. Prefer to use spare
         # memory for expert weights and the final output before skewing them.
-        if keys and keys % (2 * key_tile) == 0 and (2 * ff != hidden or 2 * rows != head):
+        if not spread_keys and keys and keys % (2 * key_tile) == 0 and (2 * ff != hidden or 2 * rows != head):
             kh = keys // 2
         ranks[i] = Rank("", vram[i], ff, kh, rows)
         ranks[j] = Rank("", vram[j], hidden - ff, keys - kh, head - rows)
