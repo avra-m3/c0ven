@@ -13,7 +13,7 @@ from typing import Protocol, runtime_checkable
 import protocol
 from engine import host
 from engine.api.interface import CORE_RESERVE, EngineError, EngineFacts, OpenConfig, Rank
-from engine.memory_plan import GIB, MemoryPlan, PlanError, PlanOptions
+from engine.memory_plan import GIB, MemoryPlan, PlanError, PlanOptions, SplitPlan
 from engine.models.shared.groups import best_pairs, configured_group_widths, default_group_widths
 from engine.scheduler import Scheduler
 from engine.seqstate.pages import PoolExhausted
@@ -221,11 +221,12 @@ def overlap(
     frontier = bank * (1 + len(retained))
     # The same drafter hands its codebooks to the new layout at commit.
     # The projection buffer and any local vocabulary map still need new storage.
-    draft = plan.draft_host_bytes - min(prior.draft_codebook_bytes, plan.draft_codebook_bytes)
+    books = plan.draft_codebook_bytes if isinstance(plan, SplitPlan) else 0
+    draft = plan.draft_host_bytes - min(prior.draft_host_bytes, books)
     # With a selector, bound pinned projection scratch by the remaining draft
     # allocation. This also covers any vocabulary map held in ordinary memory.
     peak = pinned + images + frontier + (8 << 20) + draft + plan.ssd_staging_bytes
-    projection = plan.draft_host_bytes - plan.draft_codebook_bytes if plan.draft_codebook_bytes else 0
+    projection = plan.draft_host_bytes - books if books else 0
     return peak, pinned + projection
 
 
@@ -302,7 +303,7 @@ class Controller:
             keep = tuple((g[0], g[1]) for g in prior_groups.values() if len(g) == 2)
             groups = members(cards, limits, original=self.options.cards, keep=keep)
             options = replace(
-                self.options.placed(devices=groups, keep_table=True),
+                self.options.placed(devices=groups, live=True),
                 draft=prior.options.draft,
                 cards=len(cards),
                 card_vram=limits,

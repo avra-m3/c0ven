@@ -15,7 +15,7 @@ from starlette.testclient import TestClient
 import protocol
 from engine import host
 from engine.api.interface import PageOp
-from engine.memory_plan import GIB, MemoryPlan, PlanOptions, Tiers
+from engine.memory_plan import GIB, MemoryPlan, PlanOptions, SplitPlan, Tiers
 from engine.models.qwen4exp.setup import open_config
 from engine.placement import Controller, Inventory, bind, members, overlap
 from engine.seqstate.manager import SeqState
@@ -34,6 +34,7 @@ def test_default_plan_wire_format_and_live_replanning():
     assert config.replan is not None
     wire = json.loads(json.dumps(asdict(plan), allow_nan=False))
     assert set(wire) == {f.name for f in fields(MemoryPlan)}
+    assert "draft_codebook_bytes" not in wire
     assert set(wire["options"]) == {f.name for f in fields(PlanOptions)}
     skewed = config.replan(replace(options, usable_vram=16 * GIB, card_vram=(24 * GIB, 16 * GIB)))
     assert skewed.ranks
@@ -168,9 +169,12 @@ def test_overlap_reuses_selector_codebooks_but_not_projection_scratch():
     facts = facts_of(config)
     base, pinned = overlap(plan, facts, config, plan, config.ranks)
     books, scratch = 4 * 256 * 248320, 4 * 256 * 16
-    draft = replace(plan, draft_host_bytes=books + scratch, draft_codebook_bytes=books)
+    args = {f.name: getattr(plan, f.name) for f in fields(MemoryPlan)}
+    args.update(options=plan.options.placed(live=True), draft_host_bytes=books + scratch)
+    draft = SplitPlan(**args, draft_codebook_bytes=books)
     assert draft.host_bytes == plan.host_bytes + books + scratch
-    assert overlap(draft, facts, config, draft, config.ranks) == (base + scratch, pinned + scratch)
+    source = replace(plan, draft_host_bytes=books + scratch)
+    assert overlap(source, facts, config, draft, config.ranks) == (base + scratch, pinned + scratch)
     assert overlap(plan, facts, config, draft, config.ranks) == (base + books + scratch, pinned + scratch)
 
 
