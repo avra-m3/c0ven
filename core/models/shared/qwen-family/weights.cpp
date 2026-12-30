@@ -83,6 +83,7 @@ void Runtime::load_card(Card &card, Transition *tx) {
   card.nkv = shape_.att_kv / C;
   card.ff = hidden.size;
   card.ff0 = hidden.first;
+  card.stage_rank = stage_rank(C, c, card.ff, shape_.ff);
   if (card.last()) {
     const auto head = shared::rank_range(shape_.vocab, C, c, group.head_cut);
     card.vocab_n = head.size;
@@ -477,7 +478,7 @@ void Runtime::load_experts(bool first, Transition *tx) {
         uint64_t per_set = 0, stage = 0;
         for (uint32_t l = group.l0; l < group.l1; l++) {
           per_set += card.layers[l].slot_bytes;
-          stage = std::max(stage, card.layers[l].slot_bytes);
+          stage = std::max(stage, host_layers_[l]->slices[card.stage_rank].layout.slot_bytes);
         }
         sizing[r] = {shape_.experts, per_set, tmax_ ? stage : 0, card.vc ? vision_.stage_slot() : 0, blk_};
         if (!first && sizing[r].required(group_floor_[g]) > budget[card.dev])

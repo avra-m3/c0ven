@@ -165,7 +165,7 @@ void Model::record_prompt(ze::List &L, Card &card, uint32_t T, uint32_t runs) {
     const uint32_t gbpr = shape_.embd / quant_block_values(Ly.gu_type), dqk = quant_block_values(Ly.down_type);
     const auto gm = model_ops::qgemm_module(Ly.gu_type), dm = model_ops::qgemm_module(Ly.down_type);
     const uint32_t E = shape_.embd, ff = card.ff;
-    uint8_t *stage = P.stage + ((l - card.l0) % 2) * P.stage_slot;
+    uint8_t *stage = P.stage_slot ? P.stage + ((l - card.l0) % 2) * P.stage_slot : nullptr;
     if (Ly.cache) {
       const auto gu = kernel_layout::select_qgemm_gate_up(lib_->arch(dev), Ly.gu_type, ff, E, false, lib_->spirv(dev),
                                                           lib_->has_module(dev, gm + "_wide"));
@@ -183,15 +183,18 @@ void Model::record_prompt(ze::List &L, Card &card, uint32_t T, uint32_t runs) {
     if (P.stage_slot) L.wait({(*pevents_)[pev(kStaged, l, c)]});
     if (cpu_rows) L.wait({(*pevents_)[pev(kCpu, l, c)]});
     if (!hl.pieces.empty()) {
-      const auto gu = kernel_layout::select_qgemm_gate_up(lib_->arch(dev), Ly.gu_type, ff, E, true, lib_->spirv(dev),
+      const auto &slice = hl.slices[card.stage_rank];
+      const auto &slot = slice.layout;
+      const uint32_t rows = slice.rows;
+      const auto gu = kernel_layout::select_qgemm_gate_up(lib_->arch(dev), Ly.gu_type, rows, E, true, lib_->spirv(dev),
                                                           lib_->has_module(dev, gm + "_file_wide"));
       L.launch(kernel(dev, gu.module, "moe_gate_up_t"),
-               {stage, Ly.slot_bytes, P.tiles_s, P.ntiles_s, ff, gbpr, Ly.up_off, P.xg, E, E, P.hg, hsig, card.grids},
-               ff / gu.wg, mt, 1, gu.wg);
+               {stage, slot.slot_bytes, P.tiles_s, P.ntiles_s, rows, gbpr, slot.up_off, P.xg, E, E, P.hg, hsig, card.grids},
+               rows / gu.wg, mt, 1, gu.wg);
       const bool part = hl.down_parts > 1;
-      uint32_t dbpr = (part ? ff : shape_.ff) / dqk, b0 = part ? 0 : card.ff0 / dqk;
-      L.launch(kernel(dev, dm + "_file", "moe_down_t"), {stage, Ly.slot_bytes, Ly.down_off, P.tiles_s, P.ntiles_s,
-                                                         E, dbpr, b0, P.hg, ff, P.yg, card.grids}, E / 64, mt, 1, 64);
+      uint32_t dbpr = (part ? rows : shape_.ff) / dqk, b0 = part ? 0 : slice.first / dqk;
+      L.launch(kernel(dev, dm + "_file", "moe_down_t"), {stage, slot.slot_bytes, slot.down_off, P.tiles_s, P.ntiles_s,
+                                                         E, dbpr, b0, P.hg, rows, P.yg, card.grids}, E / 64, mt, 1, 64);
     }
     if (P.stage_slot) L.signal((*pevents_)[pev(kFree, l, c)]);
     L.launch(q4("p_moe_combine"), {P.yg, P.inv, P.w, P.s, P.rl, pp, P.part, peer_part(1), shape_.experts},

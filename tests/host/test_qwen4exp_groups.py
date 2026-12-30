@@ -142,8 +142,10 @@ def test_coupled_experts_gain_capacity_in_both_orders(monkeypatch: pytest.Monkey
         assert x.ff + y.ff == mixed.banks.target[0].hidden
         assert not (x.ff % 64)
         assert not (y.ff % 64)
-        assert x.keys + y.keys == 16
-        assert x.keys % 2 == y.keys % 2 == 0
+        assert x.keys == y.keys == 8
+        assert mixed.card_staging_per_uncached == tuple(
+            qwen_family.STAGED_LAYERS * max(row[r] for row in mixed.rank_slot_bytes) for r in (1, 0)
+        )
         assert x.vocab + y.vocab == 248320
         assert x.vocab % 256 == y.vocab % 256 == 0
         for row, size in zip(mixed.rank_slot_bytes, mixed.expert_sizes, strict=True):
@@ -184,6 +186,10 @@ def test_alignment_and_narrow_activation_limit(monkeypatch: pytest.MonkeyPatch):
             split_width(total, tile, 30, 20)
     groups = plan_groups(2, [24, 8], 28)
     assert not rank_widths(groups, [24, 24], [6], 4096, [128], min_hidden=768)
+    # If the output is elsewhere and each expert is two blocks, only recurrent slices can use spare room.
+    left, right = rank_widths(groups, [24, 16], [6], 512, [256], keys=16, key_tile=2)
+    assert left.ff == right.ff == 256
+    assert (left.keys, right.keys) == (10, 6)
     ranks = rank_widths(groups, [24, 8], [7], 4096, [128], min_hidden=768)
     assert [r.ff for r in ranks] == [3328, 768]
 

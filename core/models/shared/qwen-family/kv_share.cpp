@@ -83,7 +83,7 @@ void Runtime::share_cards(bool first, const std::vector<uint64_t> &budget, std::
   auto staging = [&](const Card &c, uint64_t n) {
     uint64_t mx = 0;
     for (uint32_t l = c.l0; tmax_ && l < c.l1; ++l)
-      mx = std::max(mx, (banks_->target()[l].experts - n) * c.layers[l].slot_bytes);
+      mx = std::max(mx, (banks_->target()[l].experts - n) * host_layers_[l]->slices[c.stage_rank].layout.slot_bytes);
     return staging_bytes(mx, c.vc ? vision_.stage_slot() : 0);
   };
   std::vector<size_t> kv_all(ng, 0);
@@ -109,7 +109,14 @@ void Runtime::share_cards(bool first, const std::vector<uint64_t> &budget, std::
   for (uint32_t g = 0; g < ng; g++) {
     uint32_t n = group_floor_[g];
     if (first) {
-      while (n < shape_.experts && fits(g, n + 1)) n++;
+      if (groups_[g].ff_cut) {
+        // On unequal ranks staging can grow faster than the narrower bank
+        // frees pages. Find the largest count that fits both ranks.
+        n = shape_.experts;
+        while (n && !fits(g, n)) --n;
+      } else {
+        while (n < shape_.experts && fits(g, n + 1)) n++;
+      }
       group_floor_[g] = n;
     }
     if (n == 0 || !fits(g, n))

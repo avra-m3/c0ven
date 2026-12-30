@@ -160,15 +160,17 @@ void Model::record_prompt(ze::List &L, Card &card, uint32_t T, uint32_t runs) {
     gemm(idleB, Ly.sh_down, P.shh, P.s);
     if (P.stage_slot) L.wait({(*pevents_)[pev(kStaged, l, c)]});
     if (cpu_rows) L.wait({(*pevents_)[pev(kCpu, l, c)]});
-    if (!hl.pieces.empty())
-      L.launch(kernel(dev, gm + "_file", "moe_gate_up_t"), {stage, Ly.slot_bytes, P.tiles_s, P.ntiles_s, ff, gbpr,
-                                                          Ly.up_off, P.xg, E, E, P.hg, hsig, card.grids}, ff / 64, mt, 1, 64);
     if (!hl.pieces.empty()) {
+      const auto &slice = hl.slices[card.stage_rank];
+      const auto &slot = slice.layout;
+      const uint32_t rows = slice.rows;
+      L.launch(kernel(dev, gm + "_file", "moe_gate_up_t"), {stage, slot.slot_bytes, P.tiles_s, P.ntiles_s, rows, gbpr,
+                                                          slot.up_off, P.xg, E, E, P.hg, hsig, card.grids}, rows / 64, mt, 1, 64);
       // The staged down holds this card's blocks of each row only, unless the arena keeps it whole.
       const bool part = hl.down_parts > 1;
-      uint32_t dbpr = (part ? ff : shape_.ff) / dqk, b0 = part ? 0 : card.ff0 / dqk;
-      L.launch(kernel(dev, dm + "_file", "moe_down_t"), {stage, Ly.slot_bytes, Ly.down_off, P.tiles_s, P.ntiles_s, E,
-                                                       dbpr, b0, P.hg, ff, P.yg, card.grids}, E / 64, mt, 1, 64);
+      uint32_t dbpr = (part ? rows : shape_.ff) / dqk, b0 = part ? 0 : slice.first / dqk;
+      L.launch(kernel(dev, dm + "_file", "moe_down_t"), {stage, slot.slot_bytes, slot.down_off, P.tiles_s, P.ntiles_s, E,
+                                                       dbpr, b0, P.hg, rows, P.yg, card.grids}, E / 64, mt, 1, 64);
     }
     if (P.stage_slot) L.signal((*pevents_)[pev(kFree, l, c)]);
     uint16_t *p1_dst = peer_part(1);
