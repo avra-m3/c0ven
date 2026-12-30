@@ -48,12 +48,17 @@ void reshard_expert(shared::Transfer &copy, const ExpertSource &src, const HostL
         copy.copy(cache[r], src.cache[r], a.slices[r].layout.slot_bytes);
       return;
     }
-    for (uint32_t w : {0, 1, 2}) {
-      std::vector<MatrixShard> parts;
-      for (uint32_t r = 0; r < a.down_parts; ++r) parts.push_back(matrix(a, r, src.cache[r], w));
-      for (uint32_t r = 0; r < dst.down_parts; ++r)
-        copy.matrix(w == 2 ? dt : gt, matrix(dst, r, cache[r], w), parts, dst.slices[r].first, w == 2);
-    }
+    auto sizes = [](const HostLayer &layer) -> shared::Transfer::Sizes {
+      return {layer.slices[0].layout.slot_bytes, layer.slices[1].layout.slot_bytes};
+    };
+    copy.repack(src.cache, sizes(a), cache, sizes(dst), [&](auto in, auto out) {
+      for (uint32_t w : {0, 1, 2}) {
+        std::vector<MatrixShard> parts;
+        for (uint32_t r = 0; r < a.down_parts; ++r) parts.push_back(matrix(a, r, in[r], w));
+        for (uint32_t r = 0; r < dst.down_parts; ++r)
+          copy.matrix(w == 2 ? dt : gt, matrix(dst, r, out[r], w), parts, dst.slices[r].first, w == 2);
+      }
+    });
     return;
   }
 

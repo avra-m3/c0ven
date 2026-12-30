@@ -117,6 +117,37 @@ uint8_t *mapped(ze::Runtime &rt, uint32_t card, size_t n) {
   return va;
 }
 
+void repack() {
+  ze::Runtime old(1, {}, {"A"}), next(1, {}, {"B", "A"});
+  ze::List a(old, 0, ze::List::immediate), b(next, 0, ze::List::immediate), c(next, 1, ze::List::immediate);
+  const Region full[] = {{&a, mapped(old, 0, bytes)}};
+  const Region pair[] = {{&b, mapped(next, 0, bytes / 4)}, {&c, mapped(next, 1, 3 * bytes / 4)}};
+  for (size_t i = 0; i < bytes; ++i) full[0].data[i] = uint8_t(i);
+  Transfer t;
+  const Transfer::Sizes widths = {bytes / 4, 3 * bytes / 4};
+  t.repack(full, {bytes}, pair, widths, [&](auto in, auto out) {
+    EXPECT(!in[0].list && !out[0].list && !out[1].list, "slot cut did not run in the staging buffer");
+    t.copy(out[0], in[0], 1, bytes / 4, 1, 4);
+    t.copy(out[1], in[0].at(1), 3, bytes / 4, 3, 4);
+  });
+  EXPECT(t.staged() == Transfer::staging && t.bounced_bytes() == bytes, "wrong repack accounting");
+  for (size_t i = 0; i < bytes; ++i) {
+    const auto value = i % 4 ? pair[1].data[3 * (i / 4) + i % 4 - 1] : pair[0].data[i / 4];
+    EXPECT(value == i, "wrong column after splitting a slot");
+  }
+  std::memset(full[0].data, 0, bytes);
+  t.repack(pair, widths, full, {bytes}, [&](auto in, auto out) {
+    const Stripe parts[] = {{in[0], 1}, {in[1], 3}};
+    t.stripes(out[0], parts, 0, 4, bytes / 4);
+  });
+  for (size_t i = 0; i < bytes; ++i) EXPECT(full[0].data[i] == i, "lost a byte merging the slot");
+  // Shapes larger than the remaining buffer must go through the tiled path, not a second buffer.
+  t.repack(full, {Transfer::staging}, pair, widths, [&](auto in, auto out) {
+    EXPECT(in[0].list == &a && out[0].list == &b && out[1].list == &c, "oversize slot not tiled");
+  });
+  EXPECT(t.staged() == Transfer::staging && t.bounced_bytes() == 2 * bytes, "double-charged staging");
+}
+
 void links(bool in_source, bool enabled) {
   peer = enabled;
   ze::Runtime old(1, {}, {"A", "B"}), next(1, {}, {"B", "A"});
@@ -321,6 +352,7 @@ void rollback(bool tight) {
 }  // namespace
 
 int main() {
+  repack();
   links(true, true);
   links(false, true);
   links(false, false);
