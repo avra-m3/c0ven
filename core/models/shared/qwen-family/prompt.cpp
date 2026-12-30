@@ -496,8 +496,9 @@ std::vector<std::vector<Candidate>> Runtime::prompt_runs(const PromptRun *runs, 
   if (any_fetch) {
     order.resize(shape_.layers);
     for (uint32_t l = 0; l < shape_.layers; l++) {
-      const float *u = &use_[banks_->offsets()[l]];
       order[l] = host_layers_[l]->uncached;
+      if (!opt_.adapt_swaps) continue;  // fixed staging slots are already in ID order
+      const float *u = &use_[banks_->offsets()[l]];
       std::sort(order[l].begin(), order[l].end(),
                 [&](uint32_t a, uint32_t b) { return u[a] != u[b] ? u[a] > u[b] : a < b; });
     }

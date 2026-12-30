@@ -20,11 +20,10 @@ inline void add_prompt_routing(std::span<float> use, std::span<const uint32_t> c
   for (std::size_t i = 0; i < counts.size(); i++) use[i] += kPromptRouting * (float)counts[i];
 }
 
-// Returns all `experts` ordered for tiered placement: the top min(n, experts) experts by profile count
-// (ties to the lower id, or the first min(n, experts) without a profile) sorted in id order for GPU cache slots,
-// followed by the remaining experts in descending profile order.
+// Keep priority independent of the cache size. Sorting the resident prefix by ID loses
+// the relative priority of experts that may spill on a smaller placement.
 template <class Count>
-std::vector<uint32_t> expert_order(uint32_t experts, uint64_t n, std::span<const Count> profile) {
+std::vector<uint32_t> expert_priority(uint32_t experts, std::span<const Count> profile) {
   std::vector<uint32_t> order(experts);
   for (uint32_t e = 0; e < experts; e++) order[e] = e;
   if (!profile.empty()) {
@@ -33,9 +32,19 @@ std::vector<uint32_t> expert_order(uint32_t experts, uint64_t n, std::span<const
       return profile[a] > profile[b];
     });
   }
-  const std::size_t cached = std::min<std::size_t>(n, experts);
+  return order;
+}
+
+// GPU slots run in ID order. The remaining host and disk entries keep their priority.
+inline std::vector<uint32_t> expert_slots(std::vector<uint32_t> order, uint64_t n) {
+  const std::size_t cached = std::min<std::size_t>(n, order.size());
   std::sort(order.begin(), order.begin() + cached);  // slots in id order
   return order;
+}
+
+template <class Count>
+std::vector<uint32_t> expert_order(uint32_t experts, uint64_t n, std::span<const Count> profile) {
+  return expert_slots(expert_priority(experts, profile), n);
 }
 
 template <class Count>

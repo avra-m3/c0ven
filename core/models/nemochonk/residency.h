@@ -35,7 +35,7 @@ inline std::string layer_prefix(uint32_t layer) {
 
 struct LayerPlan {
   uint32_t layer, gpu, host, disk;
-  // GPU slots first, then arena and disk. Empty means ascending IDs for load-only tests.
+  // In descending priority, including the GPU prefix. Empty means ascending IDs for load-only tests.
   std::vector<uint32_t> order = {};
   bool owned = true;
 };

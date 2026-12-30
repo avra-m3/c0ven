@@ -508,7 +508,7 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   float *top_val_ = nullptr;
   uint32_t *top_n_ = nullptr;
   uint32_t *icand_ = nullptr;  // [attention layer][card][row][Shape::idx_cand()]: the indexer's candidates
-  std::vector<float> use_;  // [layer][expert] decayed routing counts, with Options::adapt_swaps
+  std::vector<float> use_;  // [layer][expert] decayed routing counts, or fixed profile priority without swaps
   std::vector<SwapPlan> swap_next_;  // chosen by the last round, applied by the next
   std::map<uint64_t, std::vector<uint8_t *>> spares_;  // spare arena pieces by size
   shared::ExpertMovement movement_;

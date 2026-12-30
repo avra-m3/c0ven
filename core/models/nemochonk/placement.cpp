@@ -47,7 +47,7 @@ static void place(std::vector<LayerPlan> &plan, shared::BankRows banks, std::spa
       p.disk += p.gpu - uint32_t(limit);
       p.gpu = uint32_t(limit);
     }
-    p.order = expert_order<float>(range.count, p.gpu, range.row(std::span(use)));
+    p.order = expert_priority<float>(range.count, range.row(std::span(use)));
   }
 }
 

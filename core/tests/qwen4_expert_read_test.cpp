@@ -17,6 +17,23 @@ void staging() {
   const shared::ExpertBank bank{5, 2, 3, 1, 4, 2, 4};
   const GgufTensor gate{"gate", QT_F16, {4, 2, 3}, 0, 1, 48}, up{"up", QT_F16, {4, 2, 3}, 0, 65, 48};
   const GgufTensor down{"down", QT_F32, {2, 4, 3}, 0, 129, 96};
+  {
+    // The cached IDs are sorted, but the profile gives the larger ID priority. Count magnitudes
+    // need not fit in the float table that carries the static rank from one placement to the next.
+    constexpr uint64_t big = 1ull << 60;
+    std::array<uint64_t, 3> profile{0, big, big + 1};
+    std::array<float, 3> rank{};
+    auto disk = [](uint64_t) -> uint8_t * { throw std::runtime_error("unexpected host piece"); };
+    for (uint32_t cached : {2, 1, 3, 2}) {
+      qwen_family::HostLayer layer(bank, gate, up, down);
+      layer.cache_layout(1);
+      qwen_family::place_experts(layer, {cached, 0, 0}, profile, disk, rank);
+      EXPECT(rank[2] > rank[1] && rank[1] > rank[0], "cold priority lost");
+      EXPECT(layer.slot_of[2] == int32_t(cached - 1) && (layer.slot_of[0] >= 0) == (cached == 3),
+             "wrong resident set after a change in capacity");
+      profile = {uint64_t(rank[0]), uint64_t(rank[1]), uint64_t(rank[2])};
+    }
+  }
   for (bool cold : {false, true}) {
     qwen_family::HostLayer layer(bank, gate, up, down);
     layer.cache_layout(1);
