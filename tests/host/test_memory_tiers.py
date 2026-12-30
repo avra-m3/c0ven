@@ -667,6 +667,30 @@ def test_rank_slices_round_each_bank_before_the_next():
         replace(model, uniform_cache=True)
 
 
+def test_smaller_common_cache_must_still_fit_both_staging_slots():
+    model = replace(
+        bank_ledger((32, 32)),
+        cards=2,
+        uniform_cache=True,
+        rank_slot_bytes=((MIB // 4, 3 * MIB // 4), (MIB // 2, 3 * MIB // 2)),
+        card_staging_per_uncached=(MIB // 2, MIB // 4),
+    )
+    opts = replace(
+        options(None), cards=2, usable_vram=24 * MIB, card_vram=(24 * MIB, 69 * MIB), vm_blocks=(8 * MIB, MIB)
+    )
+    # Rank 0 fits 32, but rank 1 fits only 30. Until 16 the first rank
+    # cannot drop a block, so it has no free space to stage the difference.
+    result = plan(model, opts)
+    assert result.experts_cached == 2 * 16
+    reverse = replace(
+        model,
+        rank_slot_bytes=tuple(row[::-1] for row in model.rank_slot_bytes),
+        card_staging_per_uncached=model.card_staging_per_uncached[::-1],
+    )
+    swapped = replace(opts, card_vram=opts.card_vram[::-1], vm_blocks=opts.vm_blocks[::-1])
+    assert plan(reverse, swapped).experts_cached == result.experts_cached
+
+
 def test_bank_counts_set_full_kv_boundary():
     m = replace(
         bank_ledger((64, 256)),
