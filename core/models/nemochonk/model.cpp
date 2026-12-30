@@ -1461,7 +1461,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     if (moe_) moe_->require_valid();
     for (const auto &stage : earlier) stage->require_awake();
   }
-  void release_device() {
+  void release_graph() {
     decode_cache = {};
     draft_cache = {};
     pair.reset();
@@ -1472,6 +1472,9 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     for (uint32_t c = 0; c < load.cards; ++c) lanes[c].release_device(rt);
     if (dflash_) dflash_->release_device();
     weights.release_device(rt);
+  }
+  void release_device() {
+    release_graph();
     for (uint32_t c = 0; c < load.cards; ++c) rt.free_card(c);
     if (vision_) vision_->clear();
     for (auto &s : slots) s = {};
@@ -1610,7 +1613,9 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     flush();
   }
   ~Nano() override {
-    if (!ze::queue_stuck() && !asleep_) release_device();
+    // Only sleep needs free_card(), which can throw. On retirement the
+    // rank runtime frees the backing and reports errors before world closes.
+    if (!ze::queue_stuck() && !asleep_) release_graph();
   }
   uint32_t opt_kv_pages_ = 0, kv_pages_cached_ = 0, pages_per_slot_cached_ = 0;
   uint64_t reserve_bytes_ = 0;
