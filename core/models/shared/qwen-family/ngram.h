@@ -52,7 +52,7 @@ class Ngram {
 
  private:
   void read_rows(const std::vector<uint64_t> &ids, uint8_t *out);
-  void fill(const std::vector<uint64_t> &ids, uint32_t n, float *u, bool decode);  // ids: 16 a token
+  void fill(const std::vector<uint64_t> &ids, float *u, bool decode);
 
   void map_ram(uint64_t huge_bytes);
   bool map_cache(uint64_t huge_bytes);

@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "cpu/multirow.h"
 #include "ggml.h"
 #include "load/runs.h"
 #include "models/shared/qwen-family/card.h"
@@ -31,7 +32,7 @@ void raw_to_float(uint32_t type, const uint8_t *src, float *dst, size_t n) {
   if (type == QT_F32) {
     std::memcpy(dst, src, n * sizeof(float));
   } else {
-    ggml_get_type_traits((ggml_type)type)->to_float(src, dst, (int64_t)n);
+    row_decoder_for(type)(src, dst, (int64_t)n);
   }
 }
 
@@ -49,7 +50,7 @@ std::vector<uint16_t> gguf_bf16(const GgufTensor &t) {
     if (quant_block_bytes(t.type) == 0)
       throw std::runtime_error(t.name + " is " + ggml_type_label(t.type) + "; the MTP loader cannot read it as BF16");
     std::vector<float> f(b.size());
-    ggml_get_type_traits((ggml_type)t.type)->to_float(t.data, f.data(), (int64_t)f.size());
+    row_decoder_for(t.type)(t.data, f.data(), (int64_t)f.size());
     for (size_t i = 0; i < f.size(); i++) b[i] = bf16_bits(f[i]);
   }
   return b;

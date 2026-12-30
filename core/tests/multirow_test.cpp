@@ -1,4 +1,4 @@
-// Compare 64 quantised weight rows with ggml's vec_dot, bit for bit, for 1 to 16 activations.
+// Compare unpacked rows and multi-row products bit for bit with ggml.
 // The quantisers and reference dots require the CPU features of the tests' ggml build (cmake/ggml.cmake).
 #include <cstring>
 #include <random>
@@ -12,10 +12,41 @@
 
 using namespace engine;
 
+static void check_decoder(ggml_type type, int width) {
+  const auto *tr = ggml_get_type_traits(type);
+  const auto decode = row_decoder_for(type);
+  const size_t bytes = ggml_row_size(type, width);
+  std::vector<uint8_t> packed(bytes + 2);
+  std::vector<float> want(width + 2, -1), got(width + 2, -1);
+  std::mt19937 rng(13);
+  for (unsigned i = 0; i < 256; ++i) {
+    for (auto &b : packed) b = rng();
+    tr->to_float(packed.data() + 2, want.data() + 1, width);
+    decode(packed.data() + 2, got.data() + 1, width);
+    EXPECT(!std::memcmp(want.data(), got.data(), want.size() * sizeof(float)),
+           "%s, width %d: row %u differs from to_float", ggml_type_name(type), width, i);
+  }
+  Pool pool(2);
+  const size_t rows = 65536 / width + 3;
+  std::vector<const uint8_t *> inputs(rows);
+  std::vector<float> expected(rows * width), actual(rows * width);
+  for (size_t i = 0; i < rows; ++i) {
+    inputs[i] = packed.data() + (i % 2) * 2;
+    tr->to_float(inputs[i], expected.data() + i * width, width);
+  }
+  decode_rows(pool, type, inputs, width, actual.data());
+  EXPECT(!std::memcmp(expected.data(), actual.data(), actual.size() * sizeof(float)),
+         "%s: parallel rows differ from to_float", ggml_type_name(type));
+}
+
 int main() {
   if (const std::string missing = missing_cpu_features(ENGINE_CPU_FEATURES); !missing.empty())
     return test::skip("the CPU lacks " + missing + ", which the tests' ggml build uses");
   ggml_cpu_init();
+  check_decoder(GGML_TYPE_IQ4_NL, 160);
+  check_decoder(GGML_TYPE_IQ4_XS, 2560);
+  check_decoder(GGML_TYPE_Q8_0, 128);
+  check_decoder(GGML_TYPE_Q4_0, 32);
   if (!dot_rows_for(GGML_TYPE_IQ2_S)) return test::skip("no AVX2, FMA or F16C");
   std::mt19937 rng(7);
   std::normal_distribution<float> normal(0.0f, 1.0f);
