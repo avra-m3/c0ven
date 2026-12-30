@@ -564,6 +564,23 @@ __kernel void p_swiglu(__global const float *g, __global const float *u, uint ff
 
 #include "qwen-family/prompt_combine.h"
 
+// Local and peer buffers need different row ranges after the residual splits.
+REQD_SG __kernel void p_moe_combine(__global const half *y, __global const uint *inv, __global const float *w,
+                                    __global const float *s, __global const float *rl, __global const PromptPlan *pp,
+                                    __global half *out, __global half *out2, uint r0, uint r1, uint y2_r0,
+                                    uint y2_r1, uint experts) {
+  const uint t = get_group_id(1);
+  ROW_OR_RETURN(t)
+  const bool w_out = t >= r0 && t < r1;
+  const bool w_out2 = out2 && t >= y2_r0 && t < y2_r1;
+  if (!w_out && !w_out2) return;
+  const uint at = (get_group_id(0) * 4 + sg_id()) * 128;
+  const ushort8 ov = qwen_prompt_experts(y, inv, w, s, rl, t, at, experts);
+  const ulong dst = (ulong)t * Q_EMBD + at;
+  if (w_out) sg_write_us8((__global ushort *)out + dst, ov);
+  if (w_out2) sg_write_us8((__global ushort *)out2 + dst, ov);
+}
+
 // The PLE module on layer 1, per row. pk[t] = W_k u[t] (Q_HC_DIM), pv[t] = W_v u[t] (Q_EMBD).
 
 #include "qwen-family/ple.h"
