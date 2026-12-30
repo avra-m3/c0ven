@@ -2113,7 +2113,7 @@ engine_status engine_reshard(engine_ctx *e, const engine_target *target, engine_
   const auto &t = *target;
   if (e->sleeping()) return ENGINE_ERROR;
   if (e->release_unconfirmed) {
-    e->error = "old GPU release unconfirmed; restart the engine before changing cards";
+    e->error = "prior GPU cleanup unconfirmed; restart the engine before changing cards";
     return ENGINE_ERROR;
   }
   try {
@@ -2172,6 +2172,11 @@ engine_status engine_reshard(engine_ctx *e, const engine_target *target, engine_
       next = e->model->replace(move);
     } catch (...) {
       drain.restore();
+      if (retirement.failed()) {
+        e->release_unconfirmed = true;
+        e->error = "placement failed; target GPU cleanup unconfirmed; restart the engine before changing cards";
+        return ENGINE_ERROR;
+      }
       throw;
     }
     if (t.stats) {
