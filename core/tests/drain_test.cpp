@@ -5,6 +5,7 @@
 #include <cstring>
 #include <string>
 
+#include "models/shared/dflash_migration.h"
 #include "models/shared/drain.h"
 #include "models/shared/fixed_cache.h"
 #include "test_util.h"
@@ -120,6 +121,75 @@ uint8_t *mapped(ze::Runtime &rt, uint32_t card, size_t n) {
   auto *va = static_cast<uint8_t *>(rt.vm_reserve(card, n));
   rt.vm_map(va, n, rt.vm_create(card, n));
   return va;
+}
+
+// A change of last group must move every slot's committed draft rings, not
+// just the current window. Check both halves before also testing reassembly.
+void dflash() {
+  constexpr DflashShape s{2, 64, 6, 2, 64, 192, 4, 2, 65, 10000.0f, 8, 1e-6f, 256, 12, 16, 8};
+  constexpr uint32_t slots = 3;
+  constexpr size_t E = s.embd, Q = s.heads * s.head_dim, K = s.kv_heads * s.head_dim;
+  const size_t rows = slots * s.ring_len();
+  ze::Runtime a(1, {}, {"A"}), pair(1, {}, {"B", "A"}), b(1, {}, {"B"});
+  Transfer copy;
+  DflashCardBuffers original, left, right, joined;
+  df_dimensions(original, s, 0, 1, slots);
+  unsigned seed = 0;
+  auto fill = [&]<class T>(T *&p, size_t n) {
+    auto *data = static_cast<uint8_t *>(a.alloc_usm(0, n * sizeof(T)));
+    p = reinterpret_cast<T *>(data);
+    ++seed;
+    for (size_t i = 0; i < n * sizeof(T); ++i) data[i] = uint8_t((seed * 61 + i * 23 + i / 131) % 251);
+  };
+  fill(original.fc, E * s.feat_dim());
+  fill(original.projection, E * s.selector_rank);
+  fill(original.norm, E);
+  fill(original.hnorm, E);
+  for (auto &l : original.layers) {
+    for (auto p : {&l.in_norm, &l.post_norm}) fill(*p, E);
+    for (auto p : {&l.qn, &l.kn}) fill(*p, s.head_dim);
+    for (auto p : {&l.abase, &l.mbase}) fill(*p, s.conv_base_elements());
+    for (auto p : {&l.akp, &l.mkp}) fill(*p, E * s.kp_dim());
+    fill(l.qkv, (Q + 2 * K) * E);
+    fill(l.o, Q * E);
+    fill(l.gu, 2 * s.ff * E);
+    fill(l.down, s.ff * E);
+    fill(l.rk, rows * K);
+    fill(l.rv, rows * K);
+  }
+  auto move = [&](DflashCardBuffers &dst, ze::List &up, std::initializer_list<DraftOwner> source) {
+    const uint32_t c = up.card(), count = up.runtime().ncards();
+    auto upload = [&](const void *data, size_t n) {
+      void *ptr = up.runtime().alloc_usm(c, n);
+      if (data) std::memcpy(ptr, data, n);
+      return ptr;
+    };
+    df_rebind(dst, s, c, count, slots, upload, up, source, copy);
+    EXPECT(!std::memcmp(dst.fc, original.fc, E * s.feat_dim() * 2), "draft projection");
+    EXPECT(c ? !dst.projection : !std::memcmp(dst.projection, original.projection, E * s.selector_rank * 2),
+           "draft selector owner");
+    for (uint32_t i = 0; i < s.layers; ++i) {
+      const auto &x = original.layers[i], &y = dst.layers[i];
+      auto band = [&](const uint16_t *from, const uint16_t *to, size_t n, size_t width) {
+        const auto local = width / count;
+        for (size_t r = 0; r < n; ++r)
+          EXPECT(!std::memcmp(from + r * width + c * local, to + r * local, 2 * local),
+                 "draft layer %u rank %u row %zu", i, c, r);
+      };
+      band(x.qkv, y.qkv, 1, Q * E);
+      band(x.qkv + Q * E, y.qkv + Q * E / count, 2, K * E);
+      band(x.o, y.o, E, Q);
+      band(x.gu, y.gu, 2, s.ff * E);
+      band(x.down, y.down, E, s.ff);
+      band(x.rk, y.rk, rows, K);
+      band(x.rv, y.rv, rows, K);
+    }
+  };
+  ze::List src(a, 0, ze::List::immediate), dst(b, 0, ze::List::immediate);
+  ze::List l(pair, 0, ze::List::immediate), r(pair, 1, ze::List::immediate);
+  move(left, l, {{original, &src}});
+  move(right, r, {{original, &src}});
+  move(joined, dst, {{left, &l}, {right, &r}});
 }
 
 void columns() {
@@ -403,6 +473,7 @@ void rollback(bool tight) {
 }  // namespace
 
 int main() {
+  dflash();
   columns();
   repack();
   links(true, true);
