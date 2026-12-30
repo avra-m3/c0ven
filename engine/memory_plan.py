@@ -326,12 +326,17 @@ class PlanOptions:
         """Whether to size an equal-tensor alternative on the same devices."""
         return isinstance(self, _Selected) and self.force_equal
 
-    def placed(self, *, devices: tuple[tuple[int, ...], ...] | None = None, equal: bool = False) -> PlanOptions:
-        """Pin groups or tensor balance, preserving the per-card memory limits. None keeps the current groups."""
+    def placed(
+        self, *, devices: tuple[tuple[int, ...], ...] | None = None, equal: bool = False, keep_table: bool = False
+    ) -> PlanOptions:
+        """Select groups or tensor balance. A table already in use stays bound across alternative cuts."""
         groups = self.devices if devices is None else devices
-        if self.devices == groups and self.equal == equal:
+        bound = isinstance(self, _BoundTable) or (keep_table and self.ngram_hugetlb > 0)
+        if self.devices == groups and self.equal == equal and bound == isinstance(self, _BoundTable):
             return self
         values = {f.name: getattr(self, f.name) for f in fields(PlanOptions)}
+        if bound:
+            return _BoundTable(**values, assignment=groups, force_equal=equal)
         if not groups and not equal:
             return PlanOptions(**values)
         return _Selected(**values, assignment=groups, force_equal=equal)
@@ -360,6 +365,11 @@ class PlanOptions:
 class _Selected(PlanOptions):
     assignment: tuple[tuple[int, ...], ...] = ()
     force_equal: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _BoundTable(_Selected):
+    """The existing n-gram table or row cache keeps its pages before the arena can grow."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -552,6 +562,8 @@ class MemoryPlan:
             self.options.kv_hugetlb and self.ssd_ring_if_spilled is not None and self.ordinary_host_limit is not None
         ):
             pool = self.options.arena_pool
+        elif isinstance(self.options, _BoundTable):
+            pool -= self.options.ngram_hugetlb
         bound = self.arena_bound_bytes
         pieces = -(-bound // self.arena_piece_payload) + 1 if bound else 0
         return min(pool // ARENA_PIECE * ARENA_PIECE, pieces * ARENA_PIECE)

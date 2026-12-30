@@ -50,6 +50,11 @@ Before discarding a recovery image it budgets the inverse move in reverse bank o
 Whole pieces of the expert arena can pass to the new layout. A write to a borrowed piece
 first protects any unread source slot it overlaps. Ownership passes only at commit.
 
+The n-gram table or row cache keeps its reserved huge pages. The planner sizes the new
+expert arena before assigning space to streamed KV and checkpoints. The new slabs can
+use only free pages, not old arena pieces or the slabs still in use. A slab that no
+longer fits in the pool counts against the ordinary RAM budget instead.
+
 An image can be queued or still being rendered when a change starts. Qwen keeps the image
 limit it advertised at open, even when fewer ranks now encode the same image. Its prompt
 buffers must hold those windows. The expert cache leaves room for two staging slots large

@@ -222,6 +222,24 @@ def overlap(
     return pinned + images + frontier + (8 << 20) + plan.draft_host_bytes + plan.ssd_staging_bytes, pinned
 
 
+def _live_pages(
+    replan: Callable[[PlanOptions], MemoryPlan], options: PlanOptions, free: int, borrowed: int
+) -> PlanOptions:
+    """Size fresh slabs after the target arena, not after the smaller of the two arenas."""
+    pool = min(options.hugetlb_pool or 0, free + options.ngram_hugetlb + borrowed)
+    target = replace(options, hugetlb_pool=pool, kv_hugetlb=0, checkpoint_hugetlb=0)
+    # As at open, size the payload before applying ordinary RAM limits. The planner
+    # captures tensor metadata, so this probe does not visit the model files.
+    probe = replan(replace(target, host_memory=None, ram_max=None))
+    limits = replace(probe.options, host_memory=options.host_memory, ram_max=options.ram_max)
+    # Old arena pieces can pass to the new arena but not to either slab. Both new
+    # slabs need fresh backing while the original state is still live.
+    kv = max(0, probe.streamed_kv_bytes - probe.draft_kv_bytes)
+    budget = replace(probe, options=limits).host_page_budget(kv_staged=limits.slab_bytes(kv) <= free)
+    checkpoints = budget.checkpoints if budget.kv + budget.checkpoints <= free else 0
+    return replace(target, kv_hugetlb=budget.kv, checkpoint_hugetlb=checkpoints)
+
+
 @dataclass(slots=True)
 class Controller:
     """The last committed placement and the original model sizing function."""
@@ -265,8 +283,9 @@ class Controller:
             for i, entry in enumerate(facts.placement):
                 prior_groups.setdefault(entry.get("group"), []).append(source.ranks[i].pci)
             keep = tuple((g[0], g[1]) for g in prior_groups.values() if len(g) == 2)
+            groups = members(cards, limits, original=self.options.cards, keep=keep)
             options = replace(
-                self.options.placed(devices=members(cards, limits, original=self.options.cards, keep=keep)),
+                self.options.placed(devices=groups, keep_table=True),
                 draft=prior.options.draft,
                 cards=len(cards),
                 card_vram=limits,
@@ -282,17 +301,8 @@ class Controller:
                     room = max(0, now.mem_available - (prior.ssd_headroom or GIB))
                 if now.cgroup_memory_max is not None:
                     room = min(room, max(0, now.cgroup_memory_max - prior.host_bytes))
-                if options.hugetlb_pool is not None and now.huge_pages_free is not None:
-                    # Only arena pieces can change hands. Old KV and checkpoint slabs stay live until publication.
-                    free = now.huge_pages_free
-                    kv = options.kv_hugetlb if options.kv_hugetlb <= free else 0
-                    ck = options.checkpoint_hugetlb if options.checkpoint_hugetlb <= free - kv else 0
-                    options = replace(
-                        options,
-                        hugetlb_pool=min(options.hugetlb_pool, free + options.ngram_hugetlb + facts.arena_huge_bytes),
-                        kv_hugetlb=kv,
-                        checkpoint_hugetlb=ck,
-                    )
+                if options.hugetlb_pool:
+                    options = _live_pages(replan, options, now.huge_pages_free or 0, facts.arena_huge_bytes)
             if options.ram_max is not None:
                 room = min(room, max(0, options.ram_max - prior.host_bytes))
             plan = replan(options)

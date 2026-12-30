@@ -96,6 +96,47 @@ def test_refuse_peak_even_when_both_endpoints_fit():
     assert control.plan is plan
 
 
+def test_larger_arena_displaces_checkpoint_slabs_but_not_the_live_ngram_table(monkeypatch: pytest.MonkeyPatch):
+    cards = [host.Card("test", d, 24 * GIB, 0, 0, 0, -1, -1, -1) for d in (A, B)]
+    options = plan_options(
+        cards=2,
+        usable_vram=24 * GIB,
+        card_vram=(24 * GIB,) * 2,
+        slots=2,
+        context=4096,
+        checkpoints=2,
+        hugetlb_pool=64 * GIB,
+        huge_page=GIB,
+    )
+    _, size = open_config(None, options)
+    arena = size.arena_hugetlb_claim
+    ck = options.slab_bytes(size.checkpoint_bytes)
+    assert ck > 0
+    options = replace(options, hugetlb_pool=arena + ck + 3 * GIB, ngram_hugetlb=2 * GIB, checkpoint_hugetlb=ck)
+    config, plan = open_config(None, options)
+    config = replace(config, ranks=bind(cards, plan))
+    facts = replace(facts_of(config), arena_huge_bytes=arena, host_pinned=plan.arena_bytes)
+    machine = host.Host(None, None, None, None, None, None, 4, None, 4, frozenset(), "test", GIB, GIB)
+    monkeypatch.setattr(host, "read", lambda: machine)
+    control = Controller(Inventory.read(cards, None), options, config, plan, True, facts)
+    single = control.prepare(protocol.Reshard((B,)))
+    assert not isinstance(single, protocol.Placement)
+    assert single.plan.arena_hugetlb_claim == arena + GIB
+    assert single.config.checkpoint_hugetlb == 0
+    assert single.plan.checkpoint_bytes > 0
+    assert single.plan.checkpoint_reserved_bytes == 0
+    assert single.plan.options.ngram_hugetlb == 2 * GIB
+
+    # On return, a smaller arena will give back a piece, but not until after publication.
+    machine = replace(machine, huge_pages_free=0)
+    control.active = replace(facts_of(single.config), arena_huge_bytes=arena + GIB, host_pinned=single.plan.arena_bytes)
+    control.config, control.plan = single.config, single.plan
+    pair = control.prepare(protocol.Reshard((A, B)))
+    assert not isinstance(pair, protocol.Placement)
+    assert pair.config.kv_hugetlb == pair.config.checkpoint_hugetlb == 0
+    assert pair.plan.arena_hugetlb_claim == arena
+
+
 def test_peak_covers_a_widening_rank_and_new_disk_slots():
     cards = [host.Card("test", d, 24 * GIB, 0, 0, 0, -1, -1, -1) for d in (A, B)]
     options = plan_options(cards=2, usable_vram=24 * GIB, card_vram=(24 * GIB,) * 2)
