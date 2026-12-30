@@ -95,6 +95,8 @@ void Model::record_prompt(ze::List &L, Card &card, uint32_t T, uint32_t runs) {
       return gp2p ? peer->recv[e % 2] : pex_slot(e, c);
     };
     auto sent = [&](uint32_t which) { return C > 1 ? (*pevents_)[pev(kEx, 2 * l + which, c)] : nullptr; };
+    const uint32_t peer_r0 = split_active ? (1 - c) * half : 0;
+    const uint32_t peer_r1 = split_active ? peer_r0 + half : T;
     if (!Ly.attn) {
       const uint32_t nch = card.nch;
       const bool chunked_wy =
@@ -139,10 +141,10 @@ void Model::record_prompt(ze::List &L, Card &card, uint32_t T, uint32_t runs) {
                   P.o16},
                  card.nvh, chunks, runs, 64);
       }
-      gemm(idleA, Ly.out, P.o16, {P.part, peer_part(0), sent(0)});
+      gemm(idleA, Ly.out, P.o16, {P.part, peer_part(0), sent(0), peer_r0, peer_r1});
     } else {
       record_prompt_attention(gemm, Ly, peer, attn);
-      gemm(idleA, Ly.o, P.o16, {P.part, peer_part(0), sent(0)});
+      gemm(idleA, Ly.o, P.o16, {P.part, peer_part(0), sent(0), peer_r0, peer_r1});
     }
     exchange(l, 0, P.inj[0], Ly.hc_norm[1]);
 
@@ -197,8 +199,9 @@ void Model::record_prompt(ze::List &L, Card &card, uint32_t T, uint32_t runs) {
                                                          E, dbpr, b0, P.hg, rows, P.yg, card.grids}, E / 64, mt, 1, 64);
     }
     if (P.stage_slot) L.signal((*pevents_)[pev(kFree, l, c)]);
-    L.launch(q4("p_moe_combine"), {P.yg, P.inv, P.w, P.s, P.rl, pp, P.part, peer_part(1), shape_.experts},
-             shape_.embd / 128, T, 1, 64, 1, 1, sent(1));
+    L.launch(q4("p_moe_combine"),
+             {P.yg, P.inv, P.w, P.s, P.rl, pp, P.part, peer_part(1), r0, r1, peer_r0, peer_r1, shape_.experts},
+             shape_.embd / 512, T, 1, 64, 1, 1, sent(1));
     exchange(l, 1, P.inj[1], l >= 1 && l + 1 < card.l1 ? card.layers[l + 1].hc_norm[0] : nullptr);
     // A split residual lives only on the owner. Mirror its captured channels before the head exchanges rows.
     for (uint32_t k = 0; df_on_ && k < dfc_.shape.layers; k++) {
