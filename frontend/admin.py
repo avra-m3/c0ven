@@ -157,8 +157,8 @@ class Leases:
                 removed = [d["pci"] for d in before if d["pci"] not in target.devices]
                 if event.data.get("release_confirmed") is True:
                     self._change["released"] = removed
-                elif removed:
-                    self._change["error"] = "new layout active, old context release unconfirmed; do not reuse cards"
+                elif removed or event.data.get("release_confirmed") is False:
+                    self._change["error"] = "new layout active, old release unconfirmed; do not reuse cards"
 
         async def run() -> None:
             try:

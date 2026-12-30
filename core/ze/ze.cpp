@@ -38,6 +38,7 @@ Retirement::Retirement() noexcept : previous_(std::exchange(retirement, this)) {
 Retirement::~Retirement() { retirement = previous_; }
 
 void Retirement::note(ze_result_t status, bool context) noexcept {
+  if (status == ZE_RESULT_SUCCESS && !context) return;
   if (!retirement) return;
   retirement->failed_ |= status != ZE_RESULT_SUCCESS;
   retirement->closed_ |= context && status == ZE_RESULT_SUCCESS;
@@ -563,8 +564,8 @@ ze_kernel_handle_t Library::get(uint32_t card, const std::string &module, const 
 
 Module::~Module() {
   if (stuck) return;
-  for (auto &[n, k] : kernels_) zeKernelDestroy(k);
-  if (mod_) zeModuleDestroy(mod_);
+  for (auto &[n, k] : kernels_) Retirement::note(zeKernelDestroy(k));
+  if (mod_) Retirement::note(zeModuleDestroy(mod_));
 }
 
 ze_kernel_handle_t Module::kernel(const std::string &name) {
@@ -598,8 +599,8 @@ EventPool::EventPool(Runtime &rt, uint32_t count, bool timestamps) {
 
 EventPool::~EventPool() {
   if (stuck) return;
-  for (auto e : events_) zeEventDestroy(e);
-  if (pool_) zeEventPoolDestroy(pool_);
+  for (auto e : events_) Retirement::note(zeEventDestroy(e));
+  if (pool_) Retirement::note(zeEventPoolDestroy(pool_));
 }
 
 Queue::Queue(Runtime &rt, uint32_t card, bool copy_engine, bool in_order)
@@ -614,7 +615,7 @@ Queue::Queue(Runtime &rt, uint32_t card, bool copy_engine, bool in_order)
 }
 
 Queue::~Queue() {
-  if (!stuck && queue_) zeCommandQueueDestroy(queue_);
+  if (!stuck && queue_) Retirement::note(zeCommandQueueDestroy(queue_));
 }
 
 List::List(Runtime &rt, uint32_t card, Kind kind, bool copy_engine, bool in_order)
@@ -679,16 +680,16 @@ List::OneUser::~OneUser() {
 List::~List() {
   if (stuck) return;
   if (kind_ == immediate) {
-    if (list_) zeCommandListDestroy(list_);
+    if (list_) Retirement::note(zeCommandListDestroy(list_));
   } else {
     for (Part &p : parts_) {
-      if (p.fence) zeFenceDestroy(p.fence);
-      if (p.list) zeCommandListDestroy(p.list);
+      if (p.fence) Retirement::note(zeFenceDestroy(p.fence));
+      if (p.list) Retirement::note(zeCommandListDestroy(p.list));
     }
-    for (ze_event_handle_t e : split_events_) zeEventDestroy(e);
-    for (ze_event_pool_handle_t pool : split_pools_) zeEventPoolDestroy(pool);
+    for (ze_event_handle_t e : split_events_) Retirement::note(zeEventDestroy(e));
+    for (ze_event_pool_handle_t pool : split_pools_) Retirement::note(zeEventPoolDestroy(pool));
   }
-  if (owns_queue_ && queue_) zeCommandQueueDestroy(queue_);
+  if (owns_queue_ && queue_) Retirement::note(zeCommandQueueDestroy(queue_));
 }
 
 static thread_local ListProfile *profile = nullptr;
