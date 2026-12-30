@@ -19,7 +19,7 @@ ExpertTier TierCounts::at(uint32_t rank) const {
 ExpertResidency::ExpertResidency(const std::vector<std::string> &files, size_t foreground, size_t background,
                                  uint64_t slot_bytes, DiskBacking::Unpack unpack, unsigned threads, DirectReader::Handles handles)
     : reader_(files, threads, std::move(handles)),
-      foreground_(reader_, foreground, slot_bytes, unpack),
+      foreground_(reader_, foreground, slot_bytes, unpack, DiskBacking::Reuse::immutable),
       background_(reader_, background, slot_bytes, unpack), stride_(slot_bytes) {}
 
 uint8_t *ExpertResidency::scratch(uint64_t need) {

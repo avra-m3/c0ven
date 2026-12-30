@@ -32,11 +32,7 @@ struct Misses::Pending {
   MissStats stats;
 
   auto planes() {
-    return [this](uint32_t id) {
-      const auto parts = layer[id].reads();
-      for (const auto &s : parts) stats.disk_bytes += DirectReader::span(s.offset, s.bytes);
-      return parts;
-    };
+    return [this](uint32_t id) { return layer[id].reads(); };
   }
 
   MissStats run(const Misses &service, const uint16_t *input, float *output) {
@@ -103,6 +99,7 @@ struct Misses::Pending {
     if (!host.empty()) compute(host, {});
     if (!disk.empty()) {
       reads.consume(planes(), [&](auto ids, const DiskBacking::Batch &batch, double wait) {
+        stats.disk_bytes += batch.bytes;
         stats.disk_wait_seconds += wait;
         stats.disk_seconds += batch.seconds;
         stats.disk.push_back({batch.begin, batch.end});
