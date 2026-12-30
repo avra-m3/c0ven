@@ -1,6 +1,5 @@
-// dot_rows_for's functions against ggml's vec_dot, bit for bit: for each type, 64 weight rows quantised by ggml from
-// random values, against 1 to 9 activation rows. Skips (77) on a CPU without the features the tests' ggml build uses
-// (cmake/ggml.cmake), which its quantisers and vec_dot would need.
+// Compare 64 quantised weight rows with ggml's vec_dot, bit for bit, for 1 to 16 activations.
+// The quantisers and reference dots require the CPU features of the tests' ggml build (cmake/ggml.cmake).
 #include <cstring>
 #include <random>
 #include <vector>
@@ -24,21 +23,25 @@ int main() {
   const struct {
     ggml_type type;
     int K;
-  } cases[] = {{GGML_TYPE_IQ2_S, 2560}, {GGML_TYPE_IQ3_XXS, 2560}, {GGML_TYPE_IQ3_S, 2560},
-               {GGML_TYPE_IQ4_NL, 320},  {GGML_TYPE_IQ4_NL, 640}, {GGML_TYPE_Q2_0, 320}, {GGML_TYPE_Q2_0, 640}};
+  } cases[] = {{GGML_TYPE_IQ2_S, 2560}, {GGML_TYPE_IQ3_XXS, 2560}, {GGML_TYPE_IQ3_S, 2560}, {GGML_TYPE_IQ4_XS, 2560},
+               {GGML_TYPE_IQ4_NL, 320}, {GGML_TYPE_IQ4_NL, 640}, {GGML_TYPE_Q2_0, 320}, {GGML_TYPE_Q2_0, 640}};
   for (const auto &c : cases) {
     const auto *tr = ggml_get_type_traits_cpu(c.type);
     const auto *qt = ggml_get_type_traits_cpu(tr->vec_dot_type);
-    const int rows = 64, RMAX = 9;
+    const int rows = 64, RMAX = 16;
     const size_t rb = ggml_row_size(c.type, c.K), yb = ggml_row_size(tr->vec_dot_type, c.K);
     std::vector<float> f((size_t)rows * c.K);
     for (auto &v : f) v = normal(rng) * 0.02f;
+    // Cover every sign byte, including runs of eight identical signs.
+    for (int i = 0; i < 2048; ++i) f[i] = (((i / 8) >> (i % 8)) & 1) ? -0.02f : 0.02f;
     std::vector<uint8_t> W((size_t)rows * rb), Y((size_t)RMAX * yb);
     ggml_quantize_init(c.type);
     ggml_quantize_chunk(c.type, f.data(), W.data(), 0, rows, c.K, nullptr);
     std::vector<float> x(c.K);
     for (int r = 0; r < RMAX; r++) {
       for (auto &v : x) v = normal(rng);
+      if (r == 0)
+        for (int k = 0; k < c.K; ++k) x[k] = (k / 32) % 2 ? -1.0f : 1.0f;
       qt->from_float(x.data(), Y.data() + r * yb, c.K);
     }
     const void *ys[RMAX];
