@@ -177,7 +177,7 @@ int main() {
     uint64_t slot_bytes = buf.size();
     const std::string base = model_ops::qgemm_module(type, file);
     const auto gl = kernel_layout::select_qgemm_gate_up(lib.arch(card), type, half, E, file, lib.spirv(card),
-                                                        lib.has_module(card, base + "_wide"));
+                                                        lib.has_module(card, base + kernel_layout::wide_gate_suffix(half)));
     const std::string &mod = gl.module;
     const uint32_t wg = gl.wg;
     const uint32_t sig = quant_pairs_sigma(type);
@@ -264,6 +264,10 @@ int main() {
     std::vector<uint8_t> d = test::random_blocks(type, E * F / qk, rng);
     for (bool file : {false, true}) {
       gate_up(type, "random blocks", g.data(), u.data(), F / 2, F / 2, file);
+      if (type == QT_IQ2_S || (!file && (type == QT_IQ3_XXS || type == QT_IQ3_S))) {
+        gate_up(type, "first slice", g.data(), u.data(), 384, 0, file);
+        gate_up(type, "second slice", g.data(), u.data(), 256, 384, file);
+      }
       down(type, "random blocks", d.data(), F, F / 2, F / 2, file);
     }
   }

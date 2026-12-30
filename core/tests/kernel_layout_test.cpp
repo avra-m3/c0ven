@@ -204,6 +204,13 @@ int main() {
       const auto gu = kl::select_qgemm_gate_up(p, QT_IQ2_S, 320, 2560, false, false, true);
       const bool expect_wide = (p.ip_version == make_ip(20, 1, 0));
       EXPECT(gu.wide == expect_wide && gu.wg == (expect_wide ? 160u : 64u), "wide gate/up IP 0x%x", p.ip_version);
+      for (uint32_t rows : {256u, 384u}) {
+        const auto part = kl::select_qgemm_gate_up(p, QT_IQ2_S, rows, 2560, true, false, true);
+        EXPECT(part.wide == expect_wide && part.wg == (expect_wide ? 128u : 64u), "split gate/up IP 0x%x", p.ip_version);
+        EXPECT(!expect_wide || part.module == "qgemm_iq2_s_file_wide128", "split gate/up module");
+        EXPECT(!kl::select_qgemm_gate_up(p, QT_IQ2_S, rows, 2560, false, true, true).wide, "split SPIR-V");
+        EXPECT(!kl::select_qgemm_gate_up(p, QT_IQ3_S, rows, 2560, false, false, false).wide, "split fallback");
+      }
       const auto gu_spv = kl::select_qgemm_gate_up(p, QT_IQ2_S, 320, 2560, false, true, true);
       EXPECT(!gu_spv.wide && gu_spv.wg == 64, "no wide gate/up under SPIR-V");
       const auto dn = kl::select_qgemm_down(p, QT_Q5_K, false, true, true);
