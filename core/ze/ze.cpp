@@ -268,8 +268,9 @@ uint64_t Runtime::vm_block(uint32_t card) {
 void *Runtime::vm_reserve(uint32_t card, size_t bytes) {
   void *va = nullptr;
   ZE_CHECK(zeVirtualMemReserve(ctx_, nullptr, bytes, &va));
+  auto range = pending(va, [this, bytes](void *p) { return zeVirtualMemFree(ctx_, p, bytes); });
   ranges_[va] = {(int)card, bytes};
-  return va;
+  return range.release();
 }
 
 ze_physical_mem_handle_t Runtime::vm_create(uint32_t card, size_t bytes) {
@@ -282,18 +283,26 @@ ze_physical_mem_handle_t Runtime::vm_create(uint32_t card, size_t bytes) {
     throw std::runtime_error("zePhysicalMemCreate of " + std::to_string(bytes) + " B on card " + std::to_string(card) +
                              " failed (" + std::to_string((unsigned)r) + "); " +
                              std::to_string(device_bytes_[card]) + " B allocated before it");
+  auto block = pending(b, [this](ze_physical_mem_handle_t h) { return zePhysicalMemDestroy(ctx_, h); });
   blocks_[b] = {(int)card, bytes};
   device_bytes_[card] += bytes;
-  return b;
+  return block.release();
 }
 
 void Runtime::vm_map(void *va, size_t bytes, ze_physical_mem_handle_t block) {
-  ZE_CHECK(zeVirtualMemMap(ctx_, va, bytes, block, 0, ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE));
-  mapped_[va] = block;
+  // Reserve the bookkeeping node before changing the live address space.
+  const auto [entry, added] = mapped_.try_emplace(va, block);
+  if (!added) [[unlikely]] throw std::logic_error("virtual address is already mapped");
+  const auto status = zeVirtualMemMap(ctx_, va, bytes, block, 0, ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE);
+  if (status != ZE_RESULT_SUCCESS) [[unlikely]] {
+    mapped_.erase(entry);
+    check(status, "zeVirtualMemMap");
+  }
 }
 
 void Runtime::vm_unmap(void *va, size_t bytes) {
-  ZE_CHECK(zeVirtualMemUnmap(ctx_, va, bytes));
+  const auto status = zeVirtualMemUnmap(ctx_, va, bytes);
+  if (status != ZE_RESULT_SUCCESS) [[unlikely]] check(status, "zeVirtualMemUnmap");
   mapped_.erase(va);
 }
 
@@ -314,8 +323,7 @@ void *Runtime::alloc_usm(uint32_t card, size_t bytes, size_t align) {
     throw std::runtime_error("zeMemAllocDevice of " + std::to_string(bytes) + " B on card " + std::to_string(card) +
                              " failed (" + std::to_string((unsigned)r) + "); " +
                              std::to_string(device_bytes_[card]) + " B allocated before it");
-  allocs_[p] = {(int)card, bytes};
-  device_bytes_[card] += bytes;
+  record_usm(p, (int)card, bytes);
   return p;
 }
 
@@ -337,8 +345,7 @@ void *Runtime::alloc_device_mapped(uint32_t card, size_t bytes, uint8_t *&cpu, s
       r != ZE_RESULT_SUCCESS)
     throw fail("zeMemAllocDevice with a dma-buf export failed (" + std::to_string((unsigned)r) + "); " +
                std::to_string(device_bytes_[card]) + " B allocated before it");
-  allocs_[p] = {(int)card, bytes};
-  device_bytes_[card] += bytes;
+  record_usm(p, (int)card, bytes);
   ze_external_memory_export_fd_t fd = {ZE_STRUCTURE_TYPE_EXTERNAL_MEMORY_EXPORT_FD, nullptr,
                                        ZE_EXTERNAL_MEMORY_TYPE_FLAG_DMA_BUF, -1};
   ze_memory_allocation_properties_t props = {ZE_STRUCTURE_TYPE_MEMORY_ALLOCATION_PROPERTIES, &fd};
@@ -355,8 +362,14 @@ void *Runtime::alloc_device_mapped(uint32_t card, size_t bytes, uint8_t *&cpu, s
     free(p);
     throw fail(std::string("mmap of its dma-buf failed: ") + std::strerror(e));
   }
+  try {
+    cpu_maps_[p] = {m, bytes};
+  } catch (...) {
+    munmap(m, bytes);
+    free(p);
+    throw;
+  }
   cpu = static_cast<uint8_t *>(m);
-  cpu_maps_[p] = {m, bytes};
   return p;
 }
 
@@ -376,9 +389,18 @@ void *Runtime::alloc_host(size_t bytes, size_t align) {
     throw std::runtime_error("zeMemAllocHost of " + std::to_string(bytes) + " B failed (" +
                              std::to_string((unsigned)r) + "); " + std::to_string(host_bytes_) +
                              " B allocated before it");
-  allocs_[p] = {-1, bytes};
-  host_bytes_ += bytes;
+  record_usm(p, -1, bytes);
   return p;
+}
+
+void Runtime::record_usm(void *p, int card, size_t bytes) {
+  auto allocation = pending(p, [this](void *ptr) { return zeMemFree(ctx_, ptr); });
+  allocs_[p] = {card, bytes};
+  if (card < 0)
+    host_bytes_ += bytes;
+  else
+    device_bytes_[card] += bytes;
+  allocation.release();
 }
 
 void Runtime::free(void *p) {

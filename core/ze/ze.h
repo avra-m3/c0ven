@@ -183,6 +183,7 @@ class Runtime {
     return offset;
   }
   ze_physical_mem_handle_t vm_create(uint32_t card, size_t bytes);
+  // Map a block at an unoccupied address. A rejected mapping leaves the prior bindings unchanged.
   void vm_map(void *va, size_t bytes, ze_physical_mem_handle_t block);
   void vm_unmap(void *va, size_t bytes);
   struct Extent {
@@ -196,6 +197,7 @@ class Runtime {
   void restore(Extent &part);
 
  private:
+  void record_usm(void *p, int card, size_t bytes);
   void unmap_cpu(void *p);
   void *carve(uint32_t card, size_t bytes, size_t align);
   Budget *budget_ = nullptr;
