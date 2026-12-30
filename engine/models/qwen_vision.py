@@ -182,7 +182,8 @@ def planner_with_vision(
         try:
             fast = choose_split(memory, target, balanced, size)
         except PlanError:
-            return choose_split(resize(target, True), target, balanced, size)
+            # The balanced fit has already failed for these exact options.
+            return size(resize(target, True), target)
         if not fast.streamed_kv_bytes and (fast.ranks or fast.experts_cached == fast.experts_total):
             return fast
         extra = resize(target, True)

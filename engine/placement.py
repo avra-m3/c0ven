@@ -297,6 +297,10 @@ class Controller:
             cards, limits = self.inventory.select(request)
             if tuple((r.pci, r.limit) for r in source.ranks) == tuple(zip(request.devices, limits, strict=True)):
                 return Prepared(source, source, prior, 0, 0, 0)
+            reserve = source.reserve_bytes or CORE_RESERVE
+            for pci, limit in zip(request.devices, limits, strict=True):
+                if limit <= reserve:
+                    raise PlanError(f"GPU {pci}: limit {limit:,} B must exceed the device reserve of {reserve:,} B")
             prior_groups: dict[object, list[str]] = {}
             for i, entry in enumerate(facts.placement):
                 prior_groups.setdefault(entry.get("group"), []).append(source.ranks[i].pci)
