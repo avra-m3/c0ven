@@ -168,9 +168,13 @@ void Model::record_prompt(ze::List &L, Card &card, uint32_t T, uint32_t runs) {
     const auto gm = model_ops::qgemm_module(Ly.gu_type), dm = model_ops::qgemm_module(Ly.down_type);
     const uint32_t E = shape_.embd, ff = card.ff;
     uint8_t *stage = P.stage_slot ? P.stage + ((l - card.l0) % 2) * P.stage_slot : nullptr;
+    auto gate_layout = [&](uint32_t width, bool file) {
+      const auto wide = (file ? gm + "_file" : gm) + kernel_layout::wide_gate_suffix(width);
+      return kernel_layout::select_qgemm_gate_up(lib_->arch(dev), Ly.gu_type, width, E, file, lib_->spirv(dev),
+                                                 lib_->has_module(dev, wide));
+    };
     if (Ly.cache) {
-      const auto gu = kernel_layout::select_qgemm_gate_up(lib_->arch(dev), Ly.gu_type, ff, E, false, lib_->spirv(dev),
-                                                          lib_->has_module(dev, gm + "_wide"));
+      const auto gu = gate_layout(ff, false);
       L.launch(kernel(dev, gu.module, "moe_gate_up_t"),
                {Ly.cache, Ly.slot_bytes, P.tiles_c, P.ntiles_c, ff, gbpr, Ly.up_off, P.xg, E, E, P.hg, hsig, card.grids},
                ff / gu.wg, mt, 1, gu.wg);
@@ -188,8 +192,7 @@ void Model::record_prompt(ze::List &L, Card &card, uint32_t T, uint32_t runs) {
       const auto &slice = hl.slices[card.stage_rank];
       const auto &slot = slice.layout;
       const uint32_t rows = slice.rows;
-      const auto gu = kernel_layout::select_qgemm_gate_up(lib_->arch(dev), Ly.gu_type, rows, E, true, lib_->spirv(dev),
-                                                          lib_->has_module(dev, gm + "_file_wide"));
+      const auto gu = gate_layout(rows, true);
       L.launch(kernel(dev, gu.module, "moe_gate_up_t"),
                {stage, slot.slot_bytes, P.tiles_s, P.ntiles_s, rows, gbpr, slot.up_off, P.xg, E, E, P.hg, hsig, card.grids},
                rows / gu.wg, mt, 1, gu.wg);

@@ -224,15 +224,20 @@ struct QgemmLayout {
   bool banded = false;
 };
 
+inline const char *wide_gate_suffix(uint32_t ff) {
+  return ff == 256 || ff == 384 ? "_wide128" : "_wide";
+}
+
 inline QgemmLayout select_qgemm_gate_up(const ze::ArchProfile &arch, uint32_t type, uint32_t ff, uint32_t embd,
                                         bool file_layout, bool is_spirv, bool has_wide_module = true) {
   QgemmLayout out;
   out.module = model_ops::qgemm_module(type, file_layout);
   const bool wide_type =
       file_layout ? (type == QT_IQ2_S) : (type == QT_IQ2_S || type == QT_IQ3_XXS || type == QT_IQ3_S);
-  if (arch.prefer_qgemm_wide && !is_spirv && ff == 320 && embd == 2560 && has_wide_module && wide_type) {
-    out.module += "_wide";
-    out.wg = 160;
+  if (arch.prefer_qgemm_wide && !is_spirv && (ff == 320 || ff == 256 || ff == 384) && embd == 2560 &&
+      has_wide_module && wide_type) {
+    out.module += wide_gate_suffix(ff);
+    out.wg = ff == 320 ? 160 : 128;
     out.wide = true;
   }
   return out;
