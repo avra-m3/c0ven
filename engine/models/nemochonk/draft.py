@@ -38,6 +38,8 @@ class DflashMemory:
 
     resize: Callable[[int], DflashMemory] | None = field(default=None, compare=False, repr=False)
     """Recompute from the parsed geometry for a new final group width. No further file access."""
+    codebooks: int = 0
+    """Immutable selector tables included in host."""
 
     def working(self, prompt_chunk: int) -> int:
         """Capture and pass bytes given the maximum prompt rows in a chunk."""
@@ -68,6 +70,7 @@ def dflash_memory(directory: Path, cards: int) -> DflashMemory:
             resize=size,
             weights=mapped + sum(draft_weight_bytes(name, shape, cards) for name, shape in shapes.items()),
             host=mapped + geometry.selector_host_bytes,
+            codebooks=geometry.codebook_bytes,
             ring=geometry.ring_bytes(cards, value_bytes=2),
             capture_row=2 * geometry.features,
             scratch=max(32 << 20, geometry.step_bytes(cards) + extra + tile),

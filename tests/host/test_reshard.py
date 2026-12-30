@@ -161,6 +161,19 @@ def test_larger_arena_displaces_checkpoint_slabs_but_not_the_live_ngram_table(mo
     assert pair.plan.arena_hugetlb_claim == arena
 
 
+def test_overlap_reuses_selector_codebooks_but_not_projection_scratch():
+    cards = [host.Card("test", d, 24 * GIB, 0, 0, 0, -1, -1, -1) for d in (A, B)]
+    config, plan = open_config(None, plan_options(cards=2, usable_vram=24 * GIB, card_vram=(24 * GIB,) * 2))
+    config = replace(config, ranks=bind(cards, plan))
+    facts = facts_of(config)
+    base, pinned = overlap(plan, facts, config, plan, config.ranks)
+    books, scratch = 4 * 256 * 248320, 4 * 256 * 16
+    draft = replace(plan, draft_host_bytes=books + scratch, draft_codebook_bytes=books)
+    assert draft.host_bytes == plan.host_bytes + books + scratch
+    assert overlap(draft, facts, config, draft, config.ranks) == (base + scratch, pinned + scratch)
+    assert overlap(plan, facts, config, draft, config.ranks) == (base + books + scratch, pinned + scratch)
+
+
 def test_peak_covers_a_widening_rank_and_new_disk_slots():
     cards = [host.Card("test", d, 24 * GIB, 0, 0, 0, -1, -1, -1) for d in (A, B)]
     options = plan_options(cards=2, usable_vram=24 * GIB, card_vram=(24 * GIB,) * 2)

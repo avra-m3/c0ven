@@ -219,7 +219,14 @@ def overlap(
     # Keep the current bank until its inverse is ready. On rollback each old group
     # can have another complete frame waiting for its last backing block.
     frontier = bank * (1 + len(retained))
-    return pinned + images + frontier + (8 << 20) + plan.draft_host_bytes + plan.ssd_staging_bytes, pinned
+    # The same drafter hands its codebooks to the new layout at commit.
+    # The projection buffer and any local vocabulary map still need new storage.
+    draft = plan.draft_host_bytes - min(prior.draft_codebook_bytes, plan.draft_codebook_bytes)
+    # With a selector, bound pinned projection scratch by the remaining draft
+    # allocation. This also covers any vocabulary map held in ordinary memory.
+    peak = pinned + images + frontier + (8 << 20) + draft + plan.ssd_staging_bytes
+    projection = plan.draft_host_bytes - plan.draft_codebook_bytes if plan.draft_codebook_bytes else 0
+    return peak, pinned + projection
 
 
 def _live_pages(

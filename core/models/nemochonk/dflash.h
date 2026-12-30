@@ -5,7 +5,10 @@
 #include <string_view>
 
 #include "models/shared/dflash_drafter.h"
-#include "models/shared/reshard.h"
+
+namespace engine::shared {
+class Drain;
+}  // namespace engine::shared
 
 namespace engine::ze {
 class Runtime;
@@ -23,7 +26,7 @@ class Dflash final : public shared::DflashPasses {
  public:
   Dflash(ze::Runtime &rt, ze::Library &lib, const Residency &weights, const Options &options,
          std::string_view pattern, uint32_t embd, uint32_t vocab, Dflash *old = nullptr,
-         shared::Transfer *transfer = nullptr);
+         shared::Drain *drain = nullptr);
   ~Dflash() override;
   void peer_buffers(PeerBuffers &buffers);
   std::span<const uint32_t> taps() const;

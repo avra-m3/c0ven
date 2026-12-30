@@ -247,6 +247,7 @@ def model_memory(
             state_per_card=max(states),
             draft_kv_per_card=dflash.ring if draft and dflash else 0,
             draft_host=dflash.host if draft and dflash else 0,
+            draft_codebooks=dflash.codebooks if draft and dflash else 0,
             draft_working_of=dflash.working if draft and dflash else None,
             resident_cells=32768,
             kv_cell_host=sum(cells),

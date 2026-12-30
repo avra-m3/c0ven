@@ -118,6 +118,8 @@ class ModelMemory:
     experts have, so fewer cached experts cost more of it; `free_per_card` stays the memory before it."""
     draft_host: int = 0
     """Shared host bytes for draft weights and scratch, independent of slot count."""
+    draft_codebooks: int = 0
+    """The part of draft_host held in immutable selector tables."""
     prompt_host_ring: int = 0
     """The ring prompts stage SSD-tier experts through, host bytes, taken before the arena."""
     hit_curve: tuple[tuple[float, float], ...] = ()
@@ -177,6 +179,8 @@ class ModelMemory:
     def __post_init__(self) -> None:
         if not self.banks:
             raise ValueError("expected an expert bank layout")
+        if not 0 <= self.draft_codebooks <= self.draft_host:
+            raise ValueError("draft codebooks must fit in the host draft allocation")
         if not 0 < self.arena_piece_payload <= ARENA_PIECE:
             raise ValueError("invalid arena piece payload")
         if self.ssd_headroom is not None and (not self.ssd_tier or self.ssd_headroom < 0):
@@ -480,6 +484,8 @@ class MemoryPlan:
     """Host bytes an SSD-backed plan needs for its ring. None if this model cannot spill."""
     draft_host_bytes: int = 0
     """As ModelMemory.draft_host, when drafting."""
+    draft_codebook_bytes: int = 0
+    """Selector tables within draft_host_bytes, shared across successive layouts."""
     prompt_host_ring_bytes: int = 0
     """As ModelMemory.prompt_host_ring, host bytes."""
     prompt_staging_per_card: int = 0
@@ -1296,6 +1302,7 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         weights_per_card=max(weights),
         draft_per_card=draft,
         draft_host_bytes=m.draft_host if o.draft else 0,
+        draft_codebook_bytes=m.draft_codebooks if o.draft else 0,
         working_per_card=working,
         reserve_per_sequence=per_sequence,
         reserve_per_card=reserve,

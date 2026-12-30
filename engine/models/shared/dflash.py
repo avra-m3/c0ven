@@ -66,9 +66,14 @@ class DflashGeometry:
     selector_vocab: int = 0
 
     @property
+    def codebook_bytes(self) -> int:
+        """Immutable BF16 predecessor and successor tables owned by the active selector."""
+        return 4 * self.selector_rank * self.selector_vocab
+
+    @property
     def selector_host_bytes(self) -> int:
         """Host bytes shared by the draft cards: two BF16 codebooks and one F32 projection per row."""
-        return 4 * self.selector_rank * (self.selector_vocab + STEP_ROWS)
+        return self.codebook_bytes + 4 * self.selector_rank * STEP_ROWS
 
     @property
     def features(self) -> int:
