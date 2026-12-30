@@ -1,4 +1,4 @@
-// Prompt-path MoE assignment counting, tile scanning, fill, block scatter, and weighted combine helpers.
+// Prompt-path MoE assignment counting, tile scanning, fill, and block scatter.
 #ifndef KERNELS_SHARED_MOE_PROMPT_H
 #define KERNELS_SHARED_MOE_PROMPT_H
 
@@ -88,18 +88,6 @@ static inline void moe_prompt_scatter_row(__global const half *x16, __global con
       sg_write_us8((__global ushort *)(xg + (ulong)row * embd) + at, v);
     }
   }
-}
-
-// Sums two consecutive fp16 elements (i, i + 1, i even) of row t's routed expert outputs in rank order.
-static inline float2 moe_prompt_combine_pair(__global const half *y, __global const uint *inv, __global const float *w,
-                                             uint t, uint i, uint embd, uint n_used) {
-  float2 a = (float2)0.0f;
-  for (uint k = 0; k < n_used; k++) {
-    const float wk = w[t * n_used + k];
-    const ulong at = (ulong)inv[t * n_used + k] * embd + i;
-    a += wk * vload_half2(0, y + at);
-  }
-  return a;
 }
 
 #endif
