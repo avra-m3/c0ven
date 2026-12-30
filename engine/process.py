@@ -334,19 +334,39 @@ type _Command = protocol.Command | placement.Prepared | protocol.Placement
 
 def _reader(stream: TextIO, commands: queue.Queue[_Command], controller: placement.Controller | None = None) -> None:
     """A line that does not parse is the front end's bug, not a request's: it is logged and skipped."""
+
+    def size(control: placement.Controller, request: protocol.Reshard) -> None:
+        commands.put(control.prepare(request))
+
+    planning: threading.Thread | None = None
     exiting = False
     for line in stream:
         if not line.strip():
             continue
         try:
             command = protocol.parse_command(line)
-            commands.put(
-                controller.prepare(command) if controller and isinstance(command, protocol.Reshard) else command
-            )
+            # Only control commands must stay behind sizing. Let GEN, STOP and STATS
+            # through until the scheduler reaches the prepared change.
+            if planning is not None and isinstance(
+                command, (protocol.Sleep, protocol.Wake, protocol.Reshard, protocol.Quit)
+            ):
+                planning.join()
+                planning = None
+            if controller is not None and isinstance(command, protocol.Reshard):
+                try:
+                    planning = threading.Thread(target=size, args=(controller, command), name="gpu-plan", daemon=True)
+                    planning.start()
+                except RuntimeError, MemoryError:
+                    planning = None
+                    commands.put(protocol.Placement("failed", {"error": "cannot start GPU planner"}))
+            else:
+                commands.put(command)
             if isinstance(command, protocol.Sleep) and command.exit_after:
                 exiting = True  # Still accept STOP, but EOF must not cut the drain short.
         except protocol.ProtocolError as exc:
             log.error("bad command: %s", exc)
+    if planning is not None:
+        planning.join()
     if not exiting:
         commands.put(protocol.Quit())
 

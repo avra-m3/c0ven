@@ -23,6 +23,55 @@ def tokens(events: list[protocol.Event]) -> list[int]:
     return [t for e in events if isinstance(e, protocol.Tokens) for t in e.ids]
 
 
+# The target cannot be sized until another request has arrived, decoded and been cancelled.
+WAIT_FOR_CANCEL = """
+import sys, threading
+import protocol
+from engine import process
+done = threading.Event()
+cancel = process.Scheduler.cancel
+def stop(self, rid):
+    result = cancel(self, rid)
+    done.set()
+    return result
+class Held(process.placement.Controller):
+    def prepare(self, request):
+        if not done.wait(8):
+            return protocol.Placement("failed", {"error": "planning blocked a new request or its STOP"})
+        return super().prepare(request)
+
+process.Scheduler.cancel = stop
+process.placement.Controller = Held
+sys.exit(process.main())
+"""
+
+
+def test_requests_and_cancellation_pass_a_pending_plan(monkeypatch: pytest.MonkeyPatch):
+    a, b = "0000:01:00.0", "0000:02:00.0"
+    monkeypatch.setenv("ENGINE_GPUS", f"{a},{b}")
+
+    async def main() -> None:
+        client = EngineClient([sys.executable, "-c", WAIT_FOR_CANCEL, *ARGV[3:], "--realtime"])
+        await client.start()
+        replies: list[protocol.Placement] = []
+        pending = asyncio.create_task(client.reshard(protocol.Reshard((b,)), replies.append))
+        try:
+            await asyncio.sleep(0)  # RESHARD precedes GEN in the pipe.
+            stream = client.generate((1, 2, 3), 3000, SETTINGS)
+            async for event in stream:
+                if isinstance(event, protocol.Tokens):
+                    break
+            await stream.aclose()
+            await asyncio.wait_for(pending, 15)
+            assert [r.phase for r in replies] == ["draining", "committed"], replies
+            assert tokens(await run(client, (1, 2, 3), 4))
+            assert client.state.starts == 1
+        finally:
+            await client.close()
+
+    asyncio.run(main())
+
+
 def test_generate_two_at_once():
     async def main() -> None:
         client = EngineClient(ARGV)
