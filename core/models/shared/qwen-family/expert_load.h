@@ -57,6 +57,8 @@ struct HostLayer : ExpertMap {
   };
   std::array<Slice, 2> slices{};
   void store_down(uint8_t *dst, const uint8_t *src) const;
+  void store_piece(uint8_t *dst, const DiskBacking::Lease &lease) const;
+  uint64_t read_slot_bytes() const;  // includes widening all three file spans to direct I/O boundaries
   std::array<DiskSpan, 3> matrices{};  // one expert's gate, up and down at ID zero
   std::array<DiskSpan, 3> spans(uint32_t expert) const;
   shared::ExpertTier tier(uint32_t expert) const;

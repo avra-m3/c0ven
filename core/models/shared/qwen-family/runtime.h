@@ -366,7 +366,7 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   void grow_kv(uint32_t pages, uint32_t ring);
   void shrink_kv(uint32_t pages, uint32_t ring);
   void plan_evict(uint32_t pages, uint32_t ring, bool beside);
-  void fill_evict(Pool &pool);
+  void fill_evict();
   void apply_evict(std::chrono::steady_clock::time_point t0, bool beside);
   // The blocks' maps and unmaps that map_cache, grow_kv and shrink_kv queued: made now, or on a thread beside the
   // next steps when no list reads the memory they touch. finish_remap waits for that thread; reap_remap only if
@@ -378,8 +378,9 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   void plan_refills(uint32_t max);
   void install_copies();
   void log_share(const char *why, std::chrono::steady_clock::time_point t0 = {});
-  void fill_piece(uint32_t l, uint32_t e, uint8_t *piece);  // expert e's matrices from the file, as the arena holds them
-  void release_expert(uint32_t l, uint32_t e);               // its pages of the file back to the host
+  DirectReader &swap_reader();
+  std::unique_ptr<DiskBacking> demotions(size_t victims);
+  void fill_piece(uint32_t l, uint32_t e, uint8_t *piece, DiskBacking *staging = nullptr);
   uint8_t *spare_piece(uint64_t need);
   uint8_t *arena_piece(uint64_t need, std::optional<bool> reserve = {});
   void init_kv_host(bool first);
@@ -513,7 +514,7 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   std::map<uint64_t, std::vector<uint8_t *>> spares_;  // spare arena pieces by size
   shared::ExpertMovement movement_;
   std::vector<SwapMove> moves_;  // the last round's, until settle_moves
-  std::unique_ptr<Pool> swap_pool_;
+  std::unique_ptr<DirectReader> swap_reader_;
   // Sharing (kv_share.cpp). Each card holds the same regions and block counts: Card::kv, 4 a + k for attention
   // layer a's K, V, raw keys and pooled keys, and Card::cache per layer.
   bool share_ = false;

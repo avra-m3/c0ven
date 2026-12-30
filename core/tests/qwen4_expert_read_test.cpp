@@ -187,6 +187,14 @@ void cold_experts() {
     std::memcpy(packed.data(), cold.gate, 32);
     std::memcpy(packed.data() + 32, cold.up, 32);
     skew.store_down(packed.data() + 64, cold.down);
+    // The path was unlinked above. Swap workers must keep reading the original handles.
+    DirectReader reader({path}, 4, store.reader().handles());
+    DiskBacking ring(reader, reader.pool().size(), skew.read_slot_bytes());
+    std::array<std::array<uint8_t, 128>, 12> pieces{};
+    reader.pool().run(pieces.size(), [&](size_t i) {
+      skew.store_piece(pieces[i].data(), ring.acquire(skew.spans(2)));
+    });
+    for (const auto &piece : pieces) EXPECT(piece == packed, "direct demotion changed the arena bytes");
     const auto hot = skew.view(packed.data());
     skew.product.validate(hot);
     for (unsigned r = 0; r < 2; ++r) {
