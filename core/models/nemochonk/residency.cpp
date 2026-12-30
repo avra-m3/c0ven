@@ -313,7 +313,8 @@ Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerP
         return host_->pool;
       }()),
       arena_(host_->pieces),
-      storage_(w.paths, slots, 1, slot_bytes, w.gguf ? unpack_expert : nullptr, DirectReader::kThreads, std::move(files)) {
+      storage_(w.paths, slots, 1, slot_bytes, w.gguf ? unpack_gguf_mxfp4 : nullptr, DirectReader::kThreads,
+               std::move(files)) {
   const auto cards = rt.ncards();
   Descriptors descriptors;
   descriptors.reserve(split.size());
@@ -612,7 +613,7 @@ void Residency::load_device(ze::Runtime &rt, bool first, Rebind *tx) {
     if (!rt.binding(card).base && rt.device_bytes(card) - before[card] != allocated + gpu_alloc[card])
       throw std::runtime_error("Nano GPU residency byte mismatch");
     std::fprintf(stderr, "engine: Nano card %u bytes: trunk payload %" PRIu64 ", padding %" PRIu64
-                         ", allocated %" PRIu64 "; packed experts GPU %" PRIu64 "\n",
+                         ", allocated %" PRIu64 "; packed experts GPU %zu\n",
                  card, payload_bytes_, allocated - payload_bytes_, allocated, parts.part(gpu, card));
   }
   if (first)

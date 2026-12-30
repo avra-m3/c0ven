@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <variant>
 #include <vector>
@@ -87,6 +88,10 @@ struct GgufIdentity {
 // a non-integer is an error. Neither the tensor table nor the other shards are opened.
 GgufIdentity gguf_identity(const std::string &path, const std::string &width_family = {});
 inline std::string gguf_architecture(const std::string &path) { return gguf_identity(path).architecture; }
+
+// Replace 17-byte ggml MXFP4 blocks in place with adjacent code pairs followed by one scale per block.
+// Throws std::invalid_argument on a partial block.
+void unpack_gguf_mxfp4(std::span<uint8_t> matrix);
 
 // Bytes a tensor of this type and element count takes; throws for a type the engine does not read.
 uint64_t ggml_type_bytes(uint32_t type, uint64_t elements);
