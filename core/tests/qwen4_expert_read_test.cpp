@@ -102,9 +102,13 @@ void cold_experts() {
     EXPECT(false, "bound an incomplete matrix");
   } catch (const std::invalid_argument &) {
   }
-  qwen_family::ExpertLeases leases(&store);
-  const auto w = leases.get(layer, 1);
-  EXPECT(leases.get(layer, 1).gate == w.gate, "repeated row borrowed a second slot");
+  qwen_family::ExpertJobs misses(&store);
+  const auto &first = misses.gather(layer, [](auto append) {
+    append(1, 0, 1);
+    append(1, 1, 1);
+  });
+  const auto w = first[0].expert;
+  EXPECT(first[1].expert.gate == w.gate, "repeated row borrowed a second slot");
   EXPECT(w.gate[0] == 17 && w.up[0] == 81 && w.down[0] == 161, "wrong span offset");
   auto incoming = store.promote(layer.spans(2));
   EXPECT(incoming.part(2)[0] == 193, "promotion incorrectly shared a decode lease");
@@ -118,23 +122,12 @@ void cold_experts() {
       EXPECT(stage[pair.down_off + i] == 161 + 8 * (i / 4) + 4 * rank + i % 4, "down row slice");
   }
   try {
-    leases.get(layer, 2);
+    store.backing().acquire(layer.spans(2));
     EXPECT(false, "returned the first slot before retirement");
   } catch (const std::runtime_error &) {
   }
-  leases.retire();
   const auto spans = layer.matrices;
-  layer.matrices[1].offset = data.size();
-  try {
-    leases.get(layer, 2);
-    EXPECT(false, "accepted truncated up matrix");
-  } catch (const std::runtime_error &) {
-  }
-  layer.matrices = spans;
-  EXPECT(leases.get(layer, 2).down[0] == 193, "the next layer could not reuse the ring");
-  leases.retire();
   layer.weights[1] = layer.view(data.data());
-  qwen_family::ExpertJobs misses(&store);
   const auto &jobs = misses.gather(layer, [](auto append) {
     append(2, 0, 0.25f);
     append(1, 0, 0.75f);
@@ -156,6 +149,26 @@ void cold_experts() {
   const auto &next = misses.gather(other, single_miss);
   EXPECT(next.size() == 1 && next[0].expert.down[0] == 201, "a failed bank leaked jobs or slots");
   EXPECT(misses.gather(layer, [](auto) {}).empty(), "empty bank retained jobs");
+
+  auto reads = [&] { return shared::MissLeases(&store.backing(), store.backing().stream_slots(1)); };
+  const uint32_t count[] = {0, 2, 1};
+  uint8_t done[] = {0, 0, 0};
+  auto emit = [&](uint32_t e, const auto &expert) {
+    EXPECT(!done[e] && expert.down[0] == (e == 1 ? 32 : 193), "bad staged rank slice");
+    done[e] = 1;
+  };
+  try {
+    layer.stage_routed(count, done, 0, reads(), [](uint32_t e, const auto &) {
+      EXPECT(e == 1, "did not stage the host expert while reading");
+      throw std::runtime_error("staging error");
+    });
+    EXPECT(false, "lost staging error");
+  } catch (const std::runtime_error &) {
+  }
+  layer.stage_routed(count, done, 1, reads(), emit);
+  EXPECT(done[1] && !done[2], "staged a rare expert");
+  layer.stage_routed(count, done, 0, reads(), emit);
+  EXPECT(done[2], "missed a routed disk expert");
 
   // The same expert arrives row-major in a disk batch and rank-major from the arena.
   for (uint32_t cut : {1u, 3u}) {

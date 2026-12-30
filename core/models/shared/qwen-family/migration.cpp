@@ -415,13 +415,15 @@ void Runtime::Transition::bank(Runtime &from, Runtime &to, uint32_t l, bool reve
       else if (!(dst = d.recover(dst))) continue;
     }
     auto in = slots(from, a.slot_of[e], false), out = slots(to, b.slot_of[e], reverse);
-    ExpertLeases lease(from.cold_.get());
+    DiskBacking::Lease lease;
     ExpertWeights host{};
     if (in.empty()) {
       if (a.arena[e]) host = a.view(reverse ? a.arena[e] : d.read(a.arena[e]));
       else {
         if (reverse) throw std::logic_error("a disk slot cannot be an undo record");
-        host = lease.get(a, e);
+        if (!from.cold_) throw std::logic_error("missing backing for a displaced expert");
+        lease = from.cold_->promote(a.spans(e));
+        host = a.view(lease);
       }
     }
     reshard_expert(transfer, {a, in, host}, b, out, dst);
