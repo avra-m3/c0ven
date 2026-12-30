@@ -694,15 +694,26 @@ def main(argv: list[str] | None = None) -> int:
     limit_bytes = round(args.card_memory * GIB) if args.card_memory is not None else None
     per_card_vram = tuple(min(c.memory, limit_bytes) if limit_bytes is not None else c.memory for c in cards)
     inventory = None
+    original = None
+    restart = os.environ.pop(protocol.RESTART_GPUS, None)
     try:
         if not native and args.backend == "mock" and os.environ.get("ENGINE_GPUS"):
             # The mock uses explicit, simulated devices for exercising the control protocol.
             cards = [host.Card("mock", f"0000:{i:02x}:00.0", card_size or 0, 0, 0, 0, -1, -1, -1) for i in range(1, 9)]
         if cards and (all(c.pci for c in cards) or "ENGINE_GPUS" in os.environ or "ENGINE_GPU_LIMITS" in os.environ):
             inventory = placement.Inventory.read(cards, args.card_memory)
-            cards, per_card_vram = inventory.select(inventory.initial())
+            target = inventory.initial()
+            if restart is not None:
+                original = len(target.devices)
+                saved = protocol.parse_command(restart)
+                if not isinstance(saved, protocol.Reshard):
+                    raise ValueError("invalid GPU restart target")
+                target = saved
+            cards, per_card_vram = inventory.select(target)
             card_size = min(per_card_vram)
-        devices = placement.members(cards, per_card_vram) if inventory else ()
+        elif restart is not None:
+            raise ValueError("cannot restore the active cards without a PCI inventory")
+        devices = placement.members(cards, per_card_vram, original=original) if inventory else ()
     except ValueError as exc:
         print(protocol.Error(None, f"cards: {exc}").encode(), flush=True)
         return 1
@@ -872,7 +883,7 @@ def main(argv: list[str] | None = None) -> int:
     controller = None
     if inventory is not None and config.replan is not None:
         config = dataclasses.replace(config, ranks=placement.bind(cards, plan))
-        controller = placement.Controller(inventory, options, config, plan, native)
+        controller = placement.Controller(inventory, options, config, plan, native, startup_cards=original)
     status = serve(
         engine,
         config,

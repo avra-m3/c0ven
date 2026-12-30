@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 
 import pytest
@@ -273,6 +274,53 @@ def test_a_sleep_cancels_what_runs_past_the_drain():
         assert isinstance(done, protocol.Done)
         assert done.finish is protocol.Finish.CANCEL
         await client.close()
+
+    asyncio.run(main())
+
+
+def test_replacement_child_keeps_the_last_committed_devices_and_caps(monkeypatch: pytest.MonkeyPatch):
+    a, b = "0000:01:00.0", "0000:02:00.0"
+    gib = 1 << 30
+    monkeypatch.setenv("ENGINE_GPUS", f"{a},{b}")
+    monkeypatch.setenv("ENGINE_GROUPS", "1,1")
+    monkeypatch.setenv("ENGINE_GPU_LIMITS", f"{b}=21")
+
+    async def main() -> None:
+        client = EngineClient([*ARGV, "--no-draft", "--no-vision"], mode=SleepMode.EXIT)
+
+        def active() -> list[tuple[str, int]]:
+            return [(r["pci"], r["limit"]) for r in json.loads(client.info["placement"])]
+
+        async def change(target: protocol.Reshard) -> str:
+            reports: list[protocol.Placement] = []
+            await client.reshard(target, reports.append)
+            return reports[-1].phase
+
+        try:
+            await client.start()
+            assert len(active()) == 2
+            cap = 16 * gib + 123
+            assert await change(protocol.Reshard((b,), (cap,))) == "committed"
+            assert await change(protocol.Reshard((a,), (1,))) == "failed"
+            await client.sleep(0)
+            with monkeypatch.context() as missing:
+                missing.delenv("ENGINE_GPUS")  # No PCI inventory for the mock child.
+                with pytest.raises(EngineUnavailable, match="PCI inventory"):
+                    await client.wake()
+                assert client.asleep
+            await client.wake()
+            assert client.state.starts == 2
+            assert active() == [(b, cap)]
+            # The requested limit was temporary. The startup ceiling and group count are unchanged.
+            assert await change(protocol.Reshard((b,))) == "committed"
+            assert active() == [(b, 21 * gib)]
+            await client.close()
+            assert tokens(await run(client, (1, 2, 3), 4))
+            assert active() == [(b, 21 * gib)]
+            assert await change(protocol.Reshard((b, a))) == "committed"
+            assert [pci for pci, _ in active()] == [b, a]
+        finally:
+            await client.close()
 
     asyncio.run(main())
 

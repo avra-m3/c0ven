@@ -258,6 +258,7 @@ class Controller:
     plan: MemoryPlan
     native: bool
     active: EngineFacts | None = None
+    startup_cards: int | None = None
 
     def current(self, facts: EngineFacts) -> list[dict[str, object]]:
         """Return native placement facts per device, with byte caps. Mock engines report the plan."""
@@ -305,7 +306,7 @@ class Controller:
             for i, entry in enumerate(facts.placement):
                 prior_groups.setdefault(entry.get("group"), []).append(source.ranks[i].pci)
             keep = tuple((g[0], g[1]) for g in prior_groups.values() if len(g) == 2)
-            groups = members(cards, limits, original=self.options.cards, keep=keep)
+            groups = members(cards, limits, original=self.startup_cards or self.options.cards, keep=keep)
             options = replace(
                 self.options.placed(devices=groups, live=True),
                 draft=prior.options.draft,
