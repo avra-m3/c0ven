@@ -38,6 +38,7 @@ void DfConfig::check_target_layers(uint32_t layers) const {
 
 void Runtime::init_dflash(shared::DfFeature feature, Transition *tx) {
   dfc_ = tx ? tx->source.dfc_ : read_df_config(opt_.draft_dir, feature);
+  if (tx) tx->move.drain.host(tx->source.df_vocab_.ids.size() * sizeof(uint32_t));
   df_vocab_ = tx ? tx->source.df_vocab_ : shared::DraftVocab::read(opt_.draft_dir, shape_.vocab);
   if (shape_.embd != dfc_.shape.embd)
     throw std::runtime_error("DFlash 2 reads hidden states of " + std::to_string(dfc_.shape.embd) +
@@ -47,7 +48,10 @@ void Runtime::init_dflash(shared::DfFeature feature, Transition *tx) {
   dfc_.check_target_layers(shape_.layers);
   if ((uint32_t)dfc_.mask_token >= shape_.vocab)
     throw std::runtime_error("DFlash 2's mask token is outside the model's vocabulary");
-  selector = tx ? shared::df_rebind_selector(tx->source.selector, *rt_) : shared::df_load_selector(opt_.draft_dir, dfc_.shape, shape_.vocab, *rt_);
+  if (tx)
+    shared::df_rebind_selector(selector, tx->source.selector, *rt_, tx->move.drain);
+  else
+    selector = shared::df_load_selector(opt_.draft_dir, dfc_.shape, shape_.vocab, *rt_);
   df_on_ = true;
   if (ngroups() > 1) {
     df_feat_host_ = static_cast<uint16_t *>(rt_->alloc_host((size_t)STEP_MAX_ROWS * dfc_.shape.feat_dim() * 2));

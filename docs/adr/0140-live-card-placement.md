@@ -63,6 +63,12 @@ pages and unmaps them rather than leaving the spill in the process heap.
 Whole pieces of the expert arena can pass to the new layout. A write to a borrowed piece
 first protects any unread source slot it overlaps. Ownership passes only at commit.
 
+DFlash moves every slot's committed key and value rings with the last group. The
+proposed layout needs a fresh projection buffer and a copy of any draft vocabulary
+map. It does not run the selector before publication. The old layout can therefore
+keep both selector codebooks until commit, then hand over their backing without
+copying it. The planner counts them once in the host total, not again in the peak.
+
 The n-gram table or row cache keeps its reserved huge pages. The planner sizes the new
 expert arena before assigning space to streamed KV and checkpoints. The new slabs can
 use only free pages, not old arena pieces or the slabs still in use. A slab that no
@@ -78,6 +84,9 @@ A failed replacement undoes completed moves while their destinations are still a
 then restores the original mappings and lists. A successful one keeps the engine's slots,
 sampler, requests and events. It replaces their model and page bindings, and destroys the
 old context before [reporting release](../API.md#change-the-active-cards).
+Both paths close temporary transfer lists before assessing cleanup. If a release
+cannot be confirmed, no later change can vouch for those handles. The engine
+withholds the release and rejects further changes until restart.
 The file readers stay open. Only a source expert already on the disk tier requires a file read.
 
 ## Consequences

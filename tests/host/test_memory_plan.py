@@ -374,8 +374,11 @@ def test_selector_bytes_are_shared_across_cards_and_slots():
     assert model.draft_host == 4 * 256 * (TABLE.vocab + 16)
     for slots in (1, 2):
         options = plan_options(cards=2, slots=slots, context=4096, draft=True)
-        assert plan(model, options).draft_host_bytes == model.draft_host
-        assert plan(model, replace(options, draft=False)).draft_host_bytes == 0
+        enabled = plan(model, options)
+        assert enabled.draft_host_bytes == model.draft_host
+        assert enabled.draft_codebook_bytes == 4 * 256 * TABLE.vocab
+        disabled = plan(model, replace(options, draft=False))
+        assert disabled.draft_host_bytes == disabled.draft_codebook_bytes == 0
 
 
 @pytest.mark.parametrize(

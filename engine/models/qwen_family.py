@@ -575,6 +575,7 @@ def model_memory(
         kv_cell_host=kv_cell,
         draft_kv_host=0,
         draft_host=df.selector_host_bytes + vocab_bytes if df else 0,
+        draft_codebooks=df.codebook_bytes if df else 0,
         host_kv_only_if_streamed=True,
         checkpoint_bytes=checkpoint_bytes,
         max_context=numbers.MAX_YARN_SCALE * table.context_length,

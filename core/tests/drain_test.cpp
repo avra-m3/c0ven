@@ -123,8 +123,8 @@ uint8_t *mapped(ze::Runtime &rt, uint32_t card, size_t n) {
   return va;
 }
 
-// A change of last group must move every slot's committed draft rings, not
-// just the current window. Check both halves before also testing reassembly.
+// The draft rings cover every slot. Check both halves independently before
+// testing reassembly on a new last group.
 void dflash() {
   constexpr DflashShape s{2, 64, 6, 2, 64, 192, 4, 2, 65, 10000.0f, 8, 1e-6f, 256, 12, 16, 8};
   constexpr uint32_t slots = 3;
@@ -190,6 +190,35 @@ void dflash() {
   move(left, l, {{original, &src}});
   move(right, r, {{original, &src}});
   move(joined, dst, {{left, &l}, {right, &r}});
+}
+
+void draft_codebooks() {
+  struct Scratch {
+    std::vector<float> projected;
+    float *alloc_host(size_t n) {
+      projected.resize(n / sizeof(float));
+      return projected.data();
+    }
+  } rt;
+  DflashSelector source{8, 4, std::vector<uint16_t>(128, 7), std::vector<uint16_t>(128, 9)};
+  const auto *before = source.predecessor.data(), *after = source.successor.data();
+  for (bool accept : {false, true}) {
+    DflashSelector target;
+    Drain d(Transfer::staging);
+    df_rebind_selector(target, source, rt, d);
+    EXPECT(target.predecessor.empty() && target.successor.empty(), "doubled selector tables before publication");
+    EXPECT(target.rank == 8 && target.top_k == 4 && target.projected == rt.projected.data() &&
+               rt.projected.size() == STEP_MAX_ROWS * 8,
+           "lost selector dimensions or row workspace");
+    if (accept) {
+      d.commit();
+      EXPECT(target.predecessor.data() == before && target.successor.data() == after, "selector tables not handed off");
+    } else {
+      d.reverse();
+      d.restore();
+      EXPECT(source.predecessor.data() == before && source.successor.data() == after, "rollback lost selector tables");
+    }
+  }
 }
 
 void columns() {
@@ -474,6 +503,7 @@ void rollback(bool tight) {
 
 int main() {
   dflash();
+  draft_codebooks();
   columns();
   repack();
   links(true, true);

@@ -254,11 +254,13 @@ struct Dflash::Impl {
 };
 
 Dflash::Dflash(ze::Runtime &rt, ze::Library &lib, const Residency &weights, const Options &options,
-               std::string_view pattern, uint32_t embd, uint32_t vocab, Dflash *old, shared::Transfer *transfer)
-    : impl_(std::make_unique<Impl>(rt, lib, weights, options, pattern, embd, vocab, old ? old->impl_.get() : nullptr)) {
+               std::string_view pattern, uint32_t embd, uint32_t vocab, Dflash *old, shared::Drain *drain) {
+  if (bool(old) != bool(drain)) throw std::invalid_argument("incomplete Nano draft transition");
+  if (old) drain->host(old->impl_->vocab_map.ids.size() * sizeof(uint32_t));
+  impl_ = std::make_unique<Impl>(rt, lib, weights, options, pattern, embd, vocab, old ? old->impl_.get() : nullptr);
   if (old) {
-    selector = shared::df_rebind_selector(old->selector, rt);
-    impl_->load(selector.projected, old->impl_.get(), transfer);
+    shared::df_rebind_selector(selector, old->selector, rt, *drain);
+    impl_->load(selector.projected, old->impl_.get(), &drain->transfer);
   } else {
     selector = shared::df_load_selector(impl_->dir, impl_->shape, vocab, rt);
     reload_device();

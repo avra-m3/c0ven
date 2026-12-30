@@ -1337,7 +1337,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     if (serve_draft && !draft) {
       dflash_ = std::make_unique<Dflash>(rt, lib, weights, o, pattern, E, V,
                                          tx ? tx->source.dflash_.get() : nullptr,
-                                         tx ? &tx->move.drain.transfer : nullptr);
+                                         tx ? &tx->move.drain : nullptr);
       drafter_ = std::make_unique<shared::DflashDrafter>(*dflash_, o.slots, o.max_ctx, V, dflash_->taps(),
                                                          shared::DfFeature::attention_input, 0.5, dflash_->window());
     } else if (serve_draft) {

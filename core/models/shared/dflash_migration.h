@@ -2,7 +2,7 @@
 #pragma once
 
 #include "models/shared/dflash_runtime.h"
-#include "models/shared/reshard.h"
+#include "models/shared/drain.h"
 
 namespace engine::shared {
 
@@ -12,10 +12,17 @@ struct DraftOwner {
 };
 
 template <class Runtime>
-DflashSelector df_rebind_selector(const DflashSelector &source, Runtime &rt) {
-  auto result = source;
-  if (result.rank) result.projected = static_cast<float *>(rt.alloc_host(size_t(STEP_MAX_ROWS) * result.rank * 4));
-  return result;
+void df_rebind_selector(DflashSelector &target, DflashSelector &source, Runtime &rt, Drain &drain) {
+  if (!source.rank) return;
+  target.rank = source.rank;
+  target.top_k = source.top_k;
+  target.projected = static_cast<float *>(rt.alloc_host(size_t(STEP_MAX_ROWS) * target.rank * sizeof(float)));
+  // Only reranking needs the immutable codebooks. The source owns both until
+  // publication; a refused move must leave its next proposal usable.
+  drain.adopt([&target, &source]() noexcept {
+    target.predecessor.swap(source.predecessor);
+    target.successor.swap(source.successor);
+  });
 }
 
 template <class Upload>
