@@ -13,6 +13,7 @@ Front end to engine:
     STATS
     SLEEP [<drain_ms> [EXIT]]
     WAKE
+    RESHARD <pci>[=<bytes>] ...
     QUIT
 
 A request's images come before its GEN, one IMG line each, in prompt order; a video is one IMG line per pair of its
@@ -24,6 +25,7 @@ Engine to front end:
     INFO key=value ...
     READY <max_context> <slots>
     ASLEEP <ms>
+    PLACEMENT <draining|committed|failed> <json>
     RESUME <rid> <reused>
     PP <rid> <reached> <prompt> <ms>
     T <rid> <id>[,<id>...]
@@ -38,6 +40,10 @@ draft rounds that fed it one of its own tokens, `drafts` and `accepted` the draf
 and `lookup_drafts` and `lookup_accepted` the part of those from its own tokens (ADR-0041). `STATS` asks for the
 engine's counters since it started, and is answered with a `STATS` line: the core's (`engine_stats` in
 `include/engine_api.h`, field for field) and the scheduler's (DESIGN.md, section 7). It is answered awake or asleep.
+
+`RESHARD` names the complete target in rank order. Give all limits or none; zero selects the startup ceiling.
+`PLACEMENT` may report a drain before the terminal reply. Only a commit changes the layout; check
+`release_confirmed` before reassigning a removed device (docs/API.md).
 
 `SLEEP` gives the cards back (ADR-0032). The engine refuses its queued requests and every later `GEN` with
 `ERR <rid>`, lets the running ones go on for up to `drain_ms` (default 0), ends the rest with finish `cancel`, frees
@@ -54,6 +60,9 @@ import re
 from dataclasses import dataclass, field, fields, replace
 from enum import StrEnum
 from typing import ClassVar, cast
+
+RESTART_GPUS = "_C0VEN_RESTART_GPUS"
+"""Private child environment key: the last committed RESHARD line, not a change to startup ceilings."""
 
 TOP_K_MAX = 64
 """The largest top-k the cards sample from (Strata's limit, kept: the cards exchange top-k candidates)."""

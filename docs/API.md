@@ -51,6 +51,12 @@ If an attempted move fails and freeing the proposed layout also fails, the reply
 the affected cards unavailable to other workloads. Inference can continue, but the engine
 refuses further moves until it restarts.
 
+The front end keeps the last committed device list and limits across a child process exit,
+including a wake with `--sleep-mode exit`. If those devices are unavailable, startup fails
+instead of taking a released card. Restarting the **front end** uses the startup settings
+again. Update [the initial card list](OPTIONS.md#card-groups) before restarting the server
+if another workload still owns a released card.
+
 To return a card after a confirmed release, include it in the next target. An optional
 `limits` map caps selected cards in **bytes** for this placement.
 Here the second card gets at most 16 GiB:

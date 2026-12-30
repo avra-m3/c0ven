@@ -76,6 +76,7 @@ class EngineClient:
         self._waking = False
         self._sleeping = False
         self._placing = False
+        self._committed: protocol.Reshard | None = None
         self._control: asyncio.Queue[protocol.Event] = asyncio.Queue()
         """The lines about the engine, not a request: INFO, READY, ASLEEP, PLACEMENT, and ERR - or the child's exit."""
         self._stats: asyncio.Queue[protocol.StatsReport] = asyncio.Queue()
@@ -211,6 +212,7 @@ class EngineClient:
                     if not isinstance(event, protocol.Placement):
                         continue
                     if event.phase == "committed":
+                        self._committed = target
                         layout = event.data["current"]
                         self.state.info.update(
                             placement=json.dumps(layout, separators=(",", ":")),
@@ -262,8 +264,11 @@ class EngineClient:
 
     async def _spawn(self) -> None:
         log.info("starting the engine: %s", " ".join(self.argv))
+        # A released card may now belong to another service. A child replacement,
+        # including a wake in exit mode, must not revert to the original GPU list.
+        env = {**os.environ, protocol.RESTART_GPUS: self._committed.encode()} if self._committed else None
         process = await asyncio.create_subprocess_exec(
-            *self.argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, limit=LINE_LIMIT
+            *self.argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, limit=LINE_LIMIT, env=env
         )
         assert process.stdout is not None
         state = self.state

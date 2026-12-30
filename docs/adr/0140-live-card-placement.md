@@ -22,6 +22,10 @@ a range, independent of its share of the layers. A cut in an expert's hidden dim
 also cuts its output projection's input and the corresponding host representation.
 Prefer equal work when unequal cuts buy no more residency.
 
+The front end keeps the committed target for the life of the server. A new child applies
+that target at startup. It checks the original ceilings again and keeps the group override
+tied to the original card count. A failed request cannot change what the next child loads.
+
 The [control plane](../../engine/placement.py) sizes a replacement from the open model's
 metadata while the old placement runs. At the scheduler boundary it checks that active
 and promised pages fit each target class. If not, it refuses the change without allocating
