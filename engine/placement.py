@@ -274,7 +274,7 @@ class Controller:
         return current
 
     def prepare(self, request: protocol.Reshard) -> Prepared | protocol.Placement:
-        """Size the replacement on the protocol reader while the scheduler continues submitting plans.
+        """Size the replacement off the protocol and scheduler threads while the old placement runs.
 
         Snapshot immutable configuration only. Never consult the model files or the scheduler's live page tables.
         An invalid or infeasible target returns a failed control reply without starting a drain.

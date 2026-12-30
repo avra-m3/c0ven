@@ -379,8 +379,9 @@ No card is kept busy to hold its clock up. In decode both cards stay at 2,400 MH
 ### Live placement
 
 The [admin request](API.md#change-the-active-cards) names the whole next set of cards.
-The engine process sizes it on the protocol reader. Only the scheduler can map the current
-page references into the new pool. It assigns one destination to each live page, including
+A worker sizes it while the protocol reader continues to accept requests and cancellations.
+The worker runs only for the plan. Only the scheduler can map the current page references
+into the new pool. It assigns one destination to each live page, including
 shared prefixes, and preserves each slot's unused reservation. Index keys move by physical
 page class. A streamed KV ring starts cold on its new owners; the host pages are authoritative.
 

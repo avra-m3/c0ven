@@ -75,6 +75,7 @@ class EngineClient:
         """From a sleep's start to a wake's READY: no request starts the engine."""
         self._waking = False
         self._sleeping = False
+        self._placing = False
         self._control: asyncio.Queue[protocol.Event] = asyncio.Queue()
         """The lines about the engine, not a request: INFO, READY, ASLEEP, and ERR - or the child's exit."""
         self._stats: asyncio.Queue[protocol.StatsReport] = asyncio.Queue()
@@ -133,6 +134,9 @@ class EngineClient:
         return "ready" if self.alive else "stopped"
 
     async def start(self) -> None:
+        # A placement owns the lifecycle lock, but its child is ready for GEN and STOP.
+        if self._placing and self.alive:
+            return
         async with self._lock:
             if self.alive or self._asleep:
                 return
@@ -196,25 +200,29 @@ class EngineClient:
         async with self._lock:
             if not self.alive or self.asleep:
                 raise EngineUnavailable("the engine is not awake")
-            self._drain_control()
-            await self._send(target.encode())
-            while True:
-                event = await self._control.get()
-                if isinstance(event, protocol.Error):
-                    raise EngineUnavailable(event.message)
-                if not isinstance(event, protocol.Placement):
-                    continue
-                if event.phase == "committed":
-                    layout = event.data["current"]
-                    self.state.info.update(
-                        placement=json.dumps(layout, separators=(",", ":")),
-                        cards=str(len(target.devices)),
-                        pages=str(event.data["pages"]),
-                        experts_cached=str(event.data["experts_cached"]),
-                    )
-                report(event)
-                if event.phase != "draining":
-                    return
+            self._placing = True
+            try:
+                self._drain_control()
+                await self._send(target.encode())
+                while True:
+                    event = await self._control.get()
+                    if isinstance(event, protocol.Error):
+                        raise EngineUnavailable(event.message)
+                    if not isinstance(event, protocol.Placement):
+                        continue
+                    if event.phase == "committed":
+                        layout = event.data["current"]
+                        self.state.info.update(
+                            placement=json.dumps(layout, separators=(",", ":")),
+                            cards=str(len(target.devices)),
+                            pages=str(event.data["pages"]),
+                            experts_cached=str(event.data["experts_cached"]),
+                        )
+                    report(event)
+                    if event.phase != "draining":
+                        return
+            finally:
+                self._placing = False
 
     async def _sleep_child(self, drain_ms: int) -> float:
         self._drain_control()
