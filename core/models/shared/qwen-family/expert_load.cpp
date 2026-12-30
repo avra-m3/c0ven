@@ -52,13 +52,11 @@ std::unique_ptr<shared::ExpertResidency> disk_tier(const GgufModel &file, std::s
   for (size_t i = 0; i < host.size(); ++i) {
     const auto &layer = *layers[i];
     if (host[i] > layer.bank.experts) throw std::invalid_argument("invalid host expert cap");
-    max_bytes = std::max(max_bytes, 2 * layer.gate_bytes + layer.down_bytes);
+    max_bytes = std::max(max_bytes, layer.read_slot_bytes());
     used = std::max(used, layer.bank.used);
   }
-  constexpr uint64_t page = DirectReader::kAlign;
-  const auto stride = ((max_bytes + page - 1) / page + 6) * page;
   const size_t leases = std::max<size_t>(cards, size_t(STEP_MAX_ROWS) * used);
-  return std::make_unique<shared::ExpertResidency>(file.files(), leases, 1, stride, nullptr, threads, std::move(files));
+  return std::make_unique<shared::ExpertResidency>(file.files(), leases, 1, max_bytes, nullptr, threads, std::move(files));
 }
 
 ExpertCache HostLayer::cache_layout(uint32_t width, uint32_t cut) {
@@ -75,6 +73,17 @@ ExpertCache HostLayer::cache_layout(uint32_t width, uint32_t cut) {
                  {s.gate_type, s.down_type, nullptr, 2 * up + shared::align256(down), up, 2 * up}};
   }
   return slices[0].layout;
+}
+
+uint64_t HostLayer::read_slot_bytes() const {
+  constexpr uint64_t page = DirectReader::kAlign;
+  return ((2 * gate_bytes + down_bytes + page - 1) / page + 6) * page;
+}
+
+void HostLayer::store_piece(uint8_t *dst, const DiskBacking::Lease &lease) const {
+  std::memcpy(dst, lease.part(0).data(), gate_bytes);
+  std::memcpy(dst + gate_bytes, lease.part(1).data(), gate_bytes);
+  store_down(dst + 2 * gate_bytes, lease.part(2).data());
 }
 
 void HostLayer::store_down(uint8_t *dst, const uint8_t *src) const {
