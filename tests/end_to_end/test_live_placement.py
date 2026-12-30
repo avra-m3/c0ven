@@ -97,6 +97,10 @@ def _shares(client: EngineClient, devices: tuple[str, str]) -> dict[str, _Share]
     assert left["group"] == right["group"]
     assert left["layers_first"] == right["layers_first"] == 0
     assert left["layers_end"] == right["layers_end"] > 0
+    if "staged_ff_first" in left or "staged_ff_first" in right:
+        for own, peer in ((left, right), (right, left)):
+            assert own["staged_ff_first"] == peer["ff_first"]
+            assert own["staged_ff_end"] == peer["ff_end"]
     axes = ("ff", "keys", "q", "kv", "vocab")
     for axis in axes:
         start, end = f"{axis}_first", f"{axis}_end"

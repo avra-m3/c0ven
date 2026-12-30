@@ -253,7 +253,7 @@ class Controller:
 
     def current(self, facts: EngineFacts) -> list[dict[str, object]]:
         """Return native placement facts per device, with byte caps. Mock engines report the plan."""
-        return [
+        current: list[dict[str, object]] = [
             {
                 "pci": rank.pci,
                 "limit": rank.limit,
@@ -264,6 +264,14 @@ class Controller:
             }
             for i, rank in enumerate(self.config.ranks)
         ]
+        for i, rank in enumerate(self.config.ranks):
+            if rank.stage_peer and facts.placement:
+                # Group membership need not follow PCI order.
+                for other in facts.placement:
+                    if other["group"] == current[i]["group"] and other["rank"] != current[i]["rank"]:
+                        current[i].update(staged_ff_first=other["ff_first"], staged_ff_end=other["ff_end"])
+                        break
+        return current
 
     def prepare(self, request: protocol.Reshard) -> Prepared | protocol.Placement:
         """Size the replacement on the protocol reader while the scheduler continues submitting plans.
