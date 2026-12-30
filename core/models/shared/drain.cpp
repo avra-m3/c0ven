@@ -1,4 +1,5 @@
 #include "models/shared/drain.h"
+#include "models/shared/fixed_cache.h"
 
 #include <algorithm>
 #include <cstring>
@@ -109,14 +110,16 @@ void Drain::source(ze::Runtime &rt, uint32_t card, ze::List &up, uint64_t limit)
   c.peak = c.used();
   const auto b = rt.binding(card);
   if (b.backed)
-    c.frames.push_back({&rt, &up, fixed, rt.extents(b.base, b.backed), {}, b.backed, 0, {}});
+    c.frames.push_back({&rt, &up, fixed, rt.extents(b.base, b.backed), {}, b.base, b.backed, b.backed, 0, {}});
 }
 
 void Drain::range(ze::Runtime &rt, uint32_t card, ze::List &up, Bank &region, uint64_t block, uint32_t id) {
   const uint64_t n = region.fixed + block * region.blocks.size();
-  if (!n) return;
+  const auto pages = cache_pages(rt, region, block);
+  if (!pages.bytes) return;
   auto &c = cards_.at(rt.cards().at(card).pci);
-  auto &frame = c.frames.emplace_back(&rt, &up, id, rt.extents(region.va, n), region.blocks, n, 0, nullptr);
+  auto &frame = c.frames.emplace_back(&rt, &up, id, rt.extents(pages.va, pages.bytes), region.blocks,
+                                       region.va, n, pages.bytes, 0, nullptr);
   if (id != fixed) banks_[id].push_back(&frame);
 }
 
@@ -124,7 +127,7 @@ void Drain::spare(ze::Runtime &rt, uint32_t card, Block &block, uint64_t bytes) 
   // Both backends register unused blocks before source() so we yield them before
   // parking the binding or a live KV range. This may be the first frame on a card.
   auto &c = cards_[rt.cards().at(card).pci];
-  c.frames.push_back({&rt, nullptr, fixed, {{nullptr, card, bytes, block}}, {&block, 1}, 0, 0, {}});
+  c.frames.push_back({&rt, nullptr, fixed, {{nullptr, card, bytes, block}}, {&block, 1}, nullptr, 0, bytes, 0, {}});
 }
 
 void Drain::scratch(ze::Runtime &rt, std::function<void()> release, std::function<void()> rebind) {
@@ -173,12 +176,12 @@ void Drain::image(Frame &f) {
   if (!f.bytes || f.data) return;
   host(f.bytes);
   f.data = std::make_unique_for_overwrite<uint8_t[]>(f.bytes);
-  transfer.parked_.emplace(reinterpret_cast<uintptr_t>(f.parts.front().va), std::span(f.data.get(), f.bytes));
+  transfer.parked_.emplace(reinterpret_cast<uintptr_t>(f.base), std::span(f.data.get(), f.bytes));
 }
 
 void Drain::discard(Frame &f) {
   if (!f.data) return;
-  transfer.parked_.erase(reinterpret_cast<uintptr_t>(f.parts.front().va));
+  transfer.parked_.erase(reinterpret_cast<uintptr_t>(f.base));
   f.data.reset();
   used_ -= f.bytes;
 }
@@ -190,7 +193,7 @@ void Drain::park(Frame &f) {
                     return u.id == f.id && u.inverse;
                   }))) {
     image(f);
-    Transfer{}.copy({nullptr, f.data.get()}, {f.up, f.parts.front().va}, f.bytes);
+    Transfer{}.copy({nullptr, f.data.get()}, {f.up, f.base}, f.bytes);
   } else if (f.bytes) {
     f.owed = true;
     reserve_undo(0);
@@ -202,7 +205,7 @@ void Drain::park(Frame &f) {
 }
 
 void Drain::replacement(uint32_t id, const ze::Runtime &rt, uint32_t card, const Bank &region, uint64_t block) {
-  backing_[id].emplace_back(rt.cards().at(card).pci, region.fixed + block * region.blocks.size());
+  backing_[id].emplace_back(rt.cards().at(card).pci, cache_pages(rt, region, block).bytes);
 }
 
 // Dry-run the inverse before giving up a recovery image. Count only memory a completed
@@ -229,10 +232,10 @@ void Drain::reserve_undo(uint64_t credit) {
     for (const auto &[pci, bytes] : backing_[it->id]) cards[pci].free += bytes;
     // A previously released bank can cover this frame even if its new owner changed.
     for (auto &[pci, c] : cards) {
-      while (!c.waiting.empty() && c.waiting.front()->bytes <= c.free) {
+      while (!c.waiting.empty() && c.waiting.front()->backing <= c.free) {
         auto *f = c.waiting.front();
         c.waiting.pop_front();
-        c.free -= f->bytes;
+        c.free -= f->backing;
         pending -= f->bytes;
         schedule[it->id].push_back(f);
       }
@@ -273,7 +276,9 @@ Region Drain::restore_to(Region dest) const {
 }
 
 void Drain::drop(ze::Runtime &rt, const Bank &region, uint64_t block) {
-  for (const auto &part : rt.extents(region.va, region.fixed + block * region.blocks.size())) rt.retire(part);
+  const auto pages = cache_pages(rt, region, block);
+  if (pages.bytes)
+    for (const auto &part : rt.extents(pages.va, pages.bytes)) rt.retire(part);
 }
 
 void Drain::put_back(Frame &f) {
@@ -286,7 +291,7 @@ void Drain::put_back(Frame &f) {
   }
   if (f.bytes) {
     if (!f.data) throw std::logic_error("missing bank recovery data");
-    Transfer{}.copy({f.up, f.parts.front().va}, {nullptr, f.data.get()}, f.bytes);
+    Transfer{}.copy({f.up, f.base}, {nullptr, f.data.get()}, f.bytes);
   }
   f.retired = 0;
   discard(f);

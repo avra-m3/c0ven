@@ -14,6 +14,7 @@
 
 #include "api/model.h"
 #include "load/mxfp8.h"
+#include "models/shared/fixed_cache.h"
 #include "models/nemochonk/experts.h"
 #include "models/nemochonk/gguf.h"
 #include "models/nemochonk/router.h"
@@ -494,6 +495,13 @@ void Residency::load_device(ze::Runtime &rt, bool first, Rebind *tx) {
       if (rt.vm_block(card) != vm_blk_) throw std::runtime_error("Nano cards disagree on VM block size");
     for (auto &v : vm_cache_floor_) v.clear();
   }
+  std::array<shared::FixedCache, 2> slabs;
+  if (paged && !share_kv_) {
+    uint64_t slots = 0;
+    for (const auto &p : layer_plans_)
+      if (p.owned) slots += p.gpu;
+    for (uint32_t c = 0; c < cards; ++c) slabs[c].reserve(rt, c, slots * parts.bytes(c), vm_blk_);
+  }
   uint64_t used_before = 0;
   for (const auto &piece : arena_.pieces()) used_before += piece.used;
   uint64_t gpu = 0, host = 0, disk = 0;
@@ -504,16 +512,20 @@ void Residency::load_device(ze::Runtime &rt, bool first, Rebind *tx) {
     if (paged && is_target) {
       // Both ranks can borrow the same number of KV blocks, but their floors differ.
       const auto largest = std::max(parts.bytes(0), parts.bytes(1));
-      const auto extra = share_kv_ ? shared::vm_cdiv((layer.size() - p.gpu) * largest, vm_blk_) * vm_blk_ : 0;
       for (uint32_t card = 0; card < cards; ++card) {
-        const auto fixed = shared::vm_cdiv(uint64_t(p.gpu) * parts.bytes(card), vm_blk_) * vm_blk_;
-        const auto whole = fixed + extra;
-        gpu_alloc[card] += fixed;
-        auto *va = whole ? static_cast<uint8_t *>(rt.vm_reserve(card, whole)) : nullptr;
-        if (fixed) rt.vm_map(va, fixed, rt.vm_create(card, fixed));
-        vm_cache_floor_[card].push_back({va, fixed, {}});
-        if (card == 0) cache = va;
-        else cache1 = va;
+        auto &bank = vm_cache_floor_[card].emplace_back();
+        const auto payload = uint64_t(p.gpu) * parts.bytes(card);
+        if (share_kv_) {
+          const auto extra = shared::vm_cdiv((layer.size() - p.gpu) * largest, vm_blk_) * vm_blk_;
+          bank.fixed = shared::vm_cdiv(payload, vm_blk_) * vm_blk_;
+          if (bank.fixed + extra) bank.va = static_cast<uint8_t *>(rt.vm_reserve(card, bank.fixed + extra));
+        } else {
+          bank = slabs[card].take(payload);
+        }
+        shared::FixedCache::map(rt, card, bank, vm_blk_);
+        gpu_alloc[card] += bank.fixed;
+        if (card == 0) cache = bank.va;
+        else cache1 = bank.va;
       }
     } else {
       cache = p.gpu ? allocate(0, p.gpu * card_bytes) : nullptr;

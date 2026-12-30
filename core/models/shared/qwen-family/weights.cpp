@@ -2,11 +2,13 @@
 #include "models/shared/qwen-family/migration.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
 
 #include "load/runs.h"
+#include "models/shared/fixed_cache.h"
 #include "models/shared/qwen-family/expert_budget.h"
 #include "models/shared/qwen-family/packed_weights.h"
 
@@ -470,7 +472,7 @@ void Runtime::load_experts(bool first, Transition *tx) {
     if (first) group_floor_.assign(ng, 0);
     for (uint32_t g = 0; g < ng; g++) {
       const auto &group = groups_[g];
-      if (first) group_floor_[g] = shape_.experts;
+      std::array<ExpertBudget, 2> sizing{};
       for (uint32_t r = 0; r < group.w; ++r) {
         const auto &card = group_card(g, r);
         uint64_t per_set = 0, stage = 0;
@@ -478,25 +480,37 @@ void Runtime::load_experts(bool first, Transition *tx) {
           per_set += card.layers[l].slot_bytes;
           stage = std::max(stage, card.layers[l].slot_bytes);
         }
-        const qwen_family::ExpertBudget sizing{shape_.experts, per_set, tmax_ ? stage : 0,
-                                               card.vc ? vision_.stage_slot() : 0};
-        // A fixed bank must occupy whole physical pages, including the tail of the last slot.
-        auto required = [&](uint32_t n) {
-          uint64_t bytes = sizing.required(n) - n * per_set;
-          for (uint32_t l = group.l0; l < group.l1; ++l)
-            bytes += shared::vm_cdiv(n * card.layers[l].slot_bytes, blk_) * blk_;
-          return bytes;
-        };
-        if (first) {
-          auto n = sizing.fit(budget[card.dev], opt_.experts_per_layer);
-          while (n && required(n) > budget[card.dev]) --n;
-          group_floor_[g] = std::min(group_floor_[g], n);
-        } else if (required(group_floor_[g]) > budget[card.dev])
+        sizing[r] = {shape_.experts, per_set, tmax_ ? stage : 0, card.vc ? vision_.stage_slot() : 0, blk_};
+        if (!first && sizing[r].required(group_floor_[g]) > budget[card.dev])
           throw std::runtime_error("the cards no longer have room for the experts they cached before the sleep");
       }
-      std::fill(count.begin() + group.l0, count.begin() + group.l1, group_floor_[g]);
+      auto &n = group_floor_[g];
+      if (first) {
+        // A lower count can enlarge staging without freeing a page. Check both ranks at the common count.
+        int limit = opt_.experts_per_layer;
+        do {
+          n = sizing[0].fit(budget[group_card(g, 0).dev], limit);
+          if (group.w == 1) break;
+          limit = int(sizing[1].fit(budget[group_card(g, 1).dev], int(n)));
+        } while (n != uint32_t(limit));
+      }
+      std::fill(count.begin() + group.l0, count.begin() + group.l1, n);
     }
     nslots_cached_ = *std::min_element(group_floor_.begin(), group_floor_.end());
+    for (auto &c : cards_) {
+      uint64_t bytes = 0;
+      for (uint32_t l = c->l0; l < c->l1; ++l) bytes += count[l] * c->layers[l].slot_bytes;
+      if (!bytes) continue;
+      shared::FixedCache slab;
+      slab.reserve(*rt_, c->dev, bytes, blk_);
+      c->cache.resize(shape_.layers);
+      for (uint32_t l = c->l0; l < c->l1; ++l) {
+        auto &bank = c->cache[l];
+        bank = slab.take(count[l] * c->layers[l].slot_bytes);
+        c->layers[l].cache = bank.va;
+        if (!tx) shared::FixedCache::map(*rt_, c->dev, bank, blk_);
+      }
+    }
   }
 
   if (first && !opt_.host_experts.empty()) {
@@ -525,13 +539,6 @@ void Runtime::load_experts(bool first, Transition *tx) {
       Card &card = group_card(g, r);
       Layer &L = card.layers[l];
       L.slot_map = upload<int32_t>(card, layer.host->slot_of.data(), banks_->target()[l].experts * 4);
-      if (count[l] && !share_) {
-        card.cache.resize(shape_.layers);
-        Region &r = card.cache[l];
-        r.fixed = shared::vm_cdiv(count[l] * L.slot_bytes, blk_) * blk_;
-        L.cache = r.va = static_cast<uint8_t *>(rt_->vm_reserve(card.dev, r.fixed));
-        if (!tx) rt_->vm_map(r.va, r.fixed, rt_->vm_create(card.dev, r.fixed));
-      }
       layer.ranks.push_back({&L, card.up.get()});
     }
   }

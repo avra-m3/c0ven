@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include "models/shared/fixed_cache.h"
 #include "models/shared/qwen-family/fixed_state.h"
 #include "models/shared/qwen-family/expert_reshard.h"
 
@@ -435,7 +436,7 @@ void Runtime::Transition::experts() {
       Card &c = target.group_card(g, r);
       if (c.cache.empty()) continue;
       auto &region = c.cache[l];
-      if (region.fixed) rt.vm_map(region.va, region.fixed, rt.vm_create(c.dev, region.fixed));
+      if (region.fixed) shared::FixedCache::map(rt, c.dev, region, target.blk_);
       const size_t n = extra.empty() ? 0 : extra[l];
       for (size_t i = 0; i < n; ++i) {
         const auto block = rt.vm_create(c.dev, target.blk_);
