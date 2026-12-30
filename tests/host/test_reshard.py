@@ -19,7 +19,7 @@ from engine.memory_plan import GIB, MemoryPlan, PlanOptions, Tiers
 from engine.models.qwen4exp.setup import open_config
 from engine.placement import Controller, Inventory, bind, members, overlap
 from engine.seqstate.manager import SeqState
-from engine.seqstate.pages import PoolExhausted
+from engine.seqstate.pages import HIGH_BLOCK, PagePool, PoolExhausted
 from frontend.admin import Admin, routes
 from frontend.engine_client import EngineClient
 from tests.helpers import facts_of, plan_options
@@ -254,6 +254,82 @@ def test_planner_failure_leaves_the_control_reader_usable():
     assert not isinstance(control.prepare(protocol.Reshard((A, B))), protocol.Placement)
 
 
+def test_repack_tracks_the_last_lent_block_and_lowest_free_page():
+    n = HIGH_BLOCK + 1
+    old = PagePool(2 * HIGH_BLOCK)
+    old.reserve(n)
+    table = [old.take() for _ in range(n)]
+    pool, _ = old.repack(3 * HIGH_BLOCK, 2, [table])
+    assert pool.high == 2 * HIGH_BLOCK
+    pool.decref(HIGH_BLOCK)
+    assert pool.high == HIGH_BLOCK
+    pool.reserve((1, 1))
+    assert pool.take(0) == HIGH_BLOCK
+    assert pool.take(1) == HIGH_BLOCK + 1
+    assert pool.high == 2 * HIGH_BLOCK
+    assert old.refs(HIGH_BLOCK) == 1
+
+
+def test_reject_skewed_page_promises_before_allocating_a_replacement():
+    # Three admitted one-page requests all need class zero, even before two have grown.
+    state = SeqState(3, 12, 0)
+    for token in range(3):
+        ticket = state.plan_admission((token,), 1)
+        assert ticket
+        seq = state.admit(ticket, (token,), 1)
+        if token == 0:
+            assert state.grow(seq.slot, 1)
+    old = state.pool
+    with pytest.raises(PoolExhausted):
+        state.check_remap(4, 2)
+    with pytest.raises(PoolExhausted):
+        state.check_remap(2, 1)
+    assert state.pool is old
+    assert old.reserved == 2
+    assert old.free == 11
+    state.check_remap(6, 2)
+    _, commit = state.remap(6, 2)
+    commit()
+    assert state.pool.spare() == (0, 3)
+    with pytest.raises(PoolExhausted):
+        state.check_remap(4, 2)
+    for slot in range(3):
+        assert state.grow(slot, 1)
+    assert sorted(s.pages[0] for s in state.sequences.values()) == [0, 2, 4]
+    assert state.pool.high == 6
+    for slot in range(3):
+        state.release(slot)
+    assert state.pool.high == 0
+    assert state.pool.spare() == (3, 3)
+
+
+def test_check_remap_counts_a_shared_page_only_once_and_keeps_class_identity():
+    state = SeqState(2, 16, 2)
+    prompt = tuple(range(9))
+    ticket = state.plan_admission(prompt, 1)
+    assert ticket
+    a = state.admit(ticket, prompt, 1)
+    assert state.grow(a.slot, 8)
+    ck = state.checkpoint(a.slot, 8, kept=True)
+    assert ck
+    ck.ready = True
+    ticket = state.plan_admission(prompt, 1)
+    assert ticket
+    b = state.admit(ticket, prompt, 1)
+    # Two shared pages and two promised class-zero pages. Four total fit in a
+    # one-class pool but not evenly in two classes. Double counting would need eight.
+    state.check_remap(4, 1)
+    with pytest.raises(PoolExhausted):
+        state.check_remap(4, 2)
+    state.check_remap(6, 2)
+    mapping, commit = state.remap(6, 2)
+    assert len([p for p in mapping if p >= 0]) == 2
+    commit()
+    assert tuple(a.pages) == tuple(b.pages) == ck.pages
+    assert [state.pool.refs(p) for p in ck.pages] == [3, 3]
+    assert state.pool.spare() == (0, 2)
+
+
 def test_reshard_preserves_shared_refs_reservations_and_pending_copy():
     state = SeqState(2, 24, 2)
     prompt = tuple(range(28))
@@ -444,6 +520,11 @@ def test_live_control_with_active_and_waiting_streams(monkeypatch: pytest.Monkey
                 replies: list[protocol.Placement] = []
                 await client.reshard(protocol.Reshard(ids), replies.append)
                 assert [e.phase for e in replies] == ["draining", "committed"], replies
+                timing = replies[-1].data
+                page_ms, drain_ms = timing["page_map_ms"], timing["drain_ms"]
+                assert isinstance(page_ms, float)
+                assert isinstance(drain_ms, float)
+                assert 0 <= page_ms <= drain_ms
                 assert [r["pci"] for r in json.loads(client.info["placement"])] == list(ids)
             replies = []
             await client.reshard(protocol.Reshard((A,), (1,)), replies.append)

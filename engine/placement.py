@@ -374,7 +374,7 @@ class Controller:
                     )
                 )
                 return
-            mapping, commit = scheduler.state.remap(config.pages, plan.page_classes)
+            scheduler.state.check_remap(config.pages, plan.page_classes)
             gpu = plan.tiers.vram if plan.tiers is not None else ()
             report(
                 protocol.Placement(
@@ -391,6 +391,8 @@ class Controller:
                 )
             )
             start = time.monotonic()
+            mapping, commit = scheduler.state.remap(config.pages, plan.page_classes)
+            mapped = time.monotonic()
             facts = engine.reshard(config, mapping, gpu, prepared.room)
         except (EngineError, ValueError, PoolExhausted, OSError, MemoryError) as exc:
             report(protocol.Placement("failed", {"error": str(exc) or type(exc).__name__}))
@@ -409,6 +411,7 @@ class Controller:
                     "arena_bytes": facts.host_pinned,
                     "arena_huge_bytes": facts.arena_huge_bytes,
                     "drain_ms": round(1000 * (time.monotonic() - start), 2),
+                    "page_map_ms": round(1000 * (mapped - start), 2),
                     "release_confirmed": not self.native,
                     **(facts.migration or {}),
                 },

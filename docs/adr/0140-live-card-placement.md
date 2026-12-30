@@ -23,9 +23,11 @@ also cuts its output projection's input and the corresponding host representatio
 Prefer equal work when unequal cuts buy no more residency.
 
 The [control plane](../../engine/placement.py) sizes a replacement from the open model's
-metadata while the old placement runs. It prepares a second page-number map, including the
-checkpoint references and reservations, without changing the live one. The engine finishes
-the queued work under [ADR-0077](0077-one-thread-uses-the-cards.md). It then binds a new
+metadata while the old placement runs. At the scheduler boundary it checks that active
+and promised pages fit each target class. If not, it refuses the change without allocating
+a replacement pool. During the drain it packs a second page-number map by class, including
+the checkpoint references and reservations, without changing the live one. The engine
+finishes the queued work under [ADR-0077](0077-one-thread-uses-the-cards.md). It then binds a new
 context on the selected cards. No GPU copy starts beside inference: a swap or a draft commit
 could invalidate its source, and a background copy would compete with the running requests.
 

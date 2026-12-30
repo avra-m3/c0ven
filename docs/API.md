@@ -96,9 +96,9 @@ move reports `peak_device_bytes` by target address, `peak_extra_host_bytes` and 
 `peak_extra_pinned_bytes` from the allocation ledger. They exclude driver internals.
 `direct_bytes` counts direct copies between contexts, including on one device. `peer_bytes`
 is the subset written across verified peer links. `bounced_bytes` counts device copies
-staged through RAM. `drain_ms` covers the engine move; `elapsed_ms`
-runs from acceptance to the final reply, including planning. Neither measures a stream's gap
-between tokens.
+staged through RAM. `drain_ms` includes the scheduler's page map preparation (`page_map_ms`)
+and the engine move. `elapsed_ms` runs from acceptance to the final reply, including planning.
+None of these measures a stream's gap between tokens.
 
 The engine can refuse a change even when the new layout alone fits. It needs room for live
 pages, reservations and recovery. It keeps the image limit announced at startup so queued
