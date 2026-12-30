@@ -81,7 +81,10 @@ class Retirement {
   ~Retirement();
   Retirement(const Retirement &) = delete;
   Retirement &operator=(const Retirement &) = delete;
-  bool confirmed() const { return closed_ && !failed_ && !queue_stuck(); }
+  // A rejected change can fail before a context exists. Only a committed
+  // change must also prove the old context was closed.
+  bool failed() const { return failed_ || queue_stuck(); }
+  bool confirmed() const { return closed_ && !failed(); }
   static void note(ze_result_t status, bool context = false) noexcept;
 
  private:

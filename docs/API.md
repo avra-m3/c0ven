@@ -46,7 +46,9 @@ A `202` reply means accepted. Poll `GET /admin/gpus` for the same `id` and `pid`
 `committed` result listing the card in `released` lets another workload take it.** A different
 ID, a timeout or a process exit does not confirm release. If driver cleanup fails after the
 layout changes, the reply says `committed` with an `error` and an empty `released` list.
-Keep those cards unavailable to other workloads. Inference can continue, but the engine
+If an attempted move fails and freeing the proposed layout also fails, the reply says
+`failed` with a cleanup warning. The previous layout stays active. In either case, keep
+the affected cards unavailable to other workloads. Inference can continue, but the engine
 refuses further moves until it restarts.
 
 To return a card after a confirmed release, include it in the next target. An optional

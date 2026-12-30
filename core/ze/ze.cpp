@@ -59,7 +59,6 @@ void mark_stuck() { stuck = true; }
 
 void check(ze_result_t r, const char *what) {
   if (r == ZE_RESULT_SUCCESS) return;
-  Retirement::note(r);
   if (r == ZE_RESULT_ERROR_DEVICE_LOST) stuck = true;
   throw std::runtime_error(std::string(what) + " returned " + hex_result(r));
 }
@@ -373,7 +372,10 @@ void *Runtime::alloc_host(size_t bytes, size_t align) {
 
 void Runtime::free(void *p) {
   auto it = allocs_.find(p);
-  if (it == allocs_.end()) throw std::runtime_error("free of memory the runtime did not allocate");
+  if (it == allocs_.end()) {
+    Retirement::note(ZE_RESULT_ERROR_INVALID_ARGUMENT);
+    throw std::runtime_error("free of memory the runtime did not allocate");
+  }
   if (it->second.first < -1) {
     allocs_.erase(it);  // a view; the backing is released as a unit at sleep or close
     return;
@@ -384,7 +386,13 @@ void Runtime::free(void *p) {
   else
     device_bytes_[it->second.first] -= it->second.second;
   allocs_.erase(it);
-  ZE_CHECK(zeMemFree(ctx_, p));
+  // Distinguish a failed release (which a destructor may catch) from an
+  // ordinary failed operation whose target was successfully discarded.
+  const auto status = zeMemFree(ctx_, p);
+  if (status != ZE_RESULT_SUCCESS) {
+    Retirement::note(status);
+    check(status, "zeMemFree");
+  }
 }
 
 void Runtime::free_card(uint32_t card) {

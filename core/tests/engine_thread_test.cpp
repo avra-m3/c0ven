@@ -148,12 +148,13 @@ void test_fixed_work_trace() {
 void test_live_placement() {
   static std::vector<StepIn> history;
   static uint32_t opened, active, pinned, restored;
-  static bool fail;
+  static bool fail, partial_release;
   struct Moving final : FakeModel {
     Options opts;
     Moving(const Options &o, uint32_t cards) : FakeModel(o, cards), opts(o) { ++active; }
     ~Moving() override {
       --active;
+      if (partial_release) ze::Retirement::note(ZE_RESULT_ERROR_HANDLE_OBJECT_IN_USE);
       ze::Retirement::note(ZE_RESULT_SUCCESS, true);
     }
     std::vector<std::vector<Candidate>> step(const StepIn *rows, uint32_t n, bool w, StepInput input) override {
@@ -177,7 +178,7 @@ void test_live_placement() {
       EXPECT(move.tables[0].size() == 3 && move.tables[1].empty(), "live page counts");
       EXPECT(move.tables[0][0] == (move.target.cards == 2 ? 2u : 0u), "old page order survived");
       auto next = std::make_unique<Moving>(move.options(opts), move.target.cards);
-      if (fail) throw std::runtime_error("transfer failed");
+      if (fail) ze::check(ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY, "simulated transfer");
       // The transfer succeeded but a retiring list could not be destroyed.
       if (move.target.cards == 1) ze::Retirement::note(ZE_RESULT_ERROR_HANDLE_OBJECT_IN_USE);
       next->layout = move.target.cards;
@@ -264,6 +265,24 @@ void test_live_placement() {
   EXPECT(engine_restore(e, 1, 0) == ENGINE_OK && restored == 1, "lost checkpoint");
   engine_close(e);
   EXPECT(!active && opened == 1 && !pinned, "reopened the model or leaked memory");
+
+  // Even a failed attempt can leave driver objects on a proposed card. The
+  // original model still works; a subsequent success cannot vouch for these handles.
+  history.clear();
+  EXPECT(open_engine(&c, &info, &e, opener) == ENGINE_OK, "open: %s", engine_last_error(nullptr));
+  admit(e, 0, {1, 2, 3}, 2);
+  submit(e, 0, 3);
+  fail = partial_release = true;
+  EXPECT(engine_reshard(e, &t, &info) == ENGINE_ERROR && std::strstr(engine_last_error(e), "unconfirmed"),
+         "failed transfer hid incomplete cleanup of its target");
+  fail = partial_release = false;
+  EXPECT(engine_reshard(e, &t, &info) == ENGINE_ERROR && std::strstr(engine_last_error(e), "unconfirmed"),
+         "another move after incomplete rollback cleanup");
+  for (uint32_t i = 1; i < 4; ++i) submit(e, 0);
+  EXPECT(engine_checkpoint(e, 0, 0) == ENGINE_OK && history.size() == 4, "old placement stopped serving");
+  EXPECT(history[3].pos == 3 && history[3].token == 7, "lost the pending decode token");
+  engine_close(e);
+  EXPECT(!active && opened == 2 && !pinned, "rollback leaked state");
 }
 
 // Admit hands the reset to the engine thread, which does it, then the images, before the slot's first step.
