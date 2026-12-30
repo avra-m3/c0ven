@@ -41,7 +41,8 @@ void Runtime::load_prompt(Card &card, const Vision &contract) {
   // Region A: the mix (n, nb, a), the experts (xg, hg, yg), or the PLE module (pk, N).
   {
     uint64_t mix = align256(T * shape_.hc_dim() * 2) * 2;
-    uint64_t moe = align256(T * shape_.used * shape_.embd * 2) * 2 + align256(T * shape_.used * card.ff * 2);
+    const auto ff = std::max(card.ff, shape_.ff - card.ff);
+    uint64_t moe = align256(T * shape_.used * shape_.embd * 2) * 2 + align256(T * shape_.used * ff * 2);
     uint64_t ple = align256(T * shape_.hc_dim() * 4) * 2;
     P.reg_bytes[0] = std::max({mix, moe, ple});
     uint8_t *r = P.reg[0] = ncards_ == 1

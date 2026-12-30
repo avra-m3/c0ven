@@ -220,6 +220,10 @@ def rank_widths(
         kh = split_width(keys, key_tile, a, b) if keys else 0
         head = vocab if g == groups[-1] else 0
         rows = split_width(head, 256, a, b) if head and head % 256 == 0 and head >= 512 else head // 2
+        # Recurrent states synchronize at every layer. Prefer to use spare
+        # memory for expert weights and the final output before skewing them.
+        if keys and keys % (2 * key_tile) == 0 and (2 * ff != hidden or 2 * rows != head):
+            kh = keys // 2
         ranks[i] = Rank("", vram[i], ff, kh, rows)
         ranks[j] = Rank("", vram[j], hidden - ff, keys - kh, head - rows)
         asymmetric |= (2 * ff, 2 * kh, 2 * rows) != (hidden, keys, head)

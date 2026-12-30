@@ -488,10 +488,15 @@ def model_memory(
         sizes = [working_bytes(o, pool, grp) for grp in by_card]
         if ranks:
             rows = min(PROMPT_CHUNK if o.prompt_chunk is None else o.prompt_chunk, o.context // 64 * 64)
-            # Upper bound on additional prompt scratch for the larger recurrent and expert slices.
+            # Each rank uses its own shared expert but needs room for the wider of
+            # its cached and staged products. A single card already holds both.
             for d, rank in enumerate(ranks):
+                if not rank.ff:
+                    continue
+                extra_ff = rank.ff - hidden // 2
                 sizes[d] += rows * (
-                    max(0, rank.ff - hidden // 2) * (2 * used + 10)
+                    abs(extra_ff) * 2 * used
+                    + max(0, extra_ff) * 10
                     + max(0, rank.keys - keys_total // 2) * _int(table, f"{arch}.ssm.state_size") * 64
                 ) + 16 * 4 * max(0, rank.vocab - table.vocab // 2)
         return tuple(sizes)
@@ -555,9 +560,14 @@ def model_memory(
         card_working=tuple(fixed[grp.g] for grp in by_card),
         card_working_of=card_working_of if grouped else None,
         card_reserve_of=card_reserve_of if grouped else None,
+        # Prompt staging uses the opposite slice on unequal pairs (stage_rank in expert_budget.h).
         card_staging_per_uncached=tuple(
             STAGED_LAYERS
-            * (max(row[g.devs.index(d)] for row in rank_slots[g.l0 : g.l1]) if ranks else max(slots[g.l0 : g.l1]))
+            * (
+                max(row[g.w - 1 - g.devs.index(d)] for row in rank_slots[g.l0 : g.l1])
+                if ranks
+                else max(slots[g.l0 : g.l1])
+            )
             for d, g in enumerate(by_card)
         ),
         page_classes=page_classes_of(groups) if grouped else 0,

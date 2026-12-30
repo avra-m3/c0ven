@@ -3,6 +3,13 @@
 #include "test_util.h"
 
 int main() {
+  using engine::qwen_family::stage_rank;
+  EXPECT(stage_rank(1, 0, 640, 640) == 0, "single rank");
+  for (uint32_t r : {0u, 1u}) {
+    EXPECT(stage_rank(2, r, 320, 640) == r, "equal slices");
+    for (uint32_t n : {256u, 384u})
+      EXPECT(stage_rank(2, r, n, 640) == 1 - r, "unequal staged slice");
+  }
   const engine::qwen_family::ExpertBudget sizing{256, 128ull << 20, 2301952};
   const uint64_t staging = 2 * 256 * sizing.stage_per_expert + QUANT_FILE_PAD;
   for (uint64_t budget : {uint64_t(512) << 20, staging - 1}) {

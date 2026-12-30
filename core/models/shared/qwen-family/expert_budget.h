@@ -11,6 +11,12 @@
 
 namespace engine::qwen_family {
 
+// Both ranks need the same sum. Give the wider resident slice the smaller
+// staged slice so that the work skews in opposite directions within the block.
+inline uint32_t stage_rank(uint32_t width, uint32_t rank, uint32_t rows, uint32_t total) {
+  return width == 2 && rows * 2 != total ? 1 - rank : rank;
+}
+
 // Vision and prompt experts run at different times. Both need two slots; only
 // the expert kernels can read through the file-format tail.
 inline uint64_t staging_bytes(uint64_t experts, uint64_t vision) {

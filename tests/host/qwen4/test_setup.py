@@ -104,7 +104,7 @@ def test_replan_uses_the_open_table_and_preserves_indivisible_blocks(monkeypatch
     config, plan = setup.open_config(None, opts)
     a, b = plan.ranks
     assert a.ff == b.ff == 256  # One down-projection block each.
-    assert a.keys > b.keys
+    assert a.keys == b.keys == 8
     assert a.vocab > b.vocab
     assert config.replan
 
