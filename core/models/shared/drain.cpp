@@ -1,11 +1,44 @@
 #include "models/shared/drain.h"
 #include "models/shared/fixed_cache.h"
 
+#include <sys/mman.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
 
 namespace engine::shared {
+namespace {
+
+// Freed expert-sized allocations can leave gigabytes resident in the process heap.
+// Give recovery images their own mappings; pool only sub-page records on the heap.
+size_t image_bytes(size_t bytes) {
+  const size_t page = getpagesize();
+  if (bytes < page) return bytes;
+  if (bytes > SIZE_MAX - (page - 1)) throw std::bad_alloc();
+  return vm_cdiv(bytes, page) * page;
+}
+
+}  // namespace
+
+void Drain::Release::operator()(uint8_t *p) const {
+  if (bytes) munmap(p, bytes);
+  else delete[] p;
+}
+
+Drain::Image Drain::allocate(size_t bytes) {
+  const size_t n = image_bytes(bytes);
+  host(n);
+  if (n < size_t(getpagesize())) {
+    if (auto *p = new (std::nothrow) uint8_t[n]) return Image(p, Release{0});
+  } else {
+    void *p = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p != MAP_FAILED) return Image(static_cast<uint8_t *>(p), Release{n});
+  }
+  used_ -= n;
+  throw std::bad_alloc();
+}
 
 Recycle recycle(std::span<const uint8_t> reserved, uint32_t wanted, uint32_t huge) {
   huge = std::min(huge, wanted);
@@ -42,8 +75,7 @@ void Drain::protect(uint32_t writer, uint8_t *address, size_t bytes) {
     // last overlapping output must have retired before this address is safe.
     behind_[std::min(s.bank, writer)].push_back(&s);
     if (!s.moved || s.keep) {
-      host(s.bytes);
-      s.image = std::make_unique_for_overwrite<uint8_t[]>(s.bytes);
+      s.image = allocate(s.bytes);
       std::memcpy(s.image.get(), s.base, s.bytes);
     }
     // If this input was retired before its first overwrite, all writers
@@ -72,7 +104,7 @@ uint8_t *Drain::recover(uint8_t *address) const {
 void Drain::discard(Slot &s) {
   if (!s.image) return;
   s.image.reset();
-  used_ -= s.bytes;
+  used_ -= image_bytes(s.bytes);
 }
 
 void Drain::write_back(Slot &s) {
@@ -189,8 +221,7 @@ void Drain::device(ze::Runtime &rt, uint32_t card, size_t bytes) {
 
 void Drain::image(Frame &f) {
   if (!f.bytes || f.data) return;
-  host(f.bytes);
-  f.data = std::make_unique_for_overwrite<uint8_t[]>(f.bytes);
+  f.data = allocate(f.bytes);
   // Only logical images belong in the address index. A boundary can overlap several.
   if (!f.boundary)
     transfer.parked_.emplace(reinterpret_cast<uintptr_t>(f.base), std::span(f.data.get(), f.bytes));
@@ -200,7 +231,7 @@ void Drain::discard(Frame &f) {
   if (!f.data) return;
   if (!f.boundary) transfer.parked_.erase(reinterpret_cast<uintptr_t>(f.base));
   f.data.reset();
-  used_ -= f.bytes;
+  used_ -= image_bytes(f.bytes);
 }
 
 void Drain::park(Frame &f) {
@@ -239,13 +270,13 @@ void Drain::reserve_undo(uint64_t credit) {
     for (auto *f : banks_[it->id]) {
       if (!f->owed) continue;
       cards[f->rt->cards()[f->parts[0].dev].pci].waiting.push_back(f);
-      pending += f->bytes;
+      pending += image_bytes(f->bytes);
     }
     for (auto *s : inputs_[it->id])
-      if (s->owed) pending += s->bytes;
+      if (s->owed) pending += image_bytes(s->bytes);
     peak = std::max(peak, pending);
     for (auto *s : behind_[it->id])
-      if (s->owed) pending -= s->bytes;
+      if (s->owed) pending -= image_bytes(s->bytes);
     for (const auto &[pci, bytes] : backing_[it->id]) cards[pci].free += bytes;
     // A previously released bank can cover this frame even if its new owner changed.
     for (auto &[pci, c] : cards) {
@@ -253,7 +284,7 @@ void Drain::reserve_undo(uint64_t credit) {
         auto *f = c.waiting.front();
         c.waiting.pop_front();
         c.free -= f->backing;
-        pending -= f->bytes;
+        pending -= image_bytes(f->bytes);
         schedule[it->id].push_back(f);
       }
     }
@@ -269,9 +300,9 @@ void Drain::moved(uint32_t id, std::function<void()> inverse, std::function<void
   if (history_.back().inverse) {
     uint64_t credit = 0;
     for (auto *f : banks_[id])
-      if ((f->owed = f->retired != 0)) credit += f->bytes;
+      if ((f->owed = f->retired != 0)) credit += image_bytes(f->bytes);
     for (auto *s : inputs_[id])
-      if ((s->owed = s->dirty && !s->keep)) credit += s->bytes;
+      if ((s->owed = s->dirty && !s->keep)) credit += image_bytes(s->bytes);
     reserve_undo(credit);
     for (auto *f : banks_[id]) discard(*f);
     for (auto *s : inputs_[id]) {
@@ -331,8 +362,7 @@ void Drain::reverse() {
     for (auto *s : inputs_[u.id]) {
       if (!s->dirty || s->image) continue;
       if (!s->direct) {
-        host(s->bytes);
-        s->image = std::make_unique_for_overwrite<uint8_t[]>(s->bytes);
+        s->image = allocate(s->bytes);
         s->rebuild = true;
       }
       restore = true;

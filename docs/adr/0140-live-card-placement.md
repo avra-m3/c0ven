@@ -47,6 +47,8 @@ first frees scratch and invalidates every list that refers to it, including list
 other cards. It preserves displaced state in RAM until a completed replacement bank can
 reconstruct it.
 Before discarding a recovery image it budgets the inverse move in reverse bank order.
+Recovery images at least a page long use private mappings. The drain budgets whole
+pages and unmaps them rather than leaving the spill in the process heap.
 Whole pieces of the expert arena can pass to the new layout. A write to a borrowed piece
 first protects any unread source slot it overlaps. Ownership passes only at commit.
 

@@ -5,6 +5,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
@@ -73,11 +74,17 @@ class Drain final : public ze::Runtime::Budget {
   size_t peak() const { return peak_; }
 
  private:
+  struct Release {
+    size_t bytes;
+    void operator()(uint8_t *p) const;
+  };
+  using Image = std::unique_ptr<uint8_t[], Release>;
+  Image allocate(size_t bytes);
   struct Slot {
     uint32_t bank;
     uint8_t *base;
     size_t bytes;
-    std::unique_ptr<uint8_t[]> image;
+    Image image;
     bool moved = false, keep = false, dirty = false, rebuild = false;
     bool direct = false, owed = false;
   };
@@ -95,7 +102,7 @@ class Drain final : public ze::Runtime::Budget {
     uint8_t *base;
     uint64_t bytes, backing;  // logical bytes to recover and physical bytes returned to the card
     size_t retired = 0;
-    std::unique_ptr<uint8_t[]> data;
+    Image data;
     bool owed = false, boundary = false;
   };
   struct Card {
