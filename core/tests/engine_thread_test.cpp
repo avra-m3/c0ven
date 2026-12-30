@@ -22,6 +22,7 @@
 #include "api/open_engine.h"
 #include "cpu/features.h"
 #include "engine_api.h"
+#include "ze/ze.h"
 
 #define EXPECT(cond, ...)                                       \
   do {                                                          \
@@ -151,7 +152,10 @@ void test_live_placement() {
   struct Moving final : FakeModel {
     Options opts;
     Moving(const Options &o, uint32_t cards) : FakeModel(o, cards), opts(o) { ++active; }
-    ~Moving() override { --active; }
+    ~Moving() override {
+      --active;
+      ze::Retirement::note(ZE_RESULT_SUCCESS, true);
+    }
     std::vector<std::vector<Candidate>> step(const StepIn *rows, uint32_t n, bool w, StepInput input) override {
       history.insert(history.end(), rows, rows + n);
       return FakeModel::step(rows, n, w, input);
@@ -174,6 +178,8 @@ void test_live_placement() {
       EXPECT(move.tables[0][0] == (move.target.cards == 2 ? 2u : 0u), "old page order survived");
       auto next = std::make_unique<Moving>(move.options(opts), move.target.cards);
       if (fail) throw std::runtime_error("transfer failed");
+      // The transfer succeeded but a retiring list could not be destroyed.
+      if (move.target.cards == 1) ze::Retirement::note(ZE_RESULT_ERROR_HANDLE_OBJECT_IN_USE);
       next->layout = move.target.cards;
       next->alloc_checkpoints(move.checkpoints.size(), state_bytes, move.converted);
       for (size_t i = 0; i < move.checkpoints.size(); ++i)
@@ -211,6 +217,7 @@ void test_live_placement() {
   ids[2] = 4;
   EXPECT(engine_reshard(e, &t, &info) == ENGINE_OK, "pair: %s", engine_last_error(e));
   EXPECT(info.cards == 2 && info.checkpoint_layout == 2 && active == 1 && pinned == 2, "pair ownership");
+  EXPECT(info.release_confirmed, "context release unconfirmed");
   EXPECT(engine_checkpoint(e, 0, 0) == ENGINE_OK, "save");
   submit(e, 0);
   t.cards = t.classes = 1;
@@ -226,6 +233,14 @@ void test_live_placement() {
   submit(e, 0);
   EXPECT(engine_reshard(e, &t, &info) == ENGINE_OK, "single: %s", engine_last_error(e));
   EXPECT(info.cards == 1 && !info.device_bytes[1] && active == 1 && pinned == 2, "release was premature");
+  EXPECT(!info.release_confirmed, "context close hid a teardown error");
+  t.cards = t.classes = 2;
+  ids[0] = 2;
+  ids[1] = 3;
+  ids[2] = 4;
+  ids[3] = ids[4] = ENGINE_NO_PAGE;
+  EXPECT(engine_reshard(e, &t, &info) == ENGINE_ERROR && std::strstr(engine_last_error(e), "unconfirmed"),
+         "accepted another move with unknown device ownership");
   for (uint32_t i = 3; i < 7; ++i) submit(e, 0);
   EXPECT(engine_checkpoint(e, 0, 1) == ENGINE_OK, "drain");
   engine_event events[64]{};

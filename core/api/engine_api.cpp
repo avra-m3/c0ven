@@ -235,6 +235,7 @@ struct engine_ctx {
   bool stop = false;
   bool asleep = false;
   bool audit_picks = false;  // ENGINE_AUDIT_PICKS=1 at open: log sampled candidate scores (diagnostic only)
+  bool release_unconfirmed = false;  // a later successful move cannot account for older handles
   uint64_t checkpoint_bytes = 0;
   uint8_t *bounce = nullptr;  // pinned: a group of pages on their way to or from a file (engine_save_pages)
   uint64_t bounce_bytes = 0;
@@ -2116,6 +2117,10 @@ engine_status engine_reshard(engine_ctx *e, const engine_target *target, engine_
   std::unique_lock<std::mutex> lk(e->mu);
   const auto &t = *target;
   if (e->sleeping()) return ENGINE_ERROR;
+  if (e->release_unconfirmed) {
+    e->error = "old GPU release unconfirmed; restart the engine before changing cards";
+    return ENGINE_ERROR;
+  }
   try {
     if (!t.ranks || !t.cards || t.cards > ENGINE_MAX_CARDS || !t.page_map || t.old_pages != e->info.kv_pages ||
         !t.pages || t.pages > UINT32_MAX / KV_PAGE_CELLS || !t.classes || t.classes > 2 || t.pages % t.classes ||
@@ -2165,8 +2170,8 @@ engine_status engine_reshard(engine_ctx *e, const engine_target *target, engine_
       move.tables.emplace_back(tables[s].begin(), tables[s].begin() + n);
     }
 
-    // Keep queues, token histories, sampled-but-not-fed tokens, draft proposals and timers.
-    // The model prepares the new tables and checkpoints before surrendering any ownership.
+    // Scratch can retire during replacement and the source readers retire at commit.
+    engine::ze::Retirement retirement;
     std::unique_ptr<engine::Model> next;
     try {
       next = e->model->replace(move);
@@ -2199,7 +2204,6 @@ engine_status engine_reshard(engine_ctx *e, const engine_target *target, engine_
       e->checkpoints[i].bytes = e->checkpoint_bytes;
     }
     // Publication is irreversible. A cleanup error cannot turn into a false rollback report.
-    engine::ze::Retirement retirement;
     bool clean = true;
     try {
       old->free_checkpoints(retired);
@@ -2234,7 +2238,8 @@ engine_status engine_reshard(engine_ctx *e, const engine_target *target, engine_
     e->stats.experts_cached = e->model->experts_cached();
     e->stats.experts_floor = e->model->experts_floor();
     *info = e->info;
-    info->release_confirmed = clean && retirement.confirmed();
+    e->release_unconfirmed = !clean || !retirement.confirmed();
+    info->release_confirmed = !e->release_unconfirmed;
     return ENGINE_OK;
   } catch (const std::invalid_argument &ex) {
     e->error = ex.what();

@@ -505,7 +505,7 @@ ENGINE_API engine_status engine_sleep(engine_ctx *e);
  * events, logical sequence state and checkpoints. Serialize with other control calls and close.
  * ENGINE_OK publishes info; only info->release_confirmed confirms release of omitted cards.
  * A recoverable error retains the old layout. If teardown fails after publication, the new layout
- * is active but the caller must not reuse omitted devices.
+ * is active but the caller must not reuse omitted devices. Further changes are refused on this engine.
  * Never physically disconnect a card while this call is running. */
 ENGINE_API engine_status engine_reshard(engine_ctx *e, const engine_target *target, engine_info *info);
 
