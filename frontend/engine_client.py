@@ -77,7 +77,7 @@ class EngineClient:
         self._sleeping = False
         self._placing = False
         self._control: asyncio.Queue[protocol.Event] = asyncio.Queue()
-        """The lines about the engine, not a request: INFO, READY, ASLEEP, and ERR - or the child's exit."""
+        """The lines about the engine, not a request: INFO, READY, ASLEEP, PLACEMENT, and ERR - or the child's exit."""
         self._stats: asyncio.Queue[protocol.StatsReport] = asyncio.Queue()
         self._stats_lock = asyncio.Lock()
         """One STATS question at a time, so each answer is its own."""
@@ -303,8 +303,13 @@ class EngineClient:
                 except protocol.ProtocolError:
                     log.exception("bad line from the engine")
                     continue
+                # Tokens, progress and request errors do not need to inspect the control protocol.
                 rid = getattr(event, "rid", None)
-                if isinstance(event, protocol.Error) and rid is None:
+                if rid is not None:
+                    if (q := self._queues.get(rid)) is not None:
+                        q.put_nowait(event)
+                    continue
+                if isinstance(event, protocol.Error):
                     log.error("the engine failed: %s", event.message)
                     self._control.put_nowait(event)
                     try:
@@ -317,10 +322,8 @@ class EngineClient:
                     break
                 if isinstance(event, protocol.StatsReport):
                     self._stats.put_nowait(event)
-                elif isinstance(event, (protocol.Info, protocol.Ready, protocol.Asleep, protocol.Placement)):
+                else:
                     self._control.put_nowait(event)
-                elif isinstance(rid, int) and (q := self._queues.get(rid)) is not None:
-                    q.put_nowait(event)
         finally:
             code = await process.wait()
             log.log(logging.WARNING if code else logging.INFO, "the engine exited with %s", code)

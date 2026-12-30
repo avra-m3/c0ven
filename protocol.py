@@ -530,28 +530,20 @@ def parse_event(line: str) -> Event:
     if not parts:
         raise ProtocolError("empty line")
     match parts:
+        case ["T", rid, ids]:
+            return Tokens(_int(rid, "rid"), _ids(ids))
+        case ["PP", rid, reached, prompt, ms]:
+            return Progress(_int(rid, "rid"), _int(reached, "reached"), _int(prompt, "prompt"), _float(ms, "ms"))
         case ["INFO", *pairs]:
             return Info(_pairs(pairs, "INFO"))
         case ["STATS", *pairs]:
             return StatsReport(_pairs(pairs, "STATS"))
         case ["READY", max_context, slots]:
             return Ready(_int(max_context, "max_context"), _int(slots, "slots"))
-        case ["PLACEMENT", phase, *_] if phase in ("draining", "committed", "failed"):
-            try:
-                payload = json.loads(line.split(None, 2)[2])
-                if isinstance(payload, dict):
-                    return Placement(phase, cast(dict[str, object], payload))
-            except ValueError, IndexError:
-                pass
-            raise ProtocolError("invalid placement reply")
         case ["ASLEEP", ms]:
             return Asleep(_float(ms, "ms"))
         case ["RESUME", rid, reused]:
             return Resume(_int(rid, "rid"), _int(reused, "reused"))
-        case ["PP", rid, reached, prompt, ms]:
-            return Progress(_int(rid, "rid"), _int(reached, "reached"), _int(prompt, "prompt"), _float(ms, "ms"))
-        case ["T", rid, ids]:
-            return Tokens(_int(rid, "rid"), _ids(ids))
         case ["DONE", rid, generated, prompt, prompt_ms, decode_ms, finish, *rest]:
             try:
                 why = Finish(finish)
@@ -574,6 +566,14 @@ def parse_event(line: str) -> Event:
             )
         case ["ERR", rid, *words]:
             return Error(None if rid == "-" else _int(rid, "rid"), " ".join(words))
+        case ["PLACEMENT", phase, *_] if phase in ("draining", "committed", "failed"):
+            try:
+                payload = json.loads(line.split(None, 2)[2])
+                if isinstance(payload, dict):
+                    return Placement(phase, cast(dict[str, object], payload))
+            except ValueError, IndexError:
+                pass
+            raise ProtocolError("invalid placement reply")
         case _:
             raise ProtocolError(f"unknown event: {line[:60]!r}")
 
