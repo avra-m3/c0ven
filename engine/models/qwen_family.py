@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from functools import lru_cache
@@ -49,38 +48,68 @@ def family(architecture: str, embedding_length: object) -> str:
     return architecture
 
 
-_RULES: list[tuple[re.Pattern[str], SplitKind]] = [
-    (re.compile(p), k)
-    for p, k in [
-        (r"blk\.\d+\.ffn_(gate|up)_exps\.weight", SplitKind.EXPERT_ROWS),
-        (r"blk\.\d+\.ffn_down_exps\.weight", SplitKind.EXPERT_COLUMNS),
-        (r"blk\.\d+\.ffn_gate_inp(_shexp)?\.weight", SplitKind.WHOLE),
-        (r"blk\.\d+\.ffn_(gate|up)_shexp\.weight", SplitKind.ROWS),
-        (r"blk\.\d+\.ffn_down_shexp\.weight", SplitKind.COLUMNS),
-        (r"blk\.\d+\.(attn_output|ssm_out)\.weight", SplitKind.COLUMNS),
-        (r"blk\.\d+\.(attn_q|attn_k|attn_v|attn_gate|attn_qkv)\.weight", SplitKind.ROWS),
-        (r"blk\.\d+\.(attn_q_norm|attn_k_norm|ssm_norm)\.weight", SplitKind.WHOLE),
-        (r"blk\.\d+\.ssm_(a|dt\.bias|alpha\.weight|beta\.weight|conv1d\.weight)", SplitKind.ROWS),
-        (r"blk\.\d+\.indexer\..*", SplitKind.WHOLE),
-        (r"blk\.\d+\.hc_(attn|ffn)_norm\.weight", SplitKind.WHOLE),
-        (r"blk\.\d+\.hc_(attn|ffn)_(down|up|inject)\.weight", SplitKind.ROWS),
-        (r"blk\.\d+\.ple_norm_.*", SplitKind.WHOLE),
-        (r"blk\.\d+\.ple_(conv1d|key|value)\.weight", SplitKind.ROWS),
-        (r"token_embd\.weight", SplitKind.COLUMNS),
-        (r"output\.weight", SplitKind.ROWS),
-        (r"output_hc_norm\.weight", SplitKind.WHOLE),
-        (r"output_hc_(down|up)\.weight", SplitKind.ROWS),
-        (r"per_layer_token_embd\.weight", SplitKind.FILE),
-    ]
-]
+_GLOBAL_SPLITS = {
+    "token_embd.weight": SplitKind.COLUMNS,
+    "output.weight": SplitKind.ROWS,
+    "output_hc_norm.weight": SplitKind.WHOLE,
+    "output_hc_down.weight": SplitKind.ROWS,
+    "output_hc_up.weight": SplitKind.ROWS,
+    "per_layer_token_embd.weight": SplitKind.FILE,
+}
+
+_BLOCK_SPLITS = {
+    "ffn_gate_exps.weight": SplitKind.EXPERT_ROWS,
+    "ffn_up_exps.weight": SplitKind.EXPERT_ROWS,
+    "ffn_down_exps.weight": SplitKind.EXPERT_COLUMNS,
+    "ffn_gate_inp.weight": SplitKind.WHOLE,
+    "ffn_gate_inp_shexp.weight": SplitKind.WHOLE,
+    "ffn_gate_shexp.weight": SplitKind.ROWS,
+    "ffn_up_shexp.weight": SplitKind.ROWS,
+    "ffn_down_shexp.weight": SplitKind.COLUMNS,
+    "attn_output.weight": SplitKind.COLUMNS,
+    "attn_q.weight": SplitKind.ROWS,
+    "attn_k.weight": SplitKind.ROWS,
+    "attn_v.weight": SplitKind.ROWS,
+    "attn_gate.weight": SplitKind.ROWS,
+    "attn_qkv.weight": SplitKind.ROWS,
+    "attn_q_norm.weight": SplitKind.WHOLE,
+    "attn_k_norm.weight": SplitKind.WHOLE,
+    "ssm_out.weight": SplitKind.COLUMNS,
+    "ssm_norm.weight": SplitKind.WHOLE,
+    "ssm_a": SplitKind.ROWS,
+    "ssm_dt.bias": SplitKind.ROWS,
+    "ssm_alpha.weight": SplitKind.ROWS,
+    "ssm_beta.weight": SplitKind.ROWS,
+    "ssm_conv1d.weight": SplitKind.ROWS,
+    "hc_attn_norm.weight": SplitKind.WHOLE,
+    "hc_ffn_norm.weight": SplitKind.WHOLE,
+    "hc_attn_down.weight": SplitKind.ROWS,
+    "hc_attn_up.weight": SplitKind.ROWS,
+    "hc_attn_inject.weight": SplitKind.ROWS,
+    "hc_ffn_down.weight": SplitKind.ROWS,
+    "hc_ffn_up.weight": SplitKind.ROWS,
+    "hc_ffn_inject.weight": SplitKind.ROWS,
+    "ple_conv1d.weight": SplitKind.ROWS,
+    "ple_key.weight": SplitKind.ROWS,
+    "ple_value.weight": SplitKind.ROWS,
+}
 
 
 def backbone_split(name: str) -> SplitKind:
     """Placement for the Qwen models' shared, unpacked tensors. Raise KeyError for an unknown GGUF name."""
-    for pattern, kind in _RULES:
-        if pattern.fullmatch(name):
-            return kind
-    raise KeyError(f"no split rule for {name}")
+    # A placement visits the entire tensor table. Do one lookup per layer suffix rather
+    # than matching the block number over and over for unrelated projections.
+    parts = name.split(".", 2)
+    if len(parts) == 3 and parts[0] == "blk" and parts[1].isdecimal():
+        suffix = parts[2]
+        kind = _BLOCK_SPLITS.get(suffix)
+        if kind is None and suffix.startswith(("indexer.", "ple_norm_")) and "\n" not in suffix:
+            return SplitKind.WHOLE
+    else:
+        kind = _GLOBAL_SPLITS.get(name)
+    if kind is None:
+        raise KeyError(f"no split rule for {name}")
+    return kind
 
 
 def bytes_per_card(t: FileTensor, cards: int, split: Callable[[str], SplitKind]) -> int:
@@ -519,7 +548,7 @@ def memory_sizer(
                     continue
                 if width0 and 2 * width0 != total:
                     left, right = g.devs
-                    whole = bytes_per_card(t, 1, split_of)
+                    whole = _uploaded(t, 1, split_of(t.name))
                     adjusted[left] += whole * width0 // total - whole // 2
                     adjusted[right] += whole * (total - width0) // total - whole // 2
 
