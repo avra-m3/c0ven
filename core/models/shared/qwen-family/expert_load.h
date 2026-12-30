@@ -61,12 +61,14 @@ struct HostLayer : ExpertMap {
   std::array<DiskSpan, 3> spans(uint32_t expert) const;
   shared::ExpertTier tier(uint32_t expert) const;
   ExpertWeights view(const uint8_t *p) const;
+  ExpertWeights view(const DiskBacking::Lease &lease) const;
+  ExpertWeights miss(uint32_t expert) const;
   // Bind both rank layouts before placement. Returns rank zero for single-layout callers.
   ExpertCache cache_layout(uint32_t width, uint32_t cut = 0);
   void stage(uint8_t *dst, uint32_t rank, const ExpertWeights &expert) const;
 };
 
-// One layer's CPU jobs borrow a lease per distinct cold expert until compute_many returns.
+// Prompt staging borrows one expert at a time.
 class ExpertLeases {
  public:
   explicit ExpertLeases(shared::ExpertResidency *store) : leases_(store ? &store->backing() : nullptr) {}
@@ -77,10 +79,35 @@ class ExpertLeases {
   shared::MissLeases leases_;
 };
 
+class ExpertJobs {
+ public:
+  explicit ExpertJobs(shared::ExpertResidency *store) : leases_(store ? &store->backing() : nullptr) {}
+
+  // Expert IDs are local to one layer. The jobs and their disk views last until the next gather.
+  const std::vector<CpuExperts::Job> &gather(const HostLayer &layer, auto route) {
+    jobs_.clear();
+    pending_.clear();
+    leases_.retire();
+    route([&](uint32_t id, uint32_t row, float weight) {
+      const auto w = layer.miss(id);
+      if (!w.gate) pending_.push_back({id, jobs_.size()});
+      jobs_.push_back({w, row, weight});
+    });
+    leases_.gather(pending_, [&](uint32_t id) { return layer.spans(id); },
+                   [&](size_t i, const auto &lease) { jobs_[i].expert = layer.view(lease); });
+    return jobs_;
+  }
+
+ private:
+  shared::MissLeases leases_;
+  std::vector<shared::MissLeases::Request> pending_;
+  std::vector<CpuExperts::Job> jobs_;
+};
+
 std::vector<std::unique_ptr<HostLayer>> bind_experts(const GgufModel &file, const shared::BankLayout &banks);
 std::unique_ptr<shared::ExpertResidency> disk_tier(const GgufModel &file, std::span<const uint32_t> host,
                                                   std::span<const std::unique_ptr<HostLayer>> layers, uint32_t cards,
-                                                  DirectReader::Handles files = {});
+                                                  unsigned threads, DirectReader::Handles files = {});
 
 struct ExpertPlacement {
   uint32_t cached, host_cap, positions;  // slots now, arena slots, staging slots at the cache floor
