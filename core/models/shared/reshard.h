@@ -40,7 +40,8 @@ class Transfer {
   static constexpr size_t staging = 8u << 20;
   // Borrow an idle whole USM allocation for peer writes. Never export a remappable weight bank.
   void exchange(ze::List &owner, void *scratch);
-  // Copy rows into a distinct destination. Both pitches and width count bytes.
+  // Copy rows into a distinct destination. Pitches and width count bytes; the source
+  // must be resident through the final row, including the gaps inside the region.
   void copy(Region dst, Region src, size_t width, size_t rows = 1, size_t dst_pitch = 0, size_t src_pitch = 0);
   // Read [first,first+width) from each row of the concatenated stripes. Supports 1 or 2 sources.
   void stripes(Region dst, std::span<const Stripe> src, size_t first, size_t width, size_t rows);

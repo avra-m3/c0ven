@@ -81,7 +81,10 @@ void Transfer::copy(Region dst, Region src, size_t width, size_t n, size_t dp, s
   // A USM pointer from the retiring context is not an allocation of the destination context.
   for (size_t col = 0; col < width; col += staging) {
     const size_t w = std::min(staging, width - col);
-    const size_t batch = staging / w;
+    // For dense column cuts, read a whole run once instead of making the device
+    // walk narrow rows into host memory. Bound both the read amplification and the tile.
+    const bool gather = src.list && dst.list && src.list != dst.list && sp > w && sp <= 4 * w && sp <= staging / 2;
+    const size_t batch = staging / (gather ? sp : w);
     for (size_t i = 0; i < n; i += batch) {
       const size_t count = std::min(n - i, batch);
       auto *to = dst.data + i * dp + col, *from = src.data + i * sp + col;
@@ -99,7 +102,16 @@ void Transfer::copy(Region dst, Region src, size_t width, size_t n, size_t dp, s
         }
         bounced_ += count * w;
         if (buffer_.size() < count * w) buffer_.resize(staging);
-        rows(*src.list, buffer_.data(), from, count, w, w, sp);
+        if (gather) {
+          // The slice may start inside a row. Stop at the end of the last slice,
+          // and compact in increasing order: a wide slice can overlap its source.
+          const size_t extent = (count - 1) * sp + w;
+          rows(*src.list, buffer_.data(), from, 1, extent, extent, extent);
+          for (size_t j = 1; j < count; ++j)
+            std::memmove(buffer_.data() + j * w, buffer_.data() + j * sp, w);
+        } else {
+          rows(*src.list, buffer_.data(), from, count, w, w, sp);
+        }
         rows(*dst.list, to, buffer_.data(), count, w, dp, w);
       }
     }

@@ -117,6 +117,22 @@ uint8_t *mapped(ze::Runtime &rt, uint32_t card, size_t n) {
   return va;
 }
 
+void columns() {
+  ze::Runtime old(1, {}, {"A"}), next(1, {}, {"B"});
+  ze::List a(old, 0, ze::List::immediate), b(next, 0, ze::List::immediate);
+  constexpr size_t sp = 13, dp = 11, width = 9, n = Transfer::staging / sp + 7;
+  auto *in = mapped(old, 0, n * sp), *out = mapped(next, 0, n * dp);
+  for (size_t i = 0; i < n * sp; ++i) in[i] = uint8_t(i % 251);
+  std::memset(out, 0xcd, n * dp);
+  Transfer t;
+  t.copy({&b, out}, {&a, in + sp - width}, width, n, dp, sp);
+  for (size_t i = 0; i < n; ++i) {
+    EXPECT(!std::memcmp(out + i * dp, in + (i + 1) * sp - width, width), "wrong column at row %zu", i);
+    for (size_t j = width; j < dp; ++j) EXPECT(out[i * dp + j] == 0xcd, "overwrote another column");
+  }
+  EXPECT(t.bounced_bytes() == width * n && t.staged() == Transfer::staging, "wrong column accounting");
+}
+
 void repack() {
   ze::Runtime old(1, {}, {"A"}), next(1, {}, {"B", "A"});
   ze::List a(old, 0, ze::List::immediate), b(next, 0, ze::List::immediate), c(next, 1, ze::List::immediate);
@@ -352,6 +368,7 @@ void rollback(bool tight) {
 }  // namespace
 
 int main() {
+  columns();
   repack();
   links(true, true);
   links(false, true);
