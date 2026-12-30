@@ -453,6 +453,8 @@ def model_memory(
     if ranks:
         grouped = True
         by_card = group_of_card(groups, cards)
+        # Match stage_rank in expert_budget.h. A zero width uses the default split.
+        ranks = tuple(replace(r, stage_peer=bool(r.ff and 2 * r.ff != hidden)) for r in ranks)
         rank_slots = tuple(
             tuple(staged(i, g.w, ranks[d].ff) for d in g.devs) for g in groups for i in range(g.l0, g.l1)
         )
@@ -522,6 +524,14 @@ def model_memory(
                     out[d] += recurrent * ranks[d].keys // keys_total - recurrent // g.w
         return tuple(out)
 
+    def stage_slot(d: int, group: Group) -> int:
+        if not ranks:
+            return max(slots[group.l0 : group.l1])
+        idx = group.devs.index(d)
+        if ranks[d].stage_peer:
+            idx = 1 - idx
+        return max(row[idx] for row in rank_slots[group.l0 : group.l1])
+
     files = [t for t in table.tensors if split_of(t.name) is SplitKind.FILE]
     return ModelMemory(
         cards=cards,
@@ -563,16 +573,7 @@ def model_memory(
         card_working=tuple(fixed[grp.g] for grp in by_card),
         card_working_of=card_working_of if grouped else None,
         card_reserve_of=card_reserve_of if grouped else None,
-        # Prompt staging uses the opposite slice on unequal pairs (stage_rank in expert_budget.h).
-        card_staging_per_uncached=tuple(
-            STAGED_LAYERS
-            * (
-                max(row[g.w - 1 - g.devs.index(d)] for row in rank_slots[g.l0 : g.l1])
-                if ranks
-                else max(slots[g.l0 : g.l1])
-            )
-            for d, g in enumerate(by_card)
-        ),
+        card_staging_per_uncached=tuple(STAGED_LAYERS * stage_slot(d, g) for d, g in enumerate(by_card)),
         page_classes=page_classes_of(groups) if grouped else 0,
     )
 

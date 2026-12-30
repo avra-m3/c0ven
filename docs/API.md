@@ -74,6 +74,11 @@ fields. They count model layers, expert hidden channels, recurrent key groups, a
 and KV heads, and output rows. An absent projection has an empty range. A replicated KV head
 has the same range on both ranks.
 
+For Qwen, `ff` describes the cached and shared experts. When that split is unequal,
+`staged_ff_first` and `staged_ff_end` give the other rank's range. This rank computes
+those channels for uncached experts during prompt processing. The two products still
+cover each expert once.
+
 Memory fields are bytes. At placement, `limit` includes `reserve`; `allocated` is device memory
 the runtime accounts for. `expert_budget` is the card's cache budget. Sum `expert_bytes` and
 `host_expert_bytes` across ranks for useful weights in the cache and RAM, without padding or

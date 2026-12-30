@@ -40,6 +40,29 @@ def test_default_plan_wire_format_and_live_replanning():
     assert json.loads(json.dumps(asdict(skewed)))["widths"] == [asdict(r) for r in skewed.ranks]
 
 
+def test_staged_prompt_channels_follow_the_group_not_the_device_order(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("ENGINE_EQUAL_SPLIT", raising=False)
+    limits = (16 * GIB, 16 * GIB, 10 * GIB, 10 * GIB)
+    cards = [host.Card("test", f"0000:0{i}:00.0", cap, 0, 0, 0, -1, -1, -1) for i, cap in enumerate(limits, 1)]
+    options = plan_options(cards=4, usable_vram=min(limits), card_vram=limits, slots=1, context=4096)
+    options = options.placed(devices=((0, 2), (1, 3)))
+    config, plan = open_config(None, options)
+    config = replace(config, ranks=bind(cards, plan))
+    assert all(r.stage_peer for r in config.ranks)
+    parts: tuple[dict[str, object], ...] = tuple(
+        {"group": i % 2, "rank": i // 2, "ff_first": 640 - r.ff if i >= 2 else 0, "ff_end": 640 if i >= 2 else r.ff}
+        for i, r in enumerate(config.ranks)
+    )
+    facts = replace(facts_of(config), placement=parts)
+    control = Controller(Inventory.read(cards, None), options, config, plan, True, facts)
+    current = control.current(facts)
+    for i, card in enumerate(current):
+        peer = parts[(i + 2) % 4]
+        assert card["staged_ff_first"] == peer["ff_first"]
+        assert card["staged_ff_end"] == peer["ff_end"]
+        assert "staged_ff_first" not in parts[i]
+
+
 def test_pci_caps_and_order(monkeypatch: pytest.MonkeyPatch):
     cards = [host.Card("test", d, 24 * GIB, 0, 0, 0, -1, -1, -1) for d in (B, A)]
     monkeypatch.setenv("ENGINE_GPUS", f"{A},{B}")

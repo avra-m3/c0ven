@@ -146,6 +146,8 @@ class Rank:
     vocab: int = 0
     group_id: int = 0
     """One-based group number in layer order; zero selects automatic grouping."""
+    stage_peer: bool = False
+    """Whether this rank stages the other rank's expert channels for prompt misses. Derived from the model and cut."""
 
 
 @dataclass(frozen=True, slots=True)
