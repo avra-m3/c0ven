@@ -96,13 +96,14 @@ class Drain final : public ze::Runtime::Budget {
     uint64_t bytes, backing;  // logical bytes to recover and physical bytes returned to the card
     size_t retired = 0;
     std::unique_ptr<uint8_t[]> data;
-    bool owed = false;
+    bool owed = false, boundary = false;
   };
   struct Card {
     ze::Runtime *old = nullptr, *next = nullptr;
     uint32_t from = 0, to = 0;
     uint64_t previous = 0, limit = 0, reserve = 0, peak = 0;
     std::deque<Frame> frames;
+    std::vector<Frame> boundaries;
     size_t head = 0;
     uint64_t ceiling() const;
     size_t used() const;

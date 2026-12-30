@@ -269,14 +269,14 @@ void regroup() {
 
 // The second bank fits entirely in the first bank's tail. Unmap the other
 // banks' interiors, then fail at each possible point in the transfer.
-void packed_banks(size_t stop) {
+void packed_banks(size_t stop, size_t edges) {
   constexpr std::array<size_t, 5> widths{83, 13, 75, 112, 101};
   std::array<uint8_t, 6 * bytes> original{}, copy{};
   for (size_t i = 0; i < original.size(); ++i) original[i] = uint8_t(i);
   ze::Runtime old(1, {}, {"A"}), next(1, {}, {"A"});
   FixedCache cache;
   cache.reserve(old, 0, original.size(), bytes);
-  Drain d(Transfer::staging + original.size());
+  Drain d(Transfer::staging + original.size() + edges * bytes);
   auto &up = d.reader(old, 0);
   d.source(old, 0, up, original.size());
   std::array<Drain::Bank, widths.size()> banks{};
@@ -296,6 +296,14 @@ void packed_banks(size_t stop) {
   d.track(next, 0, original.size(), 0);
   auto *scratch = next.alloc_usm(0, 3 * bytes);
   EXPECT(old.device_bytes(0) == 3 * bytes, "only shared pages should stay mapped");
+  void *extra = nullptr;
+  try {
+    extra = next.alloc_usm(0, 3 * bytes);
+    EXPECT(edges == 3, "unbudgeted boundary copy");
+  } catch (const std::invalid_argument &) {
+    EXPECT(edges < 3, "could not release boundary pages");
+  }
+  EXPECT(old.device_bytes(0) == (3 - edges) * bytes, "wrong boundary credit");
   offset = 0;
   for (unsigned i = 0; i < banks.size(); ++i) {
     auto &bank = banks[i];
@@ -308,6 +316,7 @@ void packed_banks(size_t stop) {
   }
   EXPECT(copy == original, "lost bytes across bank boundary");
   d.reverse();
+  if (extra) next.free(extra);
   next.free(scratch);
   d.restore();
   EXPECT(old.device_bytes(0) == original.size(), "wrong backing after rollback");
@@ -376,7 +385,8 @@ int main() {
   spare();
   shrink();
   regroup();
-  for (size_t stop = 0; stop <= 5; ++stop) packed_banks(stop);
+  for (size_t edges = 0; edges <= 3; ++edges)
+    for (size_t stop = 0; stop <= 5; ++stop) packed_banks(stop, edges);
   rollback(false);
   rollback(true);
 }

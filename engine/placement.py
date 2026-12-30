@@ -166,11 +166,14 @@ def overlap(
                 raise PlanError(f"invalid resident layer range for {rank.pci}")
             lo, hi = prior.banks.cuts.index(first), prior.banks.cuts.index(end)
             retained.add((lo, hi))
+            block = prior.options.vm_blocks[i] if prior.options.vm_blocks else 2 << 20
+            if resident and (source.deterministic or source.experts_per_layer is not None or source.kv_resident_cells):
+                # Packed banks can yield one more partial page each after their interior pages.
+                images += (hi - lo) * block
             if prior.card_free and part.get("cached_experts") == prior.banks.offsets[hi] - prior.banks.offsets[lo]:
                 # With every ID present, spare pages cannot become more experts. The old plan
                 # already includes the entire KV pool. Empty blocks yield without a RAM image.
                 fixed_old = rank.limit - prior.card_free[i] + prior.prompt_staging_per_card
-                block = prior.options.vm_blocks[i] if prior.options.vm_blocks else 2 << 20
                 used = min(used, resident + fixed_old + (hi - lo) * block)
             # With uniform bank density the largest prefix gap is at the old start
             # or the new end. Only free space left after widening can absorb it.

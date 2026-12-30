@@ -36,9 +36,11 @@ on a verified pair. The context change takes place on a single device. Without t
 path, transfers pass through bounded host storage.
 
 Fixed expert banks share one reservation per rank. Adjacent banks can share a page at
-their boundary. A bank gives up only pages entirely inside it. Its recovery image covers
-all its bytes, so a row can cross a page boundary. Banks that borrow pages from the KV
-pool keep separate, page-aligned floors.
+their boundary. A bank gives up its interior pages first. Its recovery image covers all
+its bytes, so a row can cross a page boundary. Once every bank has an image or an inverse,
+the drain can also save and release shared pages. On rollback it restores those pages
+separately after the target is gone. Banks that borrow pages from the KV pool keep
+separate, page-aligned floors.
 
 When an allocation would exceed the overlap budget, the shared card gives up old backing. The [drain](../../core/models/shared/drain.h)
 first frees scratch and invalidates every list that refers to it, including lists on
