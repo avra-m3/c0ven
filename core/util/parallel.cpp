@@ -82,7 +82,11 @@ void Pool::run(uint64_t n, const std::function<void(uint64_t)> &f) {
     job_ = job;
     generation_++;
   }
-  cv_.notify_all();
+  // The caller drains the queue too, so at most n - 1 peers can help.
+  if (n >= size())
+    cv_.notify_all();
+  else
+    for (uint64_t i = 1; i < n; ++i) cv_.notify_one();
   drain(*job);
   // Spin until every index has finished: the jobs are short and their workers are already running.
   while (job->done.load(std::memory_order_acquire) < n) _mm_pause();

@@ -18,6 +18,8 @@ class DirectReader;
 struct DiskSpan {
   uint32_t shard;  // file index in DirectReader
   uint64_t offset, bytes;  // absolute byte offset and length within that file
+
+  bool operator==(const DiskSpan &) const = default;
 };
 
 class DiskBacking {
@@ -27,9 +29,13 @@ class DiskBacking {
   // Optional in-place conversion of one part, on the reading thread, before any lease is published.
   using Unpack = void (*)(std::span<uint8_t>);
 
+  enum class Reuse { none, immutable };
+
   // Borrows reader through the last acquire. Allocates slots buffers of slot_bytes each.
   // Throws on zero sizes, a budget not divisible by 4096, overflow or allocation failure.
-  DiskBacking(DirectReader &reader, size_t slots, uint64_t slot_bytes, Unpack unpack = nullptr);
+  // Immutable permits prefetch to reuse unpacked bytes while all files and the conversion stay fixed.
+  DiskBacking(DirectReader &reader, size_t slots, uint64_t slot_bytes, Unpack unpack = nullptr,
+              Reuse reuse = Reuse::none);
   DiskBacking(const DiskBacking &) = delete;
   DiskBacking &operator=(const DiskBacking &) = delete;
 
@@ -58,6 +64,7 @@ class DiskBacking {
 
   struct Batch {
     std::vector<Lease> leases;
+    uint64_t bytes;  // aligned spans actually read by this batch
     double seconds;  // worker time for this batch, excluding queue wait and consumer wait
     std::chrono::steady_clock::time_point begin, end;
   };
@@ -69,10 +76,20 @@ class DiskBacking {
  private:
   std::span<const uint8_t> read(const DiskSpan &span, uint8_t *dst);
   Lease reserve(std::span<const DiskSpan> spans);
+  struct Entry {
+    std::shared_ptr<Slot> slot;
+    std::weak_ptr<Slot> live;
+    uint64_t used;
+  };
+  Lease borrow(Entry &entry);
+  Lease find(const std::vector<DiskSpan> &spans);
+
   DirectReader &reader_;
   const uint64_t slot_bytes_;
   const Unpack unpack_;
-  std::vector<std::shared_ptr<Slot>> slots_;
+  std::vector<Entry> slots_;
+  const Reuse reuse_;
+  uint64_t clock_ = 0;
   std::mutex claim_;
   SerialWorker<Batch> worker_;
 };

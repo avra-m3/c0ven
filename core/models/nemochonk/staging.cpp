@@ -62,7 +62,6 @@ void Staging::prefetch(size_t index) {
   for (auto *e : batches[index].experts) {
     if (e->tier != Tier::disk) continue;
     requests.emplace_back(e->reads().begin(), e->reads().end());
-    for (auto s : e->reads()) t.disk_bytes += DirectReader::span(s.offset, s.bytes);
   }
   reads = backing.prefetch(std::move(requests));
 }
@@ -156,6 +155,7 @@ void Staging::run(ze::List &list, const ze::Card &card, ze::List *second, const 
         auto batch = reads.get();
         if (pending) t.wait_ms += ms(Clock::now() - wait);
         disk.push_back({batch.begin, batch.end});
+        t.disk_bytes += batch.bytes;
         t.read_ms += 1000 * batch.seconds;
         // Five leases remain live through copy completion. The other five can read ahead.
         if (i + 1 < t.stage_batches) prefetch(i + 1);
