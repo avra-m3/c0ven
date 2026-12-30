@@ -157,6 +157,29 @@ def test_coupled_experts_gain_capacity_in_both_orders(monkeypatch: pytest.Monkey
         first = p
 
 
+@pytest.mark.parametrize("spread", [False, True])
+def test_uneven_projections_stay_with_their_layer_group(monkeypatch: pytest.MonkeyPatch, spread: bool) -> None:
+    monkeypatch.delenv("ENGINE_EQUAL_SPLIT", raising=False)
+    # A non-contiguous pair, a singleton and a final pair holding the output.
+    groups = ((0, 2), (1,), (3, 4))
+    budgets = tuple(gib * GIB for gib in (24, 20, 16, 16, 24))
+    equal = model_memory(TABLE, cards=5, devices=groups, card_vram=budgets, equal=True)
+    mixed = model_memory(TABLE, cards=5, devices=groups, card_vram=budgets, spread_keys=spread)
+    assert mixed.group_layers == equal.group_layers
+    assert mixed.card_weights[1] == equal.card_weights[1]
+    for big, small in ((0, 2), (4, 3)):
+        difference = mixed.card_weights[big] - equal.card_weights[big]
+        assert difference > 0
+        assert difference == equal.card_weights[small] - mixed.card_weights[small]
+        assert (mixed.ranks[big].keys > mixed.ranks[small].keys) == spread
+    assert not any(r.vocab for r in mixed.ranks[:3])
+    assert mixed.ranks[3].vocab + mixed.ranks[4].vocab == TABLE.vocab
+    swapped = model_memory(
+        TABLE, cards=5, devices=groups, card_vram=tuple(budgets[d] for d in (2, 1, 0, 4, 3)), spread_keys=spread
+    )
+    assert swapped.card_weights == tuple(mixed.card_weights[d] for d in (2, 1, 0, 4, 3))
+
+
 def test_balance_when_extra_capacity_would_be_idle(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("ENGINE_EQUAL_SPLIT", raising=False)
     for a, b in ((24, 16), (16, 24)):
