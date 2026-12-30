@@ -58,6 +58,7 @@ def test_staged_prompt_channels_follow_the_group_not_the_device_order(monkeypatc
     current = control.current(facts)
     for i, card in enumerate(current):
         peer = parts[(i + 2) % 4]
+        assert card["ff_alignment"] == card["ff_min"] == 64
         assert card["staged_ff_first"] == peer["ff_first"]
         assert card["staged_ff_end"] == peer["ff_end"]
         assert "staged_ff_first" not in parts[i]

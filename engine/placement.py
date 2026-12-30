@@ -265,6 +265,8 @@ class Controller:
             for i, rank in enumerate(self.config.ranks)
         ]
         for i, rank in enumerate(self.config.ranks):
+            if rank.ff_alignment:
+                current[i].update(ff_alignment=rank.ff_alignment, ff_min=rank.ff_min)
             if rank.stage_peer and facts.placement:
                 # Group membership need not follow PCI order.
                 for other in facts.placement:

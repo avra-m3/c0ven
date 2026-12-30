@@ -194,6 +194,44 @@ def test_alignment_and_narrow_activation_limit(monkeypatch: pytest.MonkeyPatch):
     assert [r.ff for r in ranks] == [3328, 768]
 
 
+def test_irregular_tiles_do_not_fall_back_to_an_illegal_half(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("ENGINE_EQUAL_SPLIT", raising=False)
+    groups = plan_groups(2, [24, 24], 40)
+    ranks = rank_widths(groups, [24, 24], [4], 768, [256], keys=16, key_tile=2)
+    assert [r.ff for r in ranks] == [512, 256]
+    assert [r.keys for r in ranks] == [8, 8]
+    assert [r.ff_alignment for r in ranks] == [256, 256]
+    reverse = rank_widths(groups, [16, 24], [4], 768, [256])
+    assert [r.ff for r in reverse] == [256, 512]
+    with pytest.raises(ValueError, match=r"output.*513"):
+        rank_widths(groups, [24, 16], [4], 768, [256], vocab=513)
+    with pytest.raises(ValueError, match=r"recurrent.*15"):
+        rank_widths(groups, [24, 16], [4], 768, [256], keys=15, key_tile=2)
+    monkeypatch.setenv("ENGINE_EQUAL_SPLIT", "1")
+    with pytest.raises(ValueError, match=r"768.*256"):
+        rank_widths(groups, [24, 16], [4], 768, [256])
+
+
+def test_balancing_a_full_cache_still_needs_whole_tiles(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("ENGINE_EQUAL_SPLIT", raising=False)
+    # Nine prompt tiles. Even though all the experts fit, two halves would split a tile.
+    fields = {k: 576 if k.endswith("feed_forward_length") else v for k, v in TABLE.fields.items()}
+    tensors = tuple(
+        replace(t, shape=tuple(576 if d == 640 else d for d in t.shape), nbytes=t.nbytes * 9 // 10)
+        if "ffn_" in t.name and 640 in t.shape
+        else t
+        for t in TABLE.tensors
+    )
+    table = replace(TABLE, fields=fields, tensors=tensors)
+    vram = (64 * GIB,) * 2
+    options = plan_options(cards=2, card_vram=vram, usable_vram=min(vram), slots=1, context=4096, draft=False)
+    result = memory_plan(table, options)
+    assert result.experts_cached == result.experts_total
+    assert [r.ff for r in result.ranks] == [320, 256]
+    with pytest.raises(ValueError, match="equal split"):
+        memory_plan(table, options.placed(equal=True))
+
+
 def test_working_file_separates_card_vram_and_groups(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.delenv("ENGINE_EQUAL_SPLIT", raising=False)
     model = tmp_path / "m.gguf"
