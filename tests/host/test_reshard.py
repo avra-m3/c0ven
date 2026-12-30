@@ -112,6 +112,13 @@ def test_peak_covers_a_widening_rank_and_new_disk_slots():
     ranks = config.ranks[1:]
     estimated, pinned = overlap(plan, facts, config, target, ranks)
     assert estimated >= pinned + 11 * GIB
+    # A partial final page on the retained rank needs a separate rollback image.
+    packed = replace(config, deterministic=True)
+    small = replace(plan, options=replace(options, vm_blocks=(2 << 20, 1 << 20)))
+    large = replace(plan, options=replace(options, vm_blocks=(2 << 20, 2 << 20)))
+    before, _ = overlap(small, facts, packed, target, ranks)
+    after, _ = overlap(large, facts, packed, target, ranks)
+    assert after - before == (len(plan.banks.cuts) - 1) << 20
     # Never count a file as backup for displaced resident weights.
     disk = Tiers((GIB,), (2,), (6,), (3,), (1,))
     peak, _ = overlap(replace(plan, tiers=None), facts, config, replace(target, tiers=disk), ranks)

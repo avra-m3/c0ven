@@ -1,5 +1,5 @@
 // Fixed expert banks share the last page of one bank with the first bytes of the next.
-// Keep the boundary mapped until close. Each bank can yield all of its interior pages independently.
+// Interior pages can retire independently. A shared page must outlive every bank that reads it.
 #pragma once
 
 #include <cstdint>

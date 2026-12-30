@@ -115,9 +115,21 @@ void Drain::source(ze::Runtime &rt, uint32_t card, ze::List &up, uint64_t limit)
 
 void Drain::range(ze::Runtime &rt, uint32_t card, ze::List &up, Bank &region, uint64_t block, uint32_t id) {
   const uint64_t n = region.fixed + block * region.blocks.size();
+  if (!n) return;
   const auto pages = cache_pages(rt, region, block);
-  if (!pages.bytes) return;
   auto &c = cards_.at(rt.cards().at(card).pci);
+  if (pages.tail) {
+    auto *tail = pages.va + pages.bytes;
+    auto &edge = c.boundaries.emplace_back(&rt, &up, fixed, rt.extents(tail, block),
+                                           std::span<Block>{}, tail, block, block, 0, nullptr);
+    edge.boundary = true;
+  }
+  if (!pages.bytes) {
+    // A short bank can straddle two shared pages without owning either. Keep its
+    // reads and inverse writes contiguous even after those pages have gone.
+    c.frames.push_back({&rt, &up, fixed, {}, {}, region.va, n, 0, 0, {}});
+    return;
+  }
   auto &frame = c.frames.emplace_back(&rt, &up, id, rt.extents(pages.va, pages.bytes), region.blocks,
                                        region.va, n, pages.bytes, 0, nullptr);
   if (id != fixed) banks_[id].push_back(&frame);
@@ -140,6 +152,9 @@ void Drain::track(ze::Runtime &rt, uint32_t card, uint64_t limit, uint64_t reser
   c.to = card;
   c.limit = limit;
   c.reserve = reserve;
+  // Retire a shared page only after every bank touching it has an image or an inverse.
+  for (auto &edge : c.boundaries) c.frames.push_back(std::move(edge));
+  c.boundaries.clear();
   rt.budget(this);
 }
 
@@ -176,12 +191,14 @@ void Drain::image(Frame &f) {
   if (!f.bytes || f.data) return;
   host(f.bytes);
   f.data = std::make_unique_for_overwrite<uint8_t[]>(f.bytes);
-  transfer.parked_.emplace(reinterpret_cast<uintptr_t>(f.base), std::span(f.data.get(), f.bytes));
+  // Only logical images belong in the address index. A boundary can overlap several.
+  if (!f.boundary)
+    transfer.parked_.emplace(reinterpret_cast<uintptr_t>(f.base), std::span(f.data.get(), f.bytes));
 }
 
 void Drain::discard(Frame &f) {
   if (!f.data) return;
-  transfer.parked_.erase(reinterpret_cast<uintptr_t>(f.base));
+  if (!f.boundary) transfer.parked_.erase(reinterpret_cast<uintptr_t>(f.base));
   f.data.reset();
   used_ -= f.bytes;
 }
@@ -282,7 +299,7 @@ void Drain::drop(ze::Runtime &rt, const Bank &region, uint64_t block) {
 }
 
 void Drain::put_back(Frame &f) {
-  if (!f.retired) return;
+  if (!f.retired) return discard(f);
   const auto fixed_parts = f.parts.size() - f.handles.size();
   for (size_t i = 0; i < f.retired; ++i) {
     auto &p = f.parts[i];
@@ -291,7 +308,10 @@ void Drain::put_back(Frame &f) {
   }
   if (f.bytes) {
     if (!f.data) throw std::logic_error("missing bank recovery data");
-    Transfer{}.copy({f.up, f.base}, {nullptr, f.data.get()}, f.bytes);
+    // A bank's shared edges are either still intact or restored separately after
+    // the target is gone. Only the interior has been credited to this inverse.
+    auto *start = f.parts.front().va;
+    Transfer{}.copy({f.up, start}, {nullptr, f.data.get() + (start - f.base)}, f.backing);
   }
   f.retired = 0;
   discard(f);
