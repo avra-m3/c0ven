@@ -17,6 +17,7 @@ from engine.models import qwen_family
 from engine.models.qwen4exp.groups import default_group_widths, page_classes_of, parse_group_widths, plan_groups
 from engine.models.qwen4exp.memory import memory_sizer, model_memory, ple_history_bytes
 from engine.models.qwen4exp.setup import memory_plan
+from engine.models.qwen4exp.split import split_of
 from engine.models.qwen4exp.tensors import from_tsv
 from engine.models.shared.groups import rank_widths, split_width
 from engine.scheduler import Scheduler
@@ -184,12 +185,16 @@ def test_alternative_cuts_share_the_scan_but_not_rank_costs(monkeypatch: pytest.
     monkeypatch.delenv("ENGINE_EQUAL_SPLIT", raising=False)
     limits = 24 * GIB, 16 * GIB
     options = plan_options(cards=2, card_vram=limits, usable_vram=min(limits), slots=1, context=8192)
-    with patch.object(qwen_family, "plan_groups", wraps=qwen_family.plan_groups) as groups:
+    with (
+        patch.object(qwen_family, "plan_groups", wraps=qwen_family.plan_groups) as groups,
+        patch("engine.models.qwen4exp.memory.split_of", wraps=split_of) as split,
+    ):
         size = memory_sizer(TABLE, 2, {}, card_vram=limits, devices=((0, 1),), mtp_expert_bytes=None)
         # Price in reverse order, after every candidate has captured its working and reserve functions.
         cuts = [(False, False), (True, False), (False, True)]
         sizes = [size(equal, spread) for equal, spread in cuts]
         groups.assert_called_once()
+        assert split.call_count == len(TABLE.tensors)
     for (equal, spread), memory in reversed(list(zip(cuts, sizes, strict=True))):
         fresh = model_memory(TABLE, 2, {}, card_vram=limits, devices=((0, 1),), equal=equal, spread_keys=spread)
         assert plan(memory, options) == plan(fresh, options)

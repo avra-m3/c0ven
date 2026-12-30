@@ -116,57 +116,53 @@ def bytes_per_card(t: FileTensor, cards: int, split: Callable[[str], SplitKind])
     """Device payload bytes for `t` on one of `cards`, outside the expert cache. `split` places unconverted matrices."""
     if t.category in (Category.EXPERTS, Category.EMBEDDING):
         return 0
-    return _uploaded(t, cards, split(t.name))
+    suffix = t.name.split(".", 2)[-1] if t.name.startswith("blk.") else t.name
+    return _uploaded(t, cards, split(t.name), suffix)
 
 
-def _uploaded(t: FileTensor, cards: int, kind: SplitKind) -> int:
+def _uploaded(t: FileTensor, cards: int, kind: SplitKind, name: str) -> int:
     # Both native loaders convert these tensors before uploading. The ABI's split describes the file tensor.
-    name = t.name.split(".", 2)[-1] if t.name.startswith("blk.") else t.name
-    match name:
-        case (
-            "hc_attn_down.weight"
-            | "hc_attn_down_inject.weight"
-            | "hc_attn_inject.weight"
-            | "hc_attn_up.weight"
-            | "hc_ffn_down.weight"
-            | "hc_ffn_down_inject.weight"
-            | "hc_ffn_inject.weight"
-            | "hc_ffn_up.weight"
-            | "output_hc_down.weight"
-            | "output_hc_up.weight"
-            | "ffn_gate_inp.weight"
-            | "ffn_gate_inp_shexp.weight"
-            | "indexer.k_proj.weight"
-            | "indexer.q_proj.weight"
-            | "ple_key.weight"
-            | "ple_value.weight"
-        ):
-            return BF16 * prod(t.shape)
-        case "ssm_alpha.weight" | "ssm_beta.weight" | "ssm_beta_alpha.weight":
-            return BF16 * prod(t.shape) // cards
-        case (
-            "attn_q_norm.weight"
-            | "attn_k_norm.weight"
-            | "hc_attn_norm.weight"
-            | "hc_ffn_norm.weight"
-            | "indexer.k_norm.weight"
-            | "indexer.q_norm.weight"
-            | "output_hc_norm.weight"
-            | "ple_norm_conv.weight"
-            | "ple_norm_key.weight"
-            | "ple_norm_query.weight"
-            | "ple_conv1d.weight"
-            | "ssm_norm.weight"
-        ):
-            return F32 * prod(t.shape)
-        case _:
-            match kind:
-                case SplitKind.WHOLE:
-                    return t.nbytes
-                case SplitKind.ROWS | SplitKind.COLUMNS:
-                    return -(-t.nbytes // cards)
-                case _:
-                    return 0
+    if name in {
+        "hc_attn_down.weight",
+        "hc_attn_down_inject.weight",
+        "hc_attn_inject.weight",
+        "hc_attn_up.weight",
+        "hc_ffn_down.weight",
+        "hc_ffn_down_inject.weight",
+        "hc_ffn_inject.weight",
+        "hc_ffn_up.weight",
+        "output_hc_down.weight",
+        "output_hc_up.weight",
+        "ffn_gate_inp.weight",
+        "ffn_gate_inp_shexp.weight",
+        "indexer.k_proj.weight",
+        "indexer.q_proj.weight",
+        "ple_key.weight",
+        "ple_value.weight",
+    }:
+        return BF16 * prod(t.shape)
+    if name in {"ssm_alpha.weight", "ssm_beta.weight", "ssm_beta_alpha.weight"}:
+        return BF16 * prod(t.shape) // cards
+    if name in {
+        "attn_q_norm.weight",
+        "attn_k_norm.weight",
+        "hc_attn_norm.weight",
+        "hc_ffn_norm.weight",
+        "indexer.k_norm.weight",
+        "indexer.q_norm.weight",
+        "output_hc_norm.weight",
+        "ple_norm_conv.weight",
+        "ple_norm_key.weight",
+        "ple_norm_query.weight",
+        "ple_conv1d.weight",
+        "ssm_norm.weight",
+    }:
+        return F32 * prod(t.shape)
+    if kind is SplitKind.WHOLE:
+        return t.nbytes
+    if kind in (SplitKind.ROWS, SplitKind.COLUMNS):
+        return -(-t.nbytes // cards)
+    return 0
 
 
 @lru_cache(maxsize=4)
@@ -448,24 +444,41 @@ def memory_sizer(
     draft_ring = draft_kv // last.w
 
     # Resolve placement once per tensor, not once per group and again
-    # for file-backed weights. Only the output head has no layer here:
+    # for file-backed weights. Global output tensors belong to the final group;
     # token embeddings stay on the host and experts have their own budget.
     owner = [g for g in groups for _ in range(g.l0, g.l1)] if len(groups) > 1 else []
 
-    def group_for(t: FileTensor) -> Group:
-        if owner and (layer := t.layer) >= 0:
-            return owner[layer]
-        return last
-
+    # Keep the uncut byte lengths for the projections that may move. Round each
+    # tensor separately when cutting it, as the native loader does.
+    shared_sizes: list[list[int]] = [[] for _ in groups]
+    recurrent_sizes: list[list[int]] = [[] for _ in groups]
     weights = [0] * len(groups)
     files: list[FileTensor] = []
+    output = 0
     for t in table.tensors:
         kind = split_of(t.name)
         if kind is SplitKind.FILE:
             files.append(t)
-        elif kind not in (SplitKind.EXPERT_ROWS, SplitKind.EXPERT_COLUMNS) and t.name != "token_embd.weight":
-            g = group_for(t)
-            weights[g.g] += _uploaded(t, g.w, kind)
+            continue
+        if kind in (SplitKind.EXPERT_ROWS, SplitKind.EXPERT_COLUMNS) or t.name == "token_embd.weight":
+            continue
+        parts = t.name.split(".", 2)
+        suffix = parts[2] if len(parts) == 3 else t.name
+        layer = int(parts[1]) if len(parts) == 3 else -1
+        g = owner[layer] if owner and layer >= 0 else last
+        weights[g.g] += _uploaded(t, g.w, kind, suffix)
+        if g.w == 1:
+            continue
+        if t.name == "output.weight":
+            output = _uploaded(t, 1, kind, suffix)
+        elif suffix in {"ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"}:
+            shared_sizes[g.g].append(_uploaded(t, 1, kind, suffix))
+        elif (
+            layer >= 0
+            and kinds[layer] == LayerKind.DELTANET
+            and (suffix.startswith("attn_") or (suffix.startswith("ssm_") and suffix != "ssm_norm.weight"))
+        ):
+            recurrent_sizes[g.g].append(_uploaded(t, 1, kind, suffix))
     fixed = [CORE_RESERVE + working[grp.w] + extra for grp in groups]
 
     # The prompt products take tiles of 64 rows. Every down projection must also
@@ -525,32 +538,20 @@ def memory_sizer(
             rank_slots = tuple(
                 tuple(staged(i, g.w, ranks[d].ff) for d in g.devs) for g in groups for i in range(g.l0, g.l1)
             )
-            # Price changed projections once for both ranks. In particular,
-            # a skewed expert cache usually leaves recurrent work balanced.
-            skew_keys = any(r.keys and 2 * r.keys != keys_total for r in ranks)
-            for t in table.tensors:
-                suffix = t.name.split(".", 2)[-1]
-                if t.name == "output.weight":
-                    g = last
-                    width0, total = ranks[g.devs[0]].vocab, vocab
-                elif suffix in {"ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"}:
-                    g = group_for(t)
-                    width0, total = ranks[g.devs[0]].ff, hidden
-                elif (
-                    skew_keys
-                    and (suffix.startswith("attn_") or (suffix.startswith("ssm_") and suffix != "ssm_norm.weight"))
-                    and t.layer >= 0
-                    and kinds[t.layer] == LayerKind.DELTANET
-                ):
-                    g = group_for(t)
-                    width0, total = ranks[g.devs[0]].keys, keys_total
-                else:
-                    continue
-                if width0 and 2 * width0 != total:
-                    left, right = g.devs
-                    whole = _uploaded(t, 1, split_of(t.name))
+
+            def price(g: Group, lengths: Sequence[int], width0: int, total: int) -> None:
+                if not width0 or 2 * width0 == total:
+                    return
+                left, right = g.devs
+                for whole in lengths:
                     adjusted[left] += whole * width0 // total - whole // 2
                     adjusted[right] += whole * (total - width0) // total - whole // 2
+
+            for g in groups:
+                rank = ranks[g.devs[0]]
+                price(g, shared_sizes[g.g], rank.ff, hidden)
+                price(g, recurrent_sizes[g.g], rank.keys, keys_total)
+            price(last, (output,), ranks[last.devs[0]].vocab, vocab)
 
         def card_working_of(o: PlanOptions, pool: int) -> tuple[int, ...]:
             sizes = [working_bytes(o, pool, grp) for grp in by_card]
