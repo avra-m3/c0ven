@@ -55,7 +55,7 @@ def open_config(
     shapes, mtp_expert_bytes = read_draft_shapes(draft, model, table_cache) if draft is not None else ({}, None)
     # The native prompt needs a full 64-token tile; the indexer addresses context in four-token blocks.
 
-    def size(o: PlanOptions) -> ModelMemory:
+    def size(o: PlanOptions, spread_keys: bool) -> ModelMemory:
         return replace(
             model_memory(
                 table,
@@ -66,6 +66,7 @@ def open_config(
                 card_vram=o.group_vram,
                 devices=o.devices,
                 equal=o.equal,
+                spread_keys=spread_keys,
                 working_experts=256,
                 kv_tail_claims=1,
                 dflash_attention_input=True,

@@ -67,7 +67,7 @@ def _planner(
     else:
         shapes, mtp_expert_bytes = ({} if served else None), None
 
-    def size(o: PlanOptions) -> ModelMemory:
+    def size(o: PlanOptions, spread_keys: bool) -> ModelMemory:
         return model_memory(
             table,
             o.cards,
@@ -75,6 +75,7 @@ def _planner(
             card_vram=o.group_vram,
             devices=o.devices,
             equal=o.equal,
+            spread_keys=spread_keys,
             mtp_expert_bytes=mtp_expert_bytes,
         )
 

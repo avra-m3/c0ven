@@ -277,6 +277,7 @@ def model_memory(
     widths: Sequence[int] = (),
     devices: tuple[tuple[int, ...], ...] = (),
     equal: bool = False,
+    spread_keys: bool = False,
     dflash_attention_input: bool = False,
     mtp_expert_bytes: tuple[int, int] | None = None,
 ) -> ModelMemory:
@@ -284,6 +285,7 @@ def model_memory(
     cards (or an ENGINE_GROUPS override) split layers into asymmetric groups of width 1 or 2. `shapes` describes the
     drafter (empty for none); `split_of` returns each tensor's placement. `working` maps group width (1 or 2) to
     fixed working bytes per card at `working_experts` rows per router, excluding the reserve.
+    equal forces symmetric widths. spread_keys lets an uneven pair also skew the recurrent states.
     Each verifier row needs `kv_tail_claims` pages beyond its indexer selection and read-ahead.
     With dflash_attention_input, the drafter taps the mixer after each configured target layer.
     Raise ValueError for an unsupported card count or incompatible router."""
@@ -443,6 +445,7 @@ def model_memory(
         [tile(g) if g.w == 2 and card_vram and card_vram[g.devs[0]] != card_vram[g.devs[1]] else 64 for g in groups],
         keys=keys_total,
         key_tile=2,
+        spread_keys=spread_keys,
         vocab=table.vocab,
     )
     rank_slots: tuple[tuple[int, ...], ...] = ()

@@ -104,7 +104,7 @@ def test_replan_uses_the_open_table_and_preserves_indivisible_blocks(monkeypatch
     config, plan = setup.open_config(None, opts)
     a, b = plan.ranks
     assert a.ff == b.ff == 256  # One down-projection block each.
-    assert a.keys == b.keys == 8
+    assert a.keys > b.keys  # The head alone cannot buy a full bank across both VM page boundaries.
     assert a.vocab > b.vocab
     assert config.replan
 
@@ -117,6 +117,18 @@ def test_replan_uses_the_open_table_and_preserves_indivisible_blocks(monkeypatch
     assert reverse.experts_cached == plan.experts_cached
     assert plan.experts_cached > config.replan(opts.placed(equal=True)).experts_cached
     assert not config.replan(replace(opts, cards=1, card_vram=(24 << 30,), usable_vram=24 << 30)).ranks
+
+
+def test_output_cut_keeps_recurrent_work_even_if_it_already_buys_experts(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("ENGINE_EQUAL_SPLIT", raising=False)
+    opts = plan_options(cards=2, card_vram=(24 << 30, 12 << 30), usable_vram=12 << 30, slots=1, context=8192)
+    config, plan = setup.open_config(None, opts)
+    a, b = plan.ranks
+    assert a.ff == b.ff == 256
+    assert a.keys == b.keys == 8
+    assert a.vocab > b.vocab
+    assert config.replan
+    assert plan.experts_cached > config.replan(opts.placed(equal=True)).experts_cached
 
 
 def test_native_context_uses_all_four_cards():
