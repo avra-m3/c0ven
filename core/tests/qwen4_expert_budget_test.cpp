@@ -25,6 +25,10 @@ int main() {
   EXPECT(images.fit(4 * 1024, -1) < 4, "projector overcommitted a full cache");
   EXPECT(images.required(3) == 3 * 1024 + 256 + QUANT_FILE_PAD, "short expert slots must fit the projector");
   EXPECT(images.required(1) == 1024 + 384 + QUANT_FILE_PAD, "double-counted shared staging");
+  const engine::qwen_family::ExpertBudget packed{4, 3 * 320, 32, 0, 2048};
+  EXPECT(packed.required(2) == 2048 + 128 + QUANT_FILE_PAD, "charged a page per layer");
+  EXPECT(packed.fit(4096, -1) == 4, "whole slab must fit");
+  EXPECT(packed.fit(4096, 3) == 2, "smaller cache did not leave room for staging");
   const engine::qwen_family::ExpertBudget capped{2, 64, 64};
   try {
     capped.fit(128, 0);

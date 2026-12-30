@@ -92,7 +92,8 @@ class Drain final : public ze::Runtime::Budget {
     uint32_t id;
     std::vector<ze::Runtime::Extent> parts;
     std::span<Block> handles;
-    uint64_t bytes;
+    uint8_t *base;
+    uint64_t bytes, backing;  // logical bytes to recover and physical bytes returned to the card
     size_t retired = 0;
     std::unique_ptr<uint8_t[]> data;
     bool owed = false;

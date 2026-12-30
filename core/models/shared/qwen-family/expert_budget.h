@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "models/shared/kv_vm.h"
 #include "quant.h"
 
 namespace engine::qwen_family {
@@ -20,16 +21,17 @@ struct ExpertBudget {
   uint32_t experts;
   uint64_t per_set, stage_per_expert;  // staging in the largest layer, zero without prompt chunks
   uint64_t vision = 0;
+  uint64_t page = 1;  // all fixed banks on a card share the final page rounding
 
   uint64_t required(uint64_t cached) const {
     const uint64_t slot = (experts - cached) * stage_per_expert;
-    return cached * per_set + staging_bytes(slot, vision);
+    return shared::vm_cdiv(cached * per_set, page) * page + staging_bytes(slot, vision);
   }
 
   uint32_t fit(uint64_t budget, int limit) const {
     uint64_t n = std::min<uint64_t>(experts, budget / per_set);
-    while (n && required(n) > budget) n--;
     if (limit >= 0) n = std::min<uint64_t>(n, limit);
+    while (n && required(n) > budget) n--;
     if (required(n) > budget)
       throw std::runtime_error("expert budget is " + std::to_string(budget) + " bytes; cache and prompt staging require " +
                                std::to_string(required(n)) + " bytes");

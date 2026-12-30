@@ -169,6 +169,16 @@ class Runtime {
   // unmaps and frees the card's ranges and blocks too.
   uint64_t vm_block(uint32_t card);
   void *vm_reserve(uint32_t card, size_t bytes);
+  // Byte offset in a single reservation. Its base need not have the same alignment as a process address.
+  size_t vm_offset(void *p, size_t bytes) const {
+    auto it = ranges_.upper_bound(p);
+    if (it == ranges_.begin()) throw std::logic_error("unreserved virtual address");
+    --it;
+    const auto offset = reinterpret_cast<uintptr_t>(p) - reinterpret_cast<uintptr_t>(it->first);
+    const auto size = it->second.second;
+    if (offset > size || bytes > size - offset) throw std::logic_error("range exceeds device reservation");
+    return offset;
+  }
   ze_physical_mem_handle_t vm_create(uint32_t card, size_t bytes);
   void vm_map(void *va, size_t bytes, ze_physical_mem_handle_t block);
   void vm_unmap(void *va, size_t bytes);

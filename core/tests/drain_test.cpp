@@ -4,6 +4,7 @@
 #include <string>
 
 #include "models/shared/drain.h"
+#include "models/shared/fixed_cache.h"
 #include "test_util.h"
 
 namespace {
@@ -43,28 +44,46 @@ void Runtime::free(void *p) {
 }
 
 void *Runtime::vm_reserve(uint32_t c, size_t bytes) {
-  if (budget_) budget_->device(*this, c, bytes);
   auto *p = new uint8_t[bytes];
   ranges_[p] = {int(c), bytes};
-  device_bytes_[c] += bytes;
   return p;
 }
 
+ze_physical_mem_handle_t Runtime::vm_create(uint32_t c, size_t bytes) {
+  static uintptr_t id = 0;
+  if (budget_) budget_->device(*this, c, bytes);
+  auto block = reinterpret_cast<ze_physical_mem_handle_t>(++id);
+  blocks_[block] = {int(c), bytes};
+  device_bytes_[c] += bytes;
+  return block;
+}
+
+void Runtime::vm_map(void *p, size_t bytes, ze_physical_mem_handle_t block) {
+  vm_offset(p, bytes);
+  EXPECT(blocks_.at(block).second == bytes, "wrong mapping size");
+  EXPECT(mapped_.emplace(p, block).second, "remapped a live page");
+}
+
 std::vector<Runtime::Extent> Runtime::extents(void *p, size_t bytes) const {
-  const auto [c, n] = ranges_.at(p);
-  EXPECT(bytes == n, "wrong backing size");
-  return {{static_cast<uint8_t *>(p), uint32_t(c), n, nullptr}};
+  const auto block = mapped_.at(p);
+  const auto [dev, n] = blocks_.at(block);
+  EXPECT(n == bytes, "partial extent");
+  return {{static_cast<uint8_t *>(p), uint32_t(dev), bytes, block}};
 }
 
 void Runtime::retire(const Extent &part) {
   EXPECT(device_bytes_[part.dev] >= part.bytes, "double retirement");
   device_bytes_[part.dev] -= part.bytes;
-  if (part.va) std::memset(part.va, 0xad, part.bytes);
+  EXPECT(blocks_.erase(part.handle), "retired a missing block");
+  if (part.va) {
+    EXPECT(mapped_.erase(part.va), "retired an unmapped page");
+    std::memset(part.va, 0xad, part.bytes);
+  }
 }
 
 void Runtime::restore(Extent &part) {
-  device_bytes_[part.dev] += part.bytes;
-  part.handle = reinterpret_cast<ze_physical_mem_handle_t>(&identity[1]);
+  part.handle = vm_create(part.dev, part.bytes);
+  if (part.va) vm_map(part.va, part.bytes, part.handle);
 }
 
 List::List(Runtime &rt, uint32_t c, Kind k, bool, bool order)
@@ -92,14 +111,20 @@ using namespace engine;
 using namespace engine::shared;
 constexpr size_t bytes = 64;
 
+uint8_t *mapped(ze::Runtime &rt, uint32_t card, size_t n) {
+  auto *va = static_cast<uint8_t *>(rt.vm_reserve(card, n));
+  rt.vm_map(va, n, rt.vm_create(card, n));
+  return va;
+}
+
 void links(bool in_source, bool enabled) {
   peer = enabled;
   ze::Runtime old(1, {}, {"A", "B"}), next(1, {}, {"B", "A"});
   Transfer t;
   ze::List a(old, 0, ze::List::immediate), b(next, 0, ze::List::immediate);
   ze::List ab(old, 1, ze::List::immediate), ba(next, 1, ze::List::immediate);
-  auto *input = static_cast<uint8_t *>(old.vm_reserve(0, bytes));
-  auto *output = static_cast<uint8_t *>(next.vm_reserve(0, bytes));
+  auto *input = mapped(old, 0, bytes);
+  auto *output = mapped(next, 0, bytes);
   for (size_t i = 0; i < bytes; ++i) input[i] = uint8_t(i);
   if (in_source) {
     t.exchange(ab, old.alloc_usm(1, bytes));
@@ -111,7 +136,7 @@ void links(bool in_source, bool enabled) {
   EXPECT(!std::memcmp(input, output, bytes), "cross-context transfer");
   EXPECT(t.peer_bytes() == (enabled ? bytes : 0) && t.bounced_bytes() == (enabled ? 0 : bytes), "wrong transfer path");
   // The two contexts enumerate the cards in opposite order. A rank number does not establish locality.
-  t.copy({&ba, next.vm_reserve(1, bytes)}, {&a, input}, bytes);
+  t.copy({&ba, mapped(next, 1, bytes)}, {&a, input}, bytes);
   EXPECT(t.direct_bytes() == bytes + t.peer_bytes(), "missed same-device copy");
   try {
     t.exchange(ab, input);
@@ -124,7 +149,7 @@ void spare() {
   ze::Runtime old(1, {}, {"A"});
   Drain d(Transfer::staging);
   auto &up = d.reader(old, 0);
-  auto block = reinterpret_cast<Drain::Block>(old.vm_reserve(0, bytes));
+  auto block = old.vm_create(0, bytes);
   const auto original = block;
   d.spare(old, 0, block, bytes);
   d.source(old, 0, up, bytes);
@@ -168,7 +193,7 @@ void regroup() {
   std::array<Drain::Bank, 4> out{};
   d.source(old, 0, up, limit);
   for (unsigned i = 0; i < in.size(); ++i) {
-    in[i] = {static_cast<uint8_t *>(old.vm_reserve(0, bytes)), bytes, {}};
+    in[i] = {mapped(old, 0, bytes), bytes, {}};
     std::memset(in[i].va, i + 1, bytes);
     d.range(old, 0, up, in[i], bytes, i);
   }
@@ -176,7 +201,7 @@ void regroup() {
   try {
     for (unsigned i = 0; i < out.size(); ++i) {
       const unsigned c = i / 2;
-      out[i] = {static_cast<uint8_t *>(next.vm_reserve(c, bytes)), bytes, {}};
+      out[i] = {mapped(next, c, bytes), bytes, {}};
       d.replacement(i, next, c, out[i], bytes);
       if (!c) d.transfer.copy({&to, out[i].va}, {&up, in[i].va}, bytes);
       d.moved(i, [&, i] {
@@ -195,6 +220,53 @@ void regroup() {
     for (unsigned j = 0; j < bytes; ++j) EXPECT(in[i].va[j] == i + 1, "lost prefix data");
 }
 
+// The second bank fits entirely in the first bank's tail. Unmap the other
+// banks' interiors, then fail at each possible point in the transfer.
+void packed_banks(size_t stop) {
+  constexpr std::array<size_t, 5> widths{83, 13, 75, 112, 101};
+  std::array<uint8_t, 6 * bytes> original{}, copy{};
+  for (size_t i = 0; i < original.size(); ++i) original[i] = uint8_t(i);
+  ze::Runtime old(1, {}, {"A"}), next(1, {}, {"A"});
+  FixedCache cache;
+  cache.reserve(old, 0, original.size(), bytes);
+  Drain d(Transfer::staging + original.size());
+  auto &up = d.reader(old, 0);
+  d.source(old, 0, up, original.size());
+  std::array<Drain::Bank, widths.size()> banks{};
+  size_t mapped = 0, offset = 0;
+  for (unsigned i = 0; i < banks.size(); ++i) {
+    auto &bank = banks[i];
+    bank = cache.take(widths[i]);
+    FixedCache::map(old, 0, bank, bytes);
+    const auto pages = cache_pages(old, bank, bytes);
+    if (pages.va) EXPECT(pages.va == banks[0].va + mapped, "boundary page mapped twice");
+    mapped += pages.bytes + (pages.tail ? bytes : 0);
+    std::memcpy(bank.va, original.data() + offset, bank.fixed);
+    offset += bank.fixed;
+    d.range(old, 0, up, bank, bytes, i);
+  }
+  EXPECT(mapped == original.size(), "extra page per bank");
+  d.track(next, 0, original.size(), 0);
+  auto *scratch = next.alloc_usm(0, 3 * bytes);
+  EXPECT(old.device_bytes(0) == 3 * bytes, "only shared pages should stay mapped");
+  offset = 0;
+  for (unsigned i = 0; i < banks.size(); ++i) {
+    auto &bank = banks[i];
+    d.transfer.copy({nullptr, copy.data() + offset}, {&up, bank.va}, bank.fixed);
+    if (i < stop)
+      d.moved(i, [&, i, offset] {
+        d.transfer.copy(d.restore_to({&up, banks[i].va}), {nullptr, copy.data() + offset}, widths[i]);
+      }, [] {});
+    offset += bank.fixed;
+  }
+  EXPECT(copy == original, "lost bytes across bank boundary");
+  d.reverse();
+  next.free(scratch);
+  d.restore();
+  EXPECT(old.device_bytes(0) == original.size(), "wrong backing after rollback");
+  EXPECT(!std::memcmp(banks[0].va, original.data(), original.size()), "damaged adjacent bank");
+}
+
 void rollback(bool tight) {
   constexpr size_t limit = 3 * bytes;
   ze::Runtime old(1, {}, {"A"});
@@ -203,7 +275,7 @@ void rollback(bool tight) {
   auto *scratch = old.alloc_usm(0, bytes);
   std::array<Drain::Bank, 2> in{};
   for (unsigned i = 0; i < in.size(); ++i) {
-    in[i] = {static_cast<uint8_t *>(old.vm_reserve(0, bytes)), bytes, {}};
+    in[i] = {mapped(old, 0, bytes), bytes, {}};
     std::memset(in[i].va, 10 + i, bytes);
   }
   d.source(old, 0, up, limit);
@@ -223,7 +295,7 @@ void rollback(bool tight) {
       next.alloc_usm(0, bytes);
       EXPECT(!scratch, "scratch retained under pressure");
       for (unsigned i = 0; i < out.size(); ++i) {
-        out[i] = {static_cast<uint8_t *>(next.vm_reserve(0, bytes)), bytes, {}};
+        out[i] = {mapped(next, 0, bytes), bytes, {}};
         d.replacement(i, next, 0, out[i], bytes);
         d.transfer.copy({&to, out[i].va}, {&up, in[i].va}, bytes);
         EXPECT(out[i].va[0] == 10 + i, "read from a retired address");
@@ -255,6 +327,7 @@ int main() {
   spare();
   shrink();
   regroup();
+  for (size_t stop = 0; stop <= 5; ++stop) packed_banks(stop);
   rollback(false);
   rollback(true);
 }
