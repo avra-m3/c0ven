@@ -2,7 +2,7 @@
 #include <algorithm>
 #include <stdexcept>
 
-#include "ggml.h"
+#include "cpu/multirow.h"
 #include "models/shared/qwen-family/card.h"
 #include "models/shared/decode_exchange.h"
 
@@ -160,7 +160,7 @@ std::vector<std::vector<Candidate>> Runtime::run_mtp(const StepIn *rows, uint32_
   mplan_->pad = (uint32_t)src_rows;
   mplan_->pad2[0] = (uint32_t)(src_rows >> 32);
   const GgufTensor &te = token_embedding_;
-  auto to_float = ggml_get_type_traits((ggml_type)te.type)->to_float;
+  auto to_float = row_decoder_for(te.type);
   const uint32_t E = mtp_shape_->target.embd;  // a local: the plan's writes below may alias a member
   for (uint32_t r = 0; r < n; r++) {
     mplan_->rows[r] = {rows[r].slot, rows[r].pos, (uint32_t)rows[r].token, STEP_ROW_LOGITS};
