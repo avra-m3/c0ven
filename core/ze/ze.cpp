@@ -22,6 +22,7 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <type_traits>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
@@ -42,6 +43,16 @@ void Retirement::note(ze_result_t status, bool context) noexcept {
   if (!retirement) return;
   retirement->failed_ |= status != ZE_RESULT_SUCCESS;
   retirement->closed_ |= context && status == ZE_RESULT_SUCCESS;
+}
+
+// Until ownership reaches a completed object, another driver call or a host allocation can fail.
+// The destructor of the object being constructed would not run in that case.
+template <class Handle, class Destroy>
+static auto pending(Handle handle, Destroy destroy) {
+  auto close = [destroy](Handle h) noexcept {
+    if (!stuck) Retirement::note(destroy(h));
+  };
+  return std::unique_ptr<std::remove_pointer_t<Handle>, decltype(close)>(handle, close);
 }
 
 static std::string hex_result(ze_result_t r) {
@@ -228,8 +239,8 @@ Runtime::Runtime(uint32_t min_cards, std::function<uint32_t(uint32_t)> select, c
   std::vector<ze_device_handle_t> devs;
   for (auto &c : cards_) devs.push_back(c.device);
   ze_context_desc_t cd = {ZE_STRUCTURE_TYPE_CONTEXT_DESC};
-  ZE_CHECK(zeContextCreateEx(driver_, &cd, (uint32_t)devs.size(), devs.data(), &ctx_));
   device_bytes_.assign(cards_.size(), 0);
+  ZE_CHECK(zeContextCreateEx(driver_, &cd, (uint32_t)devs.size(), devs.data(), &ctx_));
 }
 
 Runtime::Runtime(Runtime &parent, const uint32_t *devices, uint32_t count)
@@ -446,15 +457,15 @@ Module::Module(Runtime &rt, uint32_t card, const std::string &path, const std::s
   if (spirv_options) md.pBuildFlags = spirv_options->c_str();
   ze_module_build_log_handle_t log = nullptr;
   ze_result_t r = zeModuleCreate(rt.context(), rt.cards().at(card).device, &md, &mod_, &log);
+  auto build_log = pending(log, zeModuleBuildLogDestroy);
   if (r != ZE_RESULT_SUCCESS) {
+    if (!log) check(r, "zeModuleCreate");
     size_t n = 0;
     zeModuleBuildLogGetString(log, &n, nullptr);
     std::string s(n, '\0');
     zeModuleBuildLogGetString(log, &n, s.data());
-    zeModuleBuildLogDestroy(log);
     throw std::runtime_error("zeModuleCreate(" + path + ") failed: " + s);
   }
-  if (log) zeModuleBuildLogDestroy(log);
 }
 
 std::map<std::string, std::string> parse_families_manifest(const std::string &text) {
@@ -584,8 +595,9 @@ ze_kernel_handle_t Module::kernel(const std::string &name) {
   ze_kernel_handle_t k = nullptr;
   ze_result_t r = zeKernelCreate(mod_, &kd, &k);
   if (r != ZE_RESULT_SUCCESS) throw std::runtime_error("zeKernelCreate(" + name + ") failed");
+  auto kernel = pending(k, zeKernelDestroy);
   kernels_[name] = k;
-  return k;
+  return kernel.release();
 }
 
 EventPool::EventPool(Runtime &rt, uint32_t count, bool timestamps) {
@@ -594,18 +606,27 @@ EventPool::EventPool(Runtime &rt, uint32_t count, bool timestamps) {
   pd.count = count;
   std::vector<ze_device_handle_t> devs;
   for (auto &c : rt.cards()) devs.push_back(c.device);
+  events_.reserve(count);
   ZE_CHECK(zeEventPoolCreate(rt.context(), &pd, (uint32_t)devs.size(), devs.data(), &pool_));
-  events_.resize(count);
-  for (uint32_t i = 0; i < count; i++) {
-    ze_event_desc_t ed = {ZE_STRUCTURE_TYPE_EVENT_DESC};
-    ed.index = i;
-    ed.signal = ZE_EVENT_SCOPE_FLAG_HOST;
-    ed.wait = ZE_EVENT_SCOPE_FLAG_HOST;
-    ZE_CHECK(zeEventCreate(pool_, &ed, &events_[i]));
+  try {
+    for (uint32_t i = 0; i < count; i++) {
+      ze_event_desc_t ed = {ZE_STRUCTURE_TYPE_EVENT_DESC};
+      ed.index = i;
+      ed.signal = ZE_EVENT_SCOPE_FLAG_HOST;
+      ed.wait = ZE_EVENT_SCOPE_FLAG_HOST;
+      ze_event_handle_t event = nullptr;
+      ZE_CHECK(zeEventCreate(pool_, &ed, &event));
+      events_.push_back(event);
+    }
+  } catch (...) {
+    release();
+    throw;
   }
 }
 
-EventPool::~EventPool() {
+EventPool::~EventPool() { release(); }
+
+void EventPool::release() noexcept {
   if (stuck) return;
   for (auto e : events_) Retirement::note(zeEventDestroy(e));
   if (pool_) Retirement::note(zeEventPoolDestroy(pool_));
@@ -638,13 +659,9 @@ List::List(Runtime &rt, uint32_t card, Kind kind, bool copy_engine, bool in_orde
     ZE_CHECK(zeCommandListCreateImmediate(rt.context(), c.device, &qd, &list_));
   } else {
     ZE_CHECK(zeCommandQueueCreate(rt.context(), c.device, &qd, &queue_));
-    ze_command_list_desc_t ld = {ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC};
-    ld.commandQueueGroupOrdinal = ordinal_;
-    ld.flags = in_order ? ZE_COMMAND_LIST_FLAG_IN_ORDER : 0;
-    ZE_CHECK(zeCommandListCreate(rt.context(), c.device, &ld, &list_));
-    ze_fence_desc_t fd = {ZE_STRUCTURE_TYPE_FENCE_DESC};
-    ZE_CHECK(zeFenceCreate(queue_, &fd, &fence_));
-    parts_.push_back({list_, fence_, false});
+    auto queue = pending(queue_, zeCommandQueueDestroy);
+    add_part(nullptr);
+    queue.release();
   }
 }
 
@@ -656,14 +673,24 @@ List::List(Runtime &rt, Queue &queue)
       in_order_(queue.in_order()),
       owns_queue_(false),
       queue_(queue.handle()) {
-  const Card &c = rt.cards().at(card_);
+  add_part(nullptr);
+}
+
+void List::add_part(ze_event_handle_t wait) {
   ze_command_list_desc_t ld = {ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC};
   ld.commandQueueGroupOrdinal = ordinal_;
   ld.flags = in_order_ ? ZE_COMMAND_LIST_FLAG_IN_ORDER : 0;
-  ZE_CHECK(zeCommandListCreate(rt.context(), c.device, &ld, &list_));
+  ze_command_list_handle_t list = nullptr;
+  ZE_CHECK(zeCommandListCreate(rt_.context(), rt_.cards().at(card_).device, &ld, &list));
+  auto new_list = pending(list, zeCommandListDestroy);
+  if (wait) ZE_CHECK(zeCommandListAppendBarrier(list, nullptr, 1, &wait));
   ze_fence_desc_t fd = {ZE_STRUCTURE_TYPE_FENCE_DESC};
-  ZE_CHECK(zeFenceCreate(queue_, &fd, &fence_));
-  parts_.push_back({list_, fence_, false});
+  ze_fence_handle_t fence = nullptr;
+  ZE_CHECK(zeFenceCreate(queue_, &fd, &fence));
+  auto new_fence = pending(fence, zeFenceDestroy);
+  parts_.push_back({list, fence, false});
+  list_ = new_list.release();
+  fence_ = new_fence.release();
 }
 
 #if defined(ENGINE_CHECK_LISTS) || !defined(NDEBUG)
@@ -845,7 +872,9 @@ void List::split() {
     ze_event_pool_handle_t pool = nullptr;
     ze_device_handle_t dev = rt_.cards().at(card_).device;
     ZE_CHECK(zeEventPoolCreate(rt_.context(), &pd, 1, &dev, &pool));
+    auto new_pool = pending(pool, zeEventPoolDestroy);
     split_pools_.push_back(pool);
+    new_pool.release();
   }
   ze_event_desc_t ed = {ZE_STRUCTURE_TYPE_EVENT_DESC};
   ed.index = idx;
@@ -853,17 +882,12 @@ void List::split() {
   ed.wait = ZE_EVENT_SCOPE_FLAG_HOST;
   ze_event_handle_t ev = nullptr;
   ZE_CHECK(zeEventCreate(split_pools_.back(), &ed, &ev));
+  auto event = pending(ev, zeEventDestroy);
   split_events_.push_back(ev);
+  event.release();
   ZE_CHECK(zeCommandListAppendBarrier(list_, ev, 0, nullptr));
   ZE_CHECK(zeCommandListClose(list_));
-  ze_command_list_desc_t ld = {ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC};
-  ld.commandQueueGroupOrdinal = ordinal_;
-  ld.flags = in_order_ ? ZE_COMMAND_LIST_FLAG_IN_ORDER : 0;
-  ZE_CHECK(zeCommandListCreate(rt_.context(), rt_.cards().at(card_).device, &ld, &list_));
-  ZE_CHECK(zeCommandListAppendBarrier(list_, nullptr, 1, &ev));
-  ze_fence_desc_t fd = {ZE_STRUCTURE_TYPE_FENCE_DESC};
-  ZE_CHECK(zeFenceCreate(queue_, &fd, &fence_));
-  parts_.push_back({list_, fence_, false});
+  add_part(ev);
   together_ = false;
 }
 

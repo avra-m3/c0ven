@@ -251,6 +251,7 @@ class EventPool {
   uint32_t size() const { return (uint32_t)events_.size(); }
 
  private:
+  void release() noexcept;
   ze_event_pool_handle_t pool_ = nullptr;
   std::vector<ze_event_handle_t> events_;
 };
@@ -353,6 +354,7 @@ class List {
 
  private:
   friend class Runtime;
+  void add_part(ze_event_handle_t wait);
   struct Part {
     ze_command_list_handle_t list = nullptr;
     ze_fence_handle_t fence = nullptr;
