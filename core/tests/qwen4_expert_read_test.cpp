@@ -156,6 +156,38 @@ void cold_experts() {
   const auto &next = misses.gather(other, single_miss);
   EXPECT(next.size() == 1 && next[0].expert.down[0] == 201, "a failed bank leaked jobs or slots");
   EXPECT(misses.gather(layer, [](auto) {}).empty(), "empty bank retained jobs");
+
+  // The same expert arrives row-major in a disk batch and rank-major from the arena.
+  for (uint32_t cut : {1u, 3u}) {
+    qwen_family::HostLayer skew({5, 2, 3, 1, 4, 4, 4},
+                                {"gate", QT_F16, {4, 4, 3}, 0, 257, 96},
+                                {"up", QT_F16, {4, 4, 3}, 0, 385, 96},
+                                {"down", QT_F32, {4, 4, 3}, 0, 513, 192});
+    skew.cache_layout(2, cut);
+    qwen_family::place_experts(skew, {0, 0, 0}, {}, [](uint64_t) -> uint8_t * {
+      throw std::runtime_error("unexpected arena allocation");
+    });
+    const auto &cold = misses.gather(skew, single_miss).at(0).expert;
+    skew.product.validate(cold);
+    EXPECT(cold.row_major_down && cold.down_parts == 1, "cold job interpreted as a pair of equal ranks");
+    std::array<uint8_t, 128> packed;
+    std::memcpy(packed.data(), cold.gate, 32);
+    std::memcpy(packed.data() + 32, cold.up, 32);
+    skew.store_down(packed.data() + 64, cold.down);
+    const auto hot = skew.view(packed.data());
+    skew.product.validate(hot);
+    for (unsigned r = 0; r < 2; ++r) {
+      const auto &s = skew.slices[r];
+      std::vector<uint8_t> a(s.layout.slot_bytes), b(s.layout.slot_bytes);
+      skew.stage(a.data(), r, cold);
+      skew.stage(b.data(), r, hot);
+      EXPECT(a == b, "unequal staging depends on expert tier");
+      for (unsigned row = 0; row < 4; ++row)
+        EXPECT(std::memcmp(a.data() + s.layout.down_off + row * s.rows * 4,
+                           data.data() + 513 + 2 * 64 + row * 16 + s.first * 4, s.rows * 4) == 0,
+               "wrong columns in unequal cold batch");
+    }
+  }
 }
 
 }  // namespace
