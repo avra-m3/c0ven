@@ -34,6 +34,29 @@ class MissLeases {
     return it->second;
   }
 
+  struct Request {
+    uint32_t id;
+    size_t index;
+  };
+
+  // Resolve a whole bank before binding any row. The ring must fit all distinct IDs.
+  // Rows with the same ID share a lease until retire(), independent of physical completion order.
+  void gather(std::span<const Request> rows, auto parts, auto bind) {
+    if (rows.empty()) return;
+    if (!backing_ || batch_ || !held_.empty()) throw std::logic_error("expert bank unavailable");
+    try {
+      std::vector<uint32_t> ids;
+      for (auto row : rows)
+        if (held_.try_emplace(row.id).second) ids.push_back(row.id);
+      auto batch = read(ids, parts).get();
+      for (size_t i = 0; i < ids.size(); ++i) held_.at(ids[i]) = std::move(batch.leases[i]);
+      for (auto [id, index] : rows) bind(index, std::as_const(held_.at(id)));
+    } catch (...) {
+      retire();
+      throw;
+    }
+  }
+
   // Start the first read before activations arrive. Borrow the grouped, distinct IDs in
   // read order through consume() or cancellation. Output row order belongs to the caller.
   void prefetch(std::span<const uint32_t> ids, auto parts) {
@@ -87,15 +110,16 @@ class MissLeases {
   }
 
  private:
-  void issue(auto &parts) {
+  void issue(auto &parts) { next_ = read(ids_.first(std::min(batch_, ids_.size())), parts); }
+
+  Completion<DiskBacking::Batch> read(std::span<const uint32_t> ids, auto &parts) {
     std::vector<std::vector<DiskSpan>> requests;
-    const auto ids = ids_.first(std::min(batch_, ids_.size()));
     requests.reserve(ids.size());
     for (uint32_t id : ids) {
       const auto spans = parts(id);
       requests.emplace_back(spans.begin(), spans.end());
     }
-    next_ = backing_->prefetch(std::move(requests));
+    return backing_->prefetch(std::move(requests));
   }
 
   DiskBacking *backing_;

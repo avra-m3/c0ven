@@ -45,7 +45,7 @@ std::vector<std::unique_ptr<HostLayer>> bind_experts(const GgufModel &file, cons
 
 std::unique_ptr<shared::ExpertResidency> disk_tier(const GgufModel &file, std::span<const uint32_t> host,
                                                   std::span<const std::unique_ptr<HostLayer>> layers, uint32_t cards,
-                                                  DirectReader::Handles files) {
+                                                  unsigned threads, DirectReader::Handles files) {
   if (host.size() != layers.size()) throw std::invalid_argument("invalid host expert cap count");
   uint64_t max_bytes = 0;
   uint32_t used = 0;
@@ -58,7 +58,7 @@ std::unique_ptr<shared::ExpertResidency> disk_tier(const GgufModel &file, std::s
   constexpr uint64_t page = DirectReader::kAlign;
   const auto stride = ((max_bytes + page - 1) / page + 6) * page;
   const size_t leases = std::max<size_t>(cards, size_t(STEP_MAX_ROWS) * used);
-  return std::make_unique<shared::ExpertResidency>(file.files(), leases, 1, stride, nullptr, 1, std::move(files));
+  return std::make_unique<shared::ExpertResidency>(file.files(), leases, 1, stride, nullptr, threads, std::move(files));
 }
 
 ExpertCache HostLayer::cache_layout(uint32_t width, uint32_t cut) {
@@ -173,15 +173,23 @@ ExpertWeights HostLayer::view(const uint8_t *p) const {
   return view;
 }
 
-ExpertWeights ExpertLeases::get(const HostLayer &layer, uint32_t e) {
-  if (e >= layer.weights.size()) throw std::out_of_range("invalid expert miss");
-  if (layer.weights[e].gate) return layer.weights[e];
-  if (layer.slot_of[e] >= 0) throw std::logic_error("cached expert in miss list");
-  const auto &lease = leases_.acquire(e, [&](uint32_t id) { return layer.spans(id); });
-  ExpertWeights w{lease.part(0).data(), lease.part(1).data(), lease.part(2).data(), layer.down_parts};
+ExpertWeights HostLayer::view(const DiskBacking::Lease &lease) const {
+  ExpertWeights w{lease.part(0).data(), lease.part(1).data(), lease.part(2).data(), down_parts};
   w.row_major_down = true;
-  if (layer.down_parts == 2 && layer.slices[0].rows != layer.slices[1].rows) w.down_parts = 1;
+  if (down_parts == 2 && slices[0].rows != slices[1].rows) w.down_parts = 1;
   return w;
+}
+
+ExpertWeights HostLayer::miss(uint32_t e) const {
+  if (e >= weights.size()) throw std::out_of_range("invalid expert miss");
+  if (!weights[e].gate && slot_of[e] >= 0) throw std::logic_error("cached expert in miss list");
+  return weights[e];
+}
+
+ExpertWeights ExpertLeases::get(const HostLayer &layer, uint32_t e) {
+  auto w = layer.miss(e);
+  if (w.gate) return w;
+  return layer.view(leases_.acquire(e, [&](uint32_t id) { return layer.spans(id); }));
 }
 
 void HostLayer::stage(uint8_t *dst, uint32_t rank, const ExpertWeights &expert) const {

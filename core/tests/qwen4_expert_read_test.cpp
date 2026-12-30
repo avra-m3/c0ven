@@ -132,6 +132,30 @@ void cold_experts() {
   }
   layer.matrices = spans;
   EXPECT(leases.get(layer, 2).down[0] == 193, "the next layer could not reuse the ring");
+  leases.retire();
+  layer.weights[1] = layer.view(data.data());
+  qwen_family::ExpertJobs misses(&store);
+  const auto &jobs = misses.gather(layer, [](auto append) {
+    append(2, 0, 0.25f);
+    append(1, 0, 0.75f);
+    append(2, 1, 1);
+  });
+  EXPECT(jobs.size() == 3 && jobs[0].w == 0.25f && jobs[1].w == 0.75f && jobs[2].tok == 1, "reordered CPU jobs");
+  EXPECT(jobs[1].expert == layer.weights[1] && jobs[0].expert == jobs[2].expert &&
+             jobs[2].expert.row_major_down && jobs[2].expert.down[0] == 193, "changed a job's planes");
+  const auto single_miss = [](auto append) { append(2, 0, 1); };
+  auto other = layer;
+  other.matrices[1].offset = data.size();
+  try {
+    misses.gather(other, single_miss);
+    EXPECT(false, "reused a lease across layers");
+  } catch (const std::runtime_error &) {
+  }
+  other.matrices = spans;
+  other.matrices[2].offset += 8;
+  const auto &next = misses.gather(other, single_miss);
+  EXPECT(next.size() == 1 && next[0].expert.down[0] == 201, "a failed bank leaked jobs or slots");
+  EXPECT(misses.gather(layer, [](auto) {}).empty(), "empty bank retained jobs");
 }
 
 }  // namespace
