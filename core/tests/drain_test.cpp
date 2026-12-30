@@ -11,6 +11,7 @@
 
 namespace {
 bool peer = false;
+unsigned live_lists = 0;
 uint8_t identity[256];
 }
 
@@ -89,8 +90,10 @@ void Runtime::restore(Extent &part) {
 }
 
 List::List(Runtime &rt, uint32_t c, Kind k, bool, bool order)
-    : rt_(rt), card_(c), ordinal_(0), kind_(k), in_order_(order) {}
-List::~List() = default;
+    : rt_(rt), card_(c), ordinal_(0), kind_(k), in_order_(order) {
+  ++live_lists;
+}
+List::~List() { --live_lists; }
 void List::synchronize() {}
 bool List::can_send(const List &other) const { return peer && rt_.context() == other.rt_.context() && !same_device(other); }
 bool List::copy_from(List &from, void *dst, const void *src, size_t bytes) {
@@ -390,6 +393,7 @@ void rollback(bool tight) {
     }
   }
   d.restore();
+  EXPECT(!live_lists, "rollback reported before its transfer reader was destroyed");
   EXPECT(moved == (tight ? 1u : 2u) && inverses == moved, "wrong reverse frontier");
   EXPECT(scratch && old.device_bytes(0) == limit && d.device_peak("A") == limit, "wrong peak or recovery");
   for (unsigned i = 0; i < in.size(); ++i)

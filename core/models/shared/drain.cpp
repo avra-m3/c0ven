@@ -386,6 +386,9 @@ void Drain::restore() {
     for (auto &f : c.frames) put_back(f);
   for (auto &[rt, s] : scratch_)
     if (!s.release && s.rebind) s.rebind();
+  // The caller checks retirement before this Drain goes out of scope.
+  // Only now are the temporary source lists no longer needed for rollback.
+  readers_.clear();
 }
 
 void Drain::commit() {

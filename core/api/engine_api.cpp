@@ -2176,10 +2176,13 @@ engine_status engine_reshard(engine_ctx *e, const engine_target *target, engine_
     try {
       next = e->model->replace(move);
     } catch (...) {
+      // Stay blocked if restoring the source throws or closing any temporary
+      // command list fails. A later move cannot prove those handles are gone.
+      e->release_unconfirmed = true;
       drain.restore();
-      if (retirement.failed()) {
-        e->release_unconfirmed = true;
-        e->error = "placement failed; target GPU cleanup unconfirmed; restart the engine before changing cards";
+      e->release_unconfirmed = retirement.failed();
+      if (e->release_unconfirmed) {
+        e->error = "placement failed; GPU cleanup unconfirmed; restart the engine before changing cards";
         return ENGINE_ERROR;
       }
       throw;
