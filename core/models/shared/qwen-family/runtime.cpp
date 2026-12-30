@@ -329,8 +329,8 @@ void Runtime::load_cards(bool first, Transition *tx) {
   if (df_on_)
     for (auto &card : cards_)
       if (card->last()) load_dflash(*card, tx);
-  // The small, frequently rewritten routing maps use ordinary device allocations.
-  // Updating them through the large packed mapping stalls the copy queue on each swap.
+  // Swap rounds rewrite the small routing maps independently of the weights.
+  // Keep those transfers on the direct USM copy path.
   rt_->end_binding();
   load_experts(first, tx);
   init_kv_host(first);
