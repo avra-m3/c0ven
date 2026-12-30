@@ -329,6 +329,9 @@ void Runtime::load_cards(bool first, Transition *tx) {
   if (df_on_)
     for (auto &card : cards_)
       if (card->last()) load_dflash(*card, tx);
+  // The small, frequently rewritten routing maps use ordinary device allocations.
+  // Updating them through the large packed mapping stalls the copy queue on each swap.
+  rt_->end_binding();
   load_experts(first, tx);
   init_kv_host(first);
   if (first && vision_.limit()) vision_.pack(*rt_, *host_pool_, opt_, slot_state_bytes(), tx ? &tx->source.vision_ : nullptr);
@@ -345,7 +348,6 @@ void Runtime::load_cards(bool first, Transition *tx) {
     info_.host_read_bytes_per_s = tx ? tx->source.info_.host_read_bytes_per_s : measure_host_read();
   }
   record_passes();
-  rt_->end_binding();
   for (uint32_t s = 0; s < opt_.slots; s++) reset_slot(s);
   if (tmax_ && !tx) {
     // One chunk of the largest size, once, because a list's first run is much slower than the next ones. Varied
