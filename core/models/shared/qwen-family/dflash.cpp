@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-#include "ggml-cpu.h"
+#include "cpu/multirow.h"
 #include "models/shared/qwen-family/migration.h"
 #include "models/shared/dflash_migration.h"
 #include "models/shared/dflash_loader.h"
@@ -159,7 +159,7 @@ DfCandidates Runtime::df_submit(const DfBlock *blocks, uint32_t nblocks) {
   const uint32_t lg = ngroups() - 1, C = last_width();
   const auto span = std::span(blocks, nblocks);
   const GgufTensor &te = token_embedding_;
-  const auto to_float = nblocks ? ggml_get_type_traits((ggml_type)te.type)->to_float : nullptr;
+  const auto to_float = nblocks ? row_decoder_for(te.type) : nullptr;
   const shared::DflashPassConfig cfg{C, opt_.slots, dfc_.shape.sliding_window, dfc_.mask_token, dfc_.is_causal, dffirst_};
   const shared::DflashCandidateView cand{df_vocab_, C, std::max(opt_.candidates, selector.top_k),
                                          dtop_idx_, dtop_val_, dtop_n_};

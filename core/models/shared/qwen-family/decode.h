@@ -7,6 +7,7 @@
 #include <cstring>
 #include <immintrin.h>
 
+#include "cpu/multirow.h"
 #include "models/shared/qwen-family/card.h"
 
 namespace engine::qwen_family {
@@ -178,7 +179,7 @@ std::vector<std::vector<Candidate>> Runtime::step_rows(const StepIn *rows, uint3
   plan_->apart = apart ? 1u : 0u;
   plan_->step++;
   const GgufTensor &te = token_embedding_;
-  auto to_float = ggml_get_type_traits((ggml_type)te.type)->to_float;
+  auto to_float = row_decoder_for(te.type);
   const uint32_t E = shape_.embd;  // a local: the plan's writes below may alias a member
   for (uint32_t r = 0; r < n; r++) {
     const uint32_t flags = r + plan_->nhead >= n ? STEP_ROW_LOGITS : 0;
