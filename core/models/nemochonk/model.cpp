@@ -2417,7 +2417,7 @@ std::vector<LayerPlan> Nano::Transition::placement() {
     const auto it = std::find_if(old.begin(), old.end(), [&](const auto &v) { return v.weights.owns(i); });
     if (it == old.end()) throw std::logic_error("missing Nano source bank");
     const auto order = it->weights.order(i);
-    if (!it->adapt_swaps_) {
+    if (!source.adapt_swaps_) {
       plan.push_back({b.layer, gpu, b.experts - gpu, 0, std::vector<uint32_t>(order.begin(), order.end())});
       continue;
     }
