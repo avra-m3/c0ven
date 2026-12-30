@@ -1,5 +1,6 @@
 #include "gguf.h"
 
+#include <emmintrin.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -113,6 +114,25 @@ uint64_t GgufTensor::elements() const {
   uint64_t n = 1;
   for (auto d : shape) n *= d;
   return n;
+}
+
+void unpack_gguf_mxfp4(std::span<uint8_t> matrix) {
+  if (matrix.empty()) return;
+  if (matrix.size() % 17) throw std::invalid_argument("incomplete ggml MXFP4 block");
+  std::vector<uint8_t> scales(matrix.size() / 17);
+  // Each 16-bit lane holds two bytes. Join their low nibbles; shifting first gives the high pair.
+  auto pairs = [](__m128i v) {
+    return _mm_or_si128(_mm_and_si128(v, _mm_set1_epi16(15)),
+                        _mm_and_si128(_mm_srli_epi16(v, 4), _mm_set1_epi16(240)));
+  };
+  for (size_t i = 0; i < scales.size(); ++i) {
+    // The output advances by 16 bytes, the input by 17. Load the whole block before overwriting it.
+    scales[i] = matrix[i * 17];
+    const auto codes = _mm_loadu_si128(reinterpret_cast<const __m128i *>(matrix.data() + i * 17 + 1));
+    const auto packed = _mm_packus_epi16(pairs(codes), pairs(_mm_srli_epi16(codes, 4)));
+    _mm_storeu_si128(reinterpret_cast<__m128i *>(matrix.data() + i * 16), packed);
+  }
+  std::memcpy(matrix.data() + scales.size() * 16, scales.data(), scales.size());
 }
 
 uint64_t ggml_type_bytes(uint32_t type, uint64_t elements) {

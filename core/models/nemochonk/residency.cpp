@@ -307,7 +307,7 @@ Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerP
         return host_->pool;
       }()),
       arena_(host_->pieces),
-      storage_(w.paths, slots, 1, slot_bytes, w.gguf ? unpack_expert : nullptr) {
+      storage_(w.paths, slots, 1, slot_bytes, w.gguf ? unpack_gguf_mxfp4 : nullptr) {
   const auto cards = rt.ncards();
   Descriptors descriptors;
   descriptors.reserve(split.size());
