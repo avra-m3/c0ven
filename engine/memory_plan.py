@@ -1207,17 +1207,21 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         blocks = _vm_blocks(m, o) if o.experts_per_layer is None else (1,) * m.cards
         for devs, (lo, hi) in _groups(m):
             n = largest if o.experts_per_layer is None else min(o.experts_per_layer, largest)
-            for rank, d in enumerate(devs):
-                sizes = m.slots_for(lo, hi, rank, len(devs))
-                stage = m.card_staging_per_uncached[d]
-                block = blocks[d]
-                while n >= 0:
-                    cost = sum(-(-(n * size) // block) * block for size in sizes) + (largest - n) * stage
-                    if cost <= card_free[d]:
+            sizes_by_rank = [m.slots_for(lo, hi, rank, len(devs)) for rank in range(len(devs))]
+            # A smaller cache can enlarge staging without freeing a block. Check
+            # the same count on every rank, even if a larger count fit there.
+            while True:
+                for d, sizes in zip(devs, sizes_by_rank, strict=True):
+                    block = blocks[d]
+                    cost = sum(-(-(n * size) // block) * block for size in sizes)
+                    cost += (largest - n) * m.card_staging_per_uncached[d]
+                    if cost > card_free[d]:
+                        if not n:
+                            raise PlanError(f"card {d}: insufficient memory for aligned experts and prompt staging")
+                        n -= 1
                         break
-                    n -= 1
-                if n < 0:
-                    raise PlanError(f"card {d}: insufficient memory for aligned experts and prompt staging")
+                else:
+                    break
             vram_layers.extend([n] * (hi - lo))
             cached += n * (hi - lo)
             staging_per_card = max(staging_per_card, max(m.card_staging_per_uncached[d] for d in devs) * (largest - n))
