@@ -2,9 +2,10 @@
 #pragma once
 
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <future>
 #include <mutex>
-#include <semaphore>
 #include <thread>
 #include <utility>
 
@@ -44,39 +45,46 @@ template <class T>
 class SerialWorker {
  public:
   ~SerialWorker() {
-    if (thread_.joinable()) post({});
+    {
+      std::lock_guard lock(mu_);
+      stop_ = true;
+    }
+    cv_.notify_one();
   }
 
-  // Concurrent submissions wait for the previous job. The result can outlive the worker.
+  // Concurrent submissions run in FIFO order without blocking the caller. The result can outlive the worker.
   Completion<T> submit(auto fn) {
     std::packaged_task<T()> task(std::move(fn));
-    std::call_once(start_, [this] { thread_ = std::jthread([this] { run(); }); });
-    Completion<T> result(task.get_future());
-    post(std::move(task));
-    return result;
+    auto future = task.get_future();
+    {
+      std::lock_guard lock(mu_);
+      if (!thread_.joinable()) thread_ = std::jthread([this] { run(); });
+      queue_.push_back(std::move(task));
+    }
+    cv_.notify_one();
+    return Completion<T>(std::move(future));
   }
 
  private:
-  void post(std::packaged_task<T()> task) {
-    idle_.acquire();
-    next_ = std::move(task);
-    ready_.release();
-  }
-
   void run() {
     for (;;) {
-      ready_.acquire();
-      if (!next_.valid()) return;
-      next_();
-      next_ = {};
-      idle_.release();
+      std::packaged_task<T()> task;
+      {
+        std::unique_lock lock(mu_);
+        cv_.wait(lock, [this] { return stop_ || !queue_.empty(); });
+        if (queue_.empty()) return;
+        task = std::move(queue_.front());
+        queue_.pop_front();
+      }
+      task();
     }
   }
 
-  std::once_flag start_;
-  std::binary_semaphore idle_{1}, ready_{0};
-  std::packaged_task<T()> next_;
-  std::jthread thread_;  // joins before either semaphore is destroyed
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::deque<std::packaged_task<T()>> queue_;
+  bool stop_ = false;
+  std::jthread thread_;  // joins before mutex, condition variable or queue are destroyed
 };
 
 }  // namespace engine

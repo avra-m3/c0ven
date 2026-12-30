@@ -41,6 +41,12 @@ void synchronous(DiskBacking &disk) {
 }
 
 void streams(DiskBacking &disk) {
+  EXPECT(disk.stream_slots(1, 3) == std::min(disk.capacity(), size_t(2)), "spans did not scale stream window");
+  try {
+    (void)disk.stream_slots(1, 0);
+    EXPECT(false, "accepted zero spans per slot");
+  } catch (const std::invalid_argument &) {
+  }
   std::latch start{2};
   auto rank = [&](uint32_t first) {
     MissLeases owner(&disk, disk.stream_slots(2));
@@ -48,7 +54,9 @@ void streams(DiskBacking &disk) {
     size_t at = 0;
     start.arrive_and_wait();
     owner.prefetch(ids, parts);
-    owner.consume(parts, [&](auto batch, const auto &weights, double) {
+    auto moved = std::move(owner);
+    owner.consume(parts, [](auto, auto &, double) { EXPECT(false, "moved-from owner still active"); });
+    moved.consume(parts, [&](auto batch, const auto &weights, double) {
       for (size_t i = 0; i < batch.size(); ++i)
         EXPECT(weights.leases[i].part(0).front() == ids[at++], "ranks exchanged leases");
     });

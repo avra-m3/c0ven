@@ -123,7 +123,7 @@ void Runtime::fetch_experts(uint32_t dev, const std::vector<std::vector<uint32_t
   std::optional<ze::List> copy;
   if (!P.stage_cpu) copy.emplace(*rt_, dev, ze::List::immediate, true);
   auto *backing = cold_ ? &cold_->backing() : nullptr;
-  const auto slots = backing ? backing->stream_slots(ncards_) : 0;
+  const auto slots = backing ? backing->stream_slots(ncards_, std::tuple_size_v<decltype(HostLayer::matrices)>) : 0;
   auto one = [&](const HostLayer &hl, uint8_t *slot, uint32_t e, const ExpertWeights &weights) {
     const auto offset = (slot - P.stage) + uint64_t(hl.stage_of[e]) * hl.stg_bytes;
     uint8_t *to = P.stage_cpu ? P.stage_cpu + offset : P.stage_upload;
@@ -164,7 +164,7 @@ void Runtime::fetch_experts(uint32_t dev, const std::vector<std::vector<uint32_t
       done[e] = 1;
     }
     wait(routed);
-    const uint32_t *cnt = P.routed + banks_->offsets()[l];
+    const std::span<const uint32_t> cnt(P.routed + banks_->offsets()[l], shape_.experts);
     hl.stage_routed(cnt, done, cpu_rows, shared::MissLeases(backing, slots),
                     [&](uint32_t e, const auto &w) { one(hl, slot, e, w); });
     if (P.stage_cpu) (void)ze::readback_mapped_byte(P.stage_cpu, wb);
