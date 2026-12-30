@@ -303,7 +303,19 @@ For the Qwen decoders:
 | The token embedding | In host memory for lookup |
 | Experts no card caches | In the host arena or on disk. In RAM the down projection packs each rank's columns together |
 
-[The Qwen placement rules](../engine/models/qwen_family.py) assign each tensor to a split.
+[The Qwen placement rules](../engine/models/qwen_family.py) first try to use spare memory for
+experts and the vocabulary head while keeping recurrent work even. If that buys no more residency
+or leaves KV in host memory, the planner also tries moving recurrent groups.
+
+In a prompt, both Qwen ranks have every routed input. The rank with more channels of each cached
+expert takes fewer channels of each uncached one. It stages the other rank's slice from the arena
+or disk and uses that slice's offsets and product widths. The two ranks still compute each channel
+once. Cached and staged products run in sequence and share scratch sized for the wider slice.
+Each staging slot uses its own rank's staged width. With equal widths neither rank switches slices.
+
+For a split residual, the outputs of attention, DeltaNet and the experts write the peer's rows only
+to its exchange buffer. Each rank adds the two contributions in rank order. Before the residual
+splits or without peer access, both ranks need every row.
 
 ```mermaid
 %%{init: {"theme": "base", "themeVariables": {"fontSize": "14px", "lineColor": "#8b5cf6", "textColor": "#ffffff", "titleColor": "#8b5cf6", "clusterBkg": "transparent", "clusterBorder": "#8b5cf6", "edgeLabelBackground": "#6d28d9"}, "flowchart": {"curve": "basis", "nodeSpacing": 40, "rankSpacing": 44, "padding": 16}}}%%
@@ -436,8 +448,13 @@ A change waits on the engine thread only for the copies of the experts that stay
 move on a thread beside the next steps, since no list reads them
 ([ADR-0048](adr/0048-the-kv-splits-blocks-move-beside-the-steps.md)).
 
-A swap copies the expert leaving the cards into the arena place of the one coming in. Every staging slot of the
-prompt path keeps its arena piece, so its copy list, recorded once at load, stays valid
+In an ordinary Qwen cache swap, the expert leaving the cards takes the arena place of the one coming in.
+The swap workers read its matrices through the original `O_DIRECT` handles, with at most one staging
+slot per worker. These slots last one round. A model with a disk tier uses its own promotion slot instead.
+A [change of cards](adr/0140-live-card-placement.md) first joins the workers, then moves resident experts
+from their current locations without reading those matrices from the file.
+
+Each prompt staging slot keeps its arena piece, so its copy list, recorded once at load, stays valid
 ([the record](measurements/MEASUREMENTS.md#2026-10-17-swaps-keep-the-copies)). That copy runs on a thread of its own behind the
 next steps, and until it ends the CPU reads the leaving expert from the spare piece the swap thread filled; a prompt
 chunk waits for it. When the pool and the cache share the cards, the staged set grows and shrinks with the cache: the

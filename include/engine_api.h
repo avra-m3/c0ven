@@ -117,6 +117,8 @@ typedef struct {
 /* One active rank. Layer and tensor ranges are half-open, in logical order. Layers are
  * checkpoint blocks. keys counts recurrent key groups, q and kv attention heads (a
  * replicated head has the same range on both ranks). Missing projections have empty ranges.
+ * ff describes cached expert channels. In Qwen pairs with unequal ff widths, each rank
+ * stages the other rank's ff range for uncached prompt experts.
  * peer is one for direct exchange. cached_experts counts IDs in the group. expert_bytes
  * and host_expert_bytes count this rank's share of resident experts on the device and
  * in RAM, excluding padding, vacant slots and scratch. These are placement-time values. */
