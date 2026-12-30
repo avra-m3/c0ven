@@ -1,7 +1,9 @@
 // Lossless split/merge of resident byte planes. The staging allocation lives only for a drain.
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <span>
 #include <vector>
@@ -46,6 +48,11 @@ class Transfer {
   // Each quantized field moves independently: never decode a value or round a scale.
   void matrix(uint32_t type, MatrixShard dst, std::span<const MatrixShard> src, uint32_t first,
               bool columns = false, uint32_t repeats = 1);
+  // A changed slot layout can need many short stripes per rank. Bring each device slot
+  // across once and cut it on the host when both sides fit the existing bounce buffer.
+  using Slots = std::span<const Region>;
+  using Sizes = std::array<size_t, 2>;
+  void repack(Slots src, Sizes from, Slots dst, Sizes to, const std::function<void(Slots, Slots)> &cut);
   uint64_t direct_bytes() const { return direct_; }
   uint64_t peer_bytes() const { return peer_; }
   uint64_t bounced_bytes() const { return bounced_; }

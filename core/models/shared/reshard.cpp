@@ -106,6 +106,50 @@ void Transfer::copy(Region dst, Region src, size_t width, size_t n, size_t dp, s
   }
 }
 
+void Transfer::repack(Slots src, Sizes from, Slots dst, Sizes to, const std::function<void(Slots, Slots)> &cut) {
+  if (src.empty() || src.size() > from.size() || dst.empty() || dst.size() > to.size())
+    throw std::invalid_argument("invalid expert slot count");
+  size_t bytes = 0;
+  auto fits = [&](Slots slots, Sizes sizes) {
+    for (size_t i = 0; i < slots.size(); ++i) {
+      if (!slots[i].list) continue;
+      if (sizes[i] > staging - bytes) return false;
+      bytes += sizes[i];
+    }
+    return true;
+  };
+  // Oversize slots use the ordinary tiled transfer. Nothing may borrow the buffer
+  // for a device-to-device operation while it holds the input or output of a cut.
+  if (!fits(src, from) || !fits(dst, to) || !bytes) return cut(src, dst);
+  if (buffer_.empty()) buffer_.resize(staging);
+  uint8_t *next = buffer_.data();
+  auto stage = [&](Slots slots, Sizes sizes) {
+    std::array<Region, 2> parts{{{nullptr, nullptr}, {nullptr, nullptr}}};
+    for (size_t i = 0; i < slots.size(); ++i) {
+      parts[i] = slots[i];
+      if (slots[i].list) {
+        parts[i] = {nullptr, next};
+        next += sizes[i];
+      }
+    }
+    return parts;
+  };
+  const auto in = stage(src, from), out = stage(dst, to);
+  size_t read = 0, written = 0;
+  for (size_t i = 0; i < src.size(); ++i) {
+    if (!src[i].list) continue;
+    copy(in[i], src[i], from[i]);
+    read += from[i];
+  }
+  cut({in.data(), src.size()}, {out.data(), dst.size()});
+  for (size_t i = 0; i < dst.size(); ++i) {
+    if (!dst[i].list) continue;
+    copy(dst[i], out[i], to[i]);
+    written += to[i];
+  }
+  bounced_ += std::min(read, written);
+}
+
 void Transfer::stripes(Region dst, std::span<const Stripe> src, size_t first, size_t width, size_t n) {
   if (!width || !n || src.empty() || src.size() > 2 || first > SIZE_MAX - width)
     throw std::invalid_argument("invalid tensor stripe");

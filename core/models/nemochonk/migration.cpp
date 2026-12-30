@@ -52,16 +52,18 @@ void move_mxfp4(shared::Transfer &copy, ExpertPartition from, std::span<const Re
     for (uint32_t r = 0; r < output.size(); ++r) copy.copy(output[r], input[r], from.bytes(r));
     return;
   }
-  for (uint32_t field : {0, 1, 2, 3}) {
-    const auto rows = field < 2 ? 1u : Router::latent;
-    const size_t pitch = (field % 2 ? planes.gate_scales : planes.gate) / rows;
-    const size_t offset = (field / 2) * (Experts::slot_bytes / 2) + (field % 2) * planes.gate;
-    std::vector<Stripe> parts;
-    for (uint32_t r = 0; r < input.size(); ++r)
-      parts.push_back({input[r].at(from.part(offset, r)), from.part(pitch, r)});
-    for (uint32_t r = 0; r < output.size(); ++r)
-      copy.stripes(output[r].at(to.part(offset, r)), parts, to.start(pitch, r), to.part(pitch, r), rows);
-  }
+  copy.repack(input, {from.bytes(0), from.bytes(1)}, output, {to.bytes(0), to.bytes(1)}, [&](auto in, auto out) {
+    for (uint32_t field : {0, 1, 2, 3}) {
+      const auto rows = field < 2 ? 1u : Router::latent;
+      const size_t pitch = (field % 2 ? planes.gate_scales : planes.gate) / rows;
+      const size_t offset = (field / 2) * (Experts::slot_bytes / 2) + (field % 2) * planes.gate;
+      std::vector<Stripe> parts;
+      for (uint32_t r = 0; r < in.size(); ++r)
+        parts.push_back({in[r].at(from.part(offset, r)), from.part(pitch, r)});
+      for (uint32_t r = 0; r < out.size(); ++r)
+        copy.stripes(out[r].at(to.part(offset, r)), parts, to.start(pitch, r), to.part(pitch, r), rows);
+    }
+  });
 }
 
 Rebind::Rebind(shared::Drain &guard, std::span<ResidentView> old, ze::Runtime &runtime, Residency &weights,
