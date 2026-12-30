@@ -62,21 +62,27 @@ struct HostLayer : ExpertMap {
   ExpertCache cache_layout(uint32_t width);
   void stage(uint8_t *dst, uint32_t rank, const ExpertWeights &expert) const;
   // After routing, read only the requested disk experts. Fill the rest of the stage from RAM meanwhile.
-  void stage_routed(const uint32_t *count, std::span<const uint8_t> done, uint32_t cpu_rows,
+  void stage_routed(std::span<const uint32_t> count, std::span<const uint8_t> done, uint32_t cpu_rows,
                     shared::MissLeases reads, const std::function<void(uint32_t, const ExpertWeights &)> &emit) const;
 };
 
-// One layer's CPU jobs borrow a lease per distinct cold expert until compute_many returns.
-class ExpertLeases {
+class ExpertJobs {
  public:
-  explicit ExpertLeases(shared::ExpertResidency *store) : leases_(store ? &store->backing() : nullptr) {}
-  // Bind resident weights now and disk weights at resolve(), before the CPU reads any job.
-  void append(const HostLayer &layer, uint32_t expert, uint32_t row, float weight);
-  const std::vector<CpuExperts::Job> &resolve(const HostLayer &layer);
-  void retire() noexcept {
+  explicit ExpertJobs(shared::ExpertResidency *store) : leases_(store ? &store->backing() : nullptr) {}
+
+  // Expert IDs are local to one layer. The jobs and their disk views last until the next gather.
+  const std::vector<CpuExperts::Job> &gather(const HostLayer &layer, auto route) {
     jobs_.clear();
     pending_.clear();
     leases_.retire();
+    route([&](uint32_t id, uint32_t row, float weight) {
+      const auto w = layer.miss(id);
+      if (!w.gate) pending_.push_back({id, jobs_.size()});
+      jobs_.push_back({w, row, weight});
+    });
+    leases_.gather(pending_, [&](uint32_t id) { return layer.spans(id); },
+                   [&](size_t i, const auto &lease) { jobs_[i].expert = layer.view(lease); });
+    return jobs_;
   }
 
  private:

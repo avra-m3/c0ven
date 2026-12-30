@@ -99,16 +99,18 @@ DiskBacking::Lease DiskBacking::acquire(std::span<const DiskSpan> spans) {
   return lease;
 }
 
-size_t DiskBacking::stream_slots(size_t streams) const {
-  if (!streams || streams > capacity()) throw std::invalid_argument("invalid disk stream count");
+size_t DiskBacking::stream_slots(size_t streams, size_t spans) const {
+  if (!streams || streams > capacity() || !spans) throw std::invalid_argument("invalid disk stream count");
+  const size_t window = (size_t(reader_.pool().size()) + spans - 1) / spans;
   // Two windows let one batch occupy the readers while its predecessor uploads.
-  return std::min(capacity() / streams, 2 * size_t(reader_.pool().size()));
+  return std::min(capacity() / streams, 2 * window);
 }
 
 Completion<DiskBacking::Batch> DiskBacking::prefetch(std::vector<std::vector<DiskSpan>> requests) {
   if (requests.empty() || requests.size() > slots_.size()) throw std::invalid_argument("invalid disk batch size");
   using Clock = std::chrono::steady_clock;
-  return worker_.submit([this, batch = std::move(requests), start = Clock::now()]() mutable {
+  return worker_.submit([this, batch = std::move(requests)]() mutable {
+    const auto start = Clock::now();
     // A decode often needs only one expert. Let its disjoint planes use the pool
     // concurrently. Slot ownership and part storage stay fixed until all reads join.
     struct Read {
