@@ -341,13 +341,13 @@ void Runtime::load_card(Card &card, Transition *tx) {
   // The decode step's buffers, for STEP_MAX_ROWS rows.
   constexpr size_t W = STEP_MAX_ROWS;
   auto fbuf = [&](size_t n) { return upload<float>(card, nullptr, W * n * 4); };
-  // The indexer's scores of this card's blocks (idx_score's row stride), the attention's parts and the head's
-  // logits are used in turn: the scores until a layer's candidates are taken, the parts in that layer's attention
-  // after them, the logits after the last layer, in the draft layer's pass and the MTP pass alike. They share one
-  // buffer, so the step's rows past 8 take less of the room the expert cache has.
+  // The indexer, attention, routed experts and head take turns in both decode and MTP.
+  // The experts need two disjoint regions, after attention merges and before the head runs.
+  const uint32_t ff = card.last() && mtp_shape_ ? std::max(card.ff, mtp_split_.ff) : card.ff;
+  const size_t expert_h = (size_t)shape_.used * ff, expert_y = (size_t)shape_.used * shape_.embd;
   const size_t nbl = (opt_.max_ctx / shape_.idx_block + C - 1) / C;
   const size_t att_row = (size_t)card.nq * shape_.att_splits() * (shape_.att_key + 2);  // attn_split's parts
-  float *turns = fbuf(std::max({nbl, att_row, (size_t)card.vocab_n}));
+  float *turns = fbuf(std::max({nbl, att_row, expert_h + expert_y, (size_t)card.vocab_n}));
   load_exchanges(card);
   card.n = fbuf(shape_.hc_dim());
   card.plan = upload<StepPlan>(card, nullptr, sizeof(StepPlan));
@@ -386,10 +386,8 @@ void Runtime::load_card(Card &card, Transition *tx) {
   card.nmiss = upload<uint32_t>(card, nullptr, shape_.layers * W * 4);
   card.groups = reinterpret_cast<MoeGroup *>(upload<uint8_t>(card, nullptr, W * shape_.used * sizeof(MoeGroup)));
   card.ngroups = upload<uint32_t>(card, nullptr, 4);
-  // The MTP layer reuses these buffers and may have a wider local projection.
-  const uint32_t ff = card.last() && mtp_shape_ ? std::max(card.ff, mtp_split_.ff) : card.ff;
-  card.h = fbuf((size_t)shape_.used * ff);
-  card.y = fbuf((size_t)shape_.used * shape_.embd);
+  card.h = turns;
+  card.y = turns + W * expert_h;
   card.shg = fbuf(ff);
   card.shu = fbuf(ff);
   card.shh = fbuf(ff);
@@ -429,11 +427,8 @@ void Runtime::load_experts(bool first, Transition *tx) {
   std::vector<uint64_t> budget(ncards_);
   for (auto &card : cards_) {
     const uint64_t total = card_vram_[card->dev];
-    const auto b = rt_->binding(card->dev);
-    uint64_t end = align256(b.used);
-    for (uint32_t l = card->l0; l < card->l1; ++l)
-      end += (tmax_ ? 2 : 1) * align256(banks_->target()[l].experts * sizeof(int32_t));
-    const uint64_t maps = shared::vm_cdiv(end, b.page) * b.page - b.backed;
+    const uint64_t entries = banks_->offsets()[card->l1] - banks_->offsets()[card->l0];
+    const uint64_t maps = (tmax_ ? 2 : 1) * entries * sizeof(int32_t);
     const uint64_t used = rt_->device_bytes(card->dev) + maps;
     const uint64_t free = total > used + opt_.reserve_bytes ? total - used - opt_.reserve_bytes : 0;
     info_.expert_budget[card->dev] = free;

@@ -35,6 +35,10 @@ import the next mapping. A transfer between devices writes to an idle exchange b
 on a verified pair. The context change takes place on a single device. Without that
 path, transfers pass through bounded host storage.
 
+Qwen's decode and draft passes use the same working space for index scores, attention
+parts, routed products and logits. They run in that order. The frequently updated
+expert maps use separate device allocations, not the packed weight mapping.
+
 A fixed cache keeps the profile priority of every expert, independently of its slot.
 The highest priorities get the available slots in each new placement. Only then are
 those experts sorted by ID for loading. Returning to the same capacity restores the
