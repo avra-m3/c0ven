@@ -52,13 +52,18 @@ class DiskBacking {
   Lease acquire(std::span<const DiskSpan> spans);
   size_t capacity() const { return slots_.size(); }
 
+  // Per-stream slot budget for overlapping disk reads with staging. All concurrent
+  // streams must use the same count. Throws if there is not even one slot per stream.
+  size_t stream_slots(size_t streams, size_t spans = 1) const;
+
   struct Batch {
     std::vector<Lease> leases;
-    double seconds;  // worker time from submission to completion, excluding any wait by the consumer
+    double seconds;  // worker time for this batch, excluding queue wait and consumer wait
     std::chrono::steady_clock::time_point begin, end;
   };
-  // Issue one batch of misses in input order. Until the result is collected or discarded, keep
-  // the backing and reader alive and give the batch exclusive use of the reader's pool.
+  // Issue one batch in input order. Concurrent submissions to this backing share its worker.
+  // Until all results are collected or discarded, keep the backing and reader alive and give
+  // this worker exclusive use of the reader's pool.
   Completion<Batch> prefetch(std::vector<std::vector<DiskSpan>> requests);
 
  private:

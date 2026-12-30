@@ -61,17 +61,9 @@ struct HostLayer : ExpertMap {
   // Bind the down split and staging offsets before placement. All ranks use the same slot layout.
   ExpertCache cache_layout(uint32_t width);
   void stage(uint8_t *dst, uint32_t rank, const ExpertWeights &expert) const;
-};
-
-// Prompt staging borrows one expert at a time.
-class ExpertLeases {
- public:
-  explicit ExpertLeases(shared::ExpertResidency *store) : leases_(store ? &store->backing() : nullptr) {}
-  ExpertWeights get(const HostLayer &layer, uint32_t expert);
-  void retire() noexcept { leases_.retire(); }
-
- private:
-  shared::MissLeases leases_;
+  // After routing, read only the requested disk experts. Fill the rest of the stage from RAM meanwhile.
+  void stage_routed(std::span<const uint32_t> count, std::span<const uint8_t> done, uint32_t cpu_rows,
+                    shared::MissLeases reads, const std::function<void(uint32_t, const ExpertWeights &)> &emit) const;
 };
 
 class ExpertJobs {
