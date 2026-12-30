@@ -14,6 +14,7 @@ from engine.safetensors import index_path, is_safetensors, read_json
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from engine.models.qwen_family import MemorySizer
     from engine.models.shared.packing import Fields
 
 
@@ -148,10 +149,10 @@ def _read(path: Path) -> VisionShape:
 
 
 def planner_with_vision(
-    options: PlanOptions, table: TensorTable, resize: Callable[[PlanOptions, bool], ModelMemory]
+    options: PlanOptions, table: TensorTable, prepare: Callable[[PlanOptions], MemorySizer]
 ) -> Callable[[PlanOptions], MemoryPlan]:
     """Read the selected projector once. Return a planner for its host and first-group device allocations.
-    resize(options, spread_keys) sizes a text layout, with optional capacity-weighted recurrent keys.
+    prepare(options) sizes a text layout once for the equal and capacity-weighted cuts.
     Use `table` for the text embedding width. Raise ValueError on mismatch or PlanError for an infeasible plan.
     """
     shape = _read(options.vision) if options.vision and not isinstance(options.vision, bool) else None
@@ -170,10 +171,12 @@ def planner_with_vision(
             )
         return plan(m, o)
 
-    def balanced(o: PlanOptions) -> ModelMemory:
-        return resize(o, False)
-
     def replan(target: PlanOptions) -> MemoryPlan:
+        resize = prepare(target)
+
+        def balanced(o: PlanOptions) -> ModelMemory:
+            return resize(o.equal, False)
+
         memory = balanced(target)
         if not memory.ranks:
             return size(memory, target)
@@ -183,10 +186,10 @@ def planner_with_vision(
             fast = choose_split(memory, target, balanced, size)
         except PlanError:
             # The balanced fit has already failed for these exact options.
-            return size(resize(target, True), target)
+            return size(resize(target.equal, True), target)
         if not fast.streamed_kv_bytes and (fast.ranks or fast.experts_cached == fast.experts_total):
             return fast
-        extra = resize(target, True)
+        extra = resize(target.equal, True)
         if extra.ranks == memory.ranks:
             return fast
         try:

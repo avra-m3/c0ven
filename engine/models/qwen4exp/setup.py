@@ -14,14 +14,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from engine.api.interface import OpenConfig
-from engine.memory_plan import MemoryPlan, ModelMemory, PlanOptions
-from engine.models.qwen4exp.memory import model_memory
+from engine.memory_plan import MemoryPlan, PlanOptions
+from engine.models.qwen4exp.memory import memory_sizer
 from engine.models.qwen4exp.split import split_of
 from engine.models.qwen4exp.tensors import TensorTable, from_tsv
 from engine.models.qwen4exp.turns import ChatTokens
 from engine.models.qwen4exp.turns import checkpoint_rule as rule_of
 from engine.models.qwen_family import (
     CPU_WORKERS,
+    MemorySizer,
     decoder_table,
     draft_dir,
     file_table,
@@ -67,19 +68,17 @@ def _planner(
     else:
         shapes, mtp_expert_bytes = ({} if served else None), None
 
-    def size(o: PlanOptions, spread_keys: bool) -> ModelMemory:
-        return model_memory(
+    def prepare(o: PlanOptions) -> MemorySizer:
+        return memory_sizer(
             table,
             o.cards,
             shapes,
             card_vram=o.group_vram,
             devices=o.devices,
-            equal=o.equal,
-            spread_keys=spread_keys,
             mtp_expert_bytes=mtp_expert_bytes,
         )
 
-    return planner_with_vision(options, table, size)
+    return planner_with_vision(options, table, prepare)
 
 
 @lru_cache(maxsize=4)
