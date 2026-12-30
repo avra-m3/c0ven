@@ -8,6 +8,7 @@ namespace {
 using namespace engine;
 unsigned frees, launches, submissions;
 bool lose_device, drop_store;
+bool deny_map, mapped;
 uint32_t *destination, bias;
 uint32_t storage[4][1024];
 unsigned allocated;
@@ -81,6 +82,18 @@ ze_result_t ZE_APICALL zeMemFree(ze_context_handle_t, void *) {
   ++frees;
   return lose_device ? ZE_RESULT_ERROR_DEVICE_LOST : ZE_RESULT_SUCCESS;
 }
+ze_result_t ZE_APICALL zeVirtualMemMap(ze_context_handle_t, const void *, size_t, ze_physical_mem_handle_t, size_t,
+                                       ze_memory_access_attribute_t) {
+  EXPECT(!mapped, "replaced an existing mapping");
+  if (deny_map) return ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY;
+  mapped = true;
+  return ZE_RESULT_SUCCESS;
+}
+ze_result_t ZE_APICALL zeVirtualMemUnmap(ze_context_handle_t, const void *, size_t) {
+  EXPECT(mapped, "unmapped an absent block");
+  mapped = false;
+  return ZE_RESULT_SUCCESS;
+}
 ze_result_t ZE_APICALL zeModuleCreate(ze_context_handle_t, ze_device_handle_t, const ze_module_desc_t *,
                                       ze_module_handle_t *, ze_module_build_log_handle_t *) {
   return ZE_RESULT_SUCCESS;
@@ -113,6 +126,30 @@ ze_result_t destroy() {
   EXPECT(handles, "destroyed an unowned handle");
   --handles;
   return fail_close ? ZE_RESULT_ERROR_INVALID_ARGUMENT : ZE_RESULT_SUCCESS;
+}
+
+void map_retry(ze::Runtime &rt) {
+  void *base = storage[0];
+  auto block = reinterpret_cast<ze_physical_mem_handle_t>(storage[1]);
+  const size_t bytes = sizeof(storage[0]);
+  deny_map = true;
+  try {
+    rt.vm_map(base, bytes, block);
+    EXPECT(false, "ignored failed device mapping");
+  } catch (const std::runtime_error &) {
+    EXPECT(!mapped, "unexpected mapping after rejection");
+  }
+  deny_map = false;
+  rt.vm_map(base, bytes, block);
+  try {
+    rt.vm_map(base, bytes, block);
+    EXPECT(false, "allowed duplicate mapping");
+  } catch (const std::logic_error &) {
+    EXPECT(mapped, "lost original mapping");
+  }
+  rt.vm_unmap(base, bytes);
+  rt.vm_map(base, bytes, block);
+  rt.vm_unmap(base, bytes);
 }
 
 void partial_creation(ze::Runtime &rt) {
@@ -209,6 +246,7 @@ int main(int argc, char **) {
   unsetenv("ENGINE_NO_P2P");
   ze::Runtime rt(2);
   partial_creation(rt);
+  map_retry(rt);
   ze::Library lib(rt);
   std::string why;
   // Flash-Next and Qwen4 call the runtime directly, including the host fallback.
