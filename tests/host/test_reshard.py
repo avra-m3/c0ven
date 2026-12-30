@@ -103,6 +103,30 @@ def test_group_cost_and_non_adjacent_links(monkeypatch: pytest.MonkeyPatch):
     assert members(cards[:2], limits[:2], original=2) == ((0,), (1,))
 
 
+def test_unusable_target_does_not_search_for_different_request_settings(monkeypatch: pytest.MonkeyPatch):
+    cards = [host.Card("test", d, 24 * GIB, 0, 0, 0, -1, -1, -1) for d in (A, B)]
+    options = plan_options(cards=2, usable_vram=24 * GIB, card_vram=(24 * GIB,) * 2, slots=2, context=4096)
+    config, plan = open_config(None, options)
+    config = replace(config, ranks=bind(cards, plan))
+    control = Controller(Inventory.read(cards, None), options, config, plan, False, facts_of(config))
+
+    def unexpected(*_args: object) -> None:
+        pytest.fail("searched restart options")
+
+    monkeypatch.setattr("engine.memory_plan._what_fits", unexpected)
+    for limits, why in (
+        ((24 * GIB, GIB), "reserve"),
+        ((24 * GIB, 4 * GIB), "target rank 1"),
+        ((4 * GIB, 24 * GIB), "target rank 0"),
+    ):
+        reply = control.prepare(protocol.Reshard((A, B), limits))
+        assert isinstance(reply, protocol.Placement)
+        assert reply.phase == "failed"
+        assert why in str(reply.data["error"])
+    assert control.config is config
+    assert control.plan is plan
+
+
 def test_refuse_peak_even_when_both_endpoints_fit():
     cards = [host.Card("test", d, 24 * GIB, 0, 0, 0, -1, -1, -1) for d in (A, B)]
     inventory = Inventory.read(cards, None)

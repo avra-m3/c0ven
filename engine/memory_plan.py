@@ -864,18 +864,21 @@ def plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
     try:
         p = _plan(m, o)
     except PlanError as exc:
-        if not exc.args[0].startswith("the cards are"):
+        # Live requests keep their slots, context and drafter. Searching for
+        # smaller startup configurations would compete with those requests.
+        if o.live or not exc.args[0].startswith("the cards are"):
             raise
         raise PlanError(f"{exc} {_what_fits(m, o, _plan_limit(m, o))}") from None
     limit = _plan_limit(m, o)
     if limit is not None and p.host_bytes > limit:
-        raise PlanError(
+        reason = (
             f"the engine needs {p.host_bytes / GIB:.1f} GiB of host memory ({p.pinned_bytes / GIB:.1f} GiB pinned: "
             f"arena {p.arena_bytes / GIB:.1f}, streamed KV {p.streamed_kv_bytes / GIB:.1f}, checkpoints "
             f"{p.checkpoint_bytes / GIB:.1f}; working set {o.host_working / GIB:.1f}, an estimate"
             f"{f'; Engram cache and staging rings {p.host_caches_bytes / GIB:.1f}' if p.host_caches_bytes else ''}), "
-            f"over the {limit / GIB:.1f} GiB {_limit_name(_after_floor(m.ssd_headroom, o))}. {_what_fits(m, o, limit)}"
+            f"over the {limit / GIB:.1f} GiB {_limit_name(_after_floor(m.ssd_headroom, o))}."
         )
+        raise PlanError(reason if o.live else f"{reason} {_what_fits(m, o, limit)}")
     return p
 
 
@@ -1181,6 +1184,12 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
     )
     free = min(card_free)
     if free < 0:
+        if o.live:
+            i = card_free.index(free)
+            raise PlanError(
+                f"target rank {i} is {-free:,} B short before any expert: "
+                f"needs {vrams[i] - free:,} B, limit {vrams[i]:,} B"
+            )
         staging = f", prompt staging {m.prompt_staging_per_card / GIB:.2f}" if m.prompt_staging_per_card else ""
         raise PlanError(
             f"the cards are {-free:,} B short before any expert: each has {vram / GIB:.2f} GiB, and the weights take "
