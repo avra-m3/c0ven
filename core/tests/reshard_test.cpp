@@ -51,16 +51,16 @@ void round_trip(uint32_t type, bool columns, uint32_t repeats, uint32_t cut) {
   unpack_weight(layout, type, back.data(), rows, cols, packed.data());
   EXPECT(raw == packed, "type %u: source bytes lost", type);
 }
-void expert_trip(uint32_t ga, uint32_t dn) {
+void expert_trip(uint32_t ga, uint32_t dn, uint32_t F, uint32_t cut) {
   using namespace engine::qwen_family;
-  constexpr uint32_t E = 512, F = 2048;
+  constexpr uint32_t E = 512;
   const ExpertBank bank{0, 0, 1, 1, E, F, E};
-  auto bytes = [](uint32_t t) { return uint64_t(E) * F / quant_block_values(t) * quant_block_bytes(t); };
+  auto bytes = [F](uint32_t t) { return uint64_t(E) * F / quant_block_values(t) * quant_block_bytes(t); };
   const GgufTensor g{"gate", ga, {E, F, 1}, 0, 0, bytes(ga)}, d{"down", dn, {F, E, 1}, 0, 0, bytes(dn)};
   HostLayer full(bank, g, g, d), pair(bank, g, g, d), reverse(bank, g, g, d);
   full.cache_layout(1);
-  pair.cache_layout(2, 768);
-  reverse.cache_layout(2, 1280);
+  pair.cache_layout(2, cut);
+  reverse.cache_layout(2, F - cut);
   Buffer raw(2 * bytes(ga) + bytes(dn)), split(raw.size()), back(raw.size());
   for (size_t i = 0; i < raw.size(); ++i) raw[i] = uint8_t((i * 59 + i / 137) % 251);
   Transfer t;
@@ -76,6 +76,18 @@ void expert_trip(uint32_t ga, uint32_t dn) {
   auto one = dest(full, a), left = dest(pair, b), right = dest(reverse, c);
   reshard_expert(t, {full, {}, full.view(raw.data())}, pair, left, nullptr);
   reshard_expert(t, {pair, left, {}}, reverse, right, nullptr);
+  // Check every packed down row before rejoining: opposite offset mistakes in
+  // the two directions could otherwise pass a round trip.
+  const auto pitch = bytes(dn) / E;
+  for (uint32_t r = 0; r < 2; ++r) {
+    const auto first = r ? F - cut : 0, width = r ? cut : F - cut;
+    const auto row = pitch * width / F;
+    Buffer local(row * E);
+    unpack_weight(WeightLayout::quant_runs, dn, c[r].data() + reverse.slices[r].layout.down_off, E, width, local.data());
+    for (uint32_t i = 0; i < E; ++i)
+      EXPECT(!std::memcmp(local.data() + i * row, raw.data() + 2 * bytes(ga) + i * pitch + first * pitch / F, row),
+             "wrong down slice for type %u, rank %u, row %u", dn, r, i);
+  }
   reshard_expert(t, {reverse, right, {}}, full, one, nullptr);
   reshard_expert(t, {full, one, {}}, pair, {}, split.data());
   reshard_expert(t, {pair, {}, pair.view(split.data())}, full, {}, back.data());
@@ -190,8 +202,10 @@ int main() {
   }
   spill_recovery();
   nano_trip();
-  expert_trip(QT_IQ3_S, QT_IQ4_XS);
-  expert_trip(QT_Q8_0, QT_Q2_0);
+  expert_trip(QT_IQ3_S, QT_IQ4_XS, 2048, 768);
+  expert_trip(QT_Q8_0, QT_Q2_0, 2048, 768);
+  expert_trip(QT_Q4_K, QT_Q6_K, 768, 512);    // three quantization blocks
+  expert_trip(QT_IQ3_S, QT_IQ4_NL, 576, 256);  // nine prompt tiles
   for (uint32_t type : {QT_BF16, QT_Q2_0, QT_IQ3_S, QT_IQ4_XS, QT_Q8_0, QT_IQ4_NL})
     for (bool columns : {false, true})
       for (uint32_t n : {1, 3, 6})
