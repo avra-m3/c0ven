@@ -5,6 +5,7 @@
 
 #include "models/qwen4/kernel_sizes.h"
 #include "models/qwen4/layout.h"
+#include "models/shared/groups.h"
 #include "models/shared/qwen-family/packed_weights.h"
 #include "models/qwen4/shape.h"
 #include "qwen_shape_fixture.h"
@@ -98,6 +99,26 @@ int main() {
     const auto bad = file.mismatches(m, t);
     EXPECT(names(bad, "blk.0.attn_qkv_gate.weight") && names(bad, "blk.0.ssm_beta_alpha.weight"),
            "both packed GDN projections must agree with the head counts");
+  }
+
+  {
+    auto m = file.metadata();
+    m["qwen4exp.expert_feed_forward_length"] = (int64_t)768;
+    m["qwen4exp.expert_shared_feed_forward_length"] = (int64_t)768;
+    auto t = file.tensors(file.experts, file.layers, 768);
+    t["blk.0.ffn_down_exps.weight"].type = QT_Q4_K;
+    t["blk.1.ffn_down_exps.weight"].type = QT_Q4_K;
+    const auto s = read_shape(m, t);
+    std::array<engine::shared::Group, 2> groups{{
+        {.w = 1, .l1 = 1},
+        {.g = 1, .w = 2, .l0 = 1, .l1 = file.layers, .ff_cut = 512},
+    }};
+    EXPECT(check_split(s, t, 2, groups).empty(), "three blocks fit one rank or two plus one");
+    groups[1].ff_cut = 256;
+    EXPECT(check_split(s, t, 2, groups).empty(), "one plus two");
+    groups[1].ff_cut = 0;
+    const auto bad = check_split(s, t, 2, groups);
+    EXPECT(bad.size() == 1 && names(bad, "blk.1.ffn_down_exps.weight"), "only the pair needs to split blocks");
   }
 
   {

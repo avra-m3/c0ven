@@ -4,11 +4,16 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
 #include "load/gguf.h"
 #include "qwen-family/index_layout.h"
+
+namespace engine::shared {
+struct Group;
+}
 
 namespace engine::qwen_family {
 
@@ -64,7 +69,8 @@ using Tensors = std::map<std::string, GgufTensor>;
 
 Shape read_dimensions(const Metadata &meta, const Tensors &tensors, Projections projections, uint32_t idx_padding);
 std::vector<std::string> check_dimensions(const Shape &s, const Tensors &tensors, const KernelSizes &k);
-// Each card needs whole heads, vocabulary rows and down-projection blocks.
-std::vector<std::string> check_split(const Shape &s, const Tensors &tensors, uint32_t cards);
+// Each rank needs whole heads, vocabulary rows and down-projection blocks. With no groups, check equal cuts.
+std::vector<std::string> check_split(const Shape &s, const Tensors &tensors, uint32_t cards,
+                                     std::span<const shared::Group> groups = {});
 
 }  // namespace engine::qwen_family

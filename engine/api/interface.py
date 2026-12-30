@@ -148,6 +148,9 @@ class Rank:
     """One-based group number in layer order; zero selects automatic grouping."""
     stage_peer: bool = False
     """Whether this rank stages the other rank's expert channels for prompt misses. Derived from the model and cut."""
+    ff_alignment: int = 0
+    ff_min: int = 0
+    """Joint block/tile alignment and minimum local width of an explicit expert cut, in channels."""
 
 
 @dataclass(frozen=True, slots=True)

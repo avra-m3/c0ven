@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 from engine.api.abi import MAX_CARDS
 from engine.api.interface import Rank
+from engine.memory_plan import PlanError
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,32 +202,40 @@ def rank_widths(
     fixed gives each group's estimated fixed bytes per rank. alignment is the joint expert tile
     per group. min_hidden bounds a local activation buffer. keys and vocab are optional global dimensions.
     spread_keys weights recurrent keys by capacity even when other tensors can split unevenly.
-    Return () for symmetric planning.
+    Return () for symmetric planning. Raise PlanError if the dimensions cannot be partitioned as requested.
     """
-    if not vram or os.environ.get("ENGINE_EQUAL_SPLIT") == "1":
-        return ()
+    forced = not vram or os.environ.get("ENGINE_EQUAL_SPLIT") == "1"
     ranks = [Rank(limit=v) for v in vram]
     asymmetric = False
     for g in groups:
         if g.w != 2:
             continue
         i, j = g.devs
-        if vram[i] == vram[j]:
+        tile = alignment[g.g]
+        floor = min_hidden or tile
+        head = vocab if g == groups[-1] else 0
+        if head % 2:
+            raise PlanError(f"group {g.g}: cannot divide output projection of {head} rows between two ranks")
+        if tile <= 0 or floor < tile or floor % tile or hidden < 2 * floor or hidden % tile:
+            raise PlanError(f"group {g.g}: cannot split {hidden} expert channels at alignment {tile}, minimum {floor}")
+        if keys and (key_tile <= 0 or keys < 2 * key_tile or keys % key_tile):
+            raise PlanError(f"group {g.g}: cannot split recurrent state of {keys} keys at alignment {key_tile}")
+        even = hidden % (2 * tile) == 0 and (not keys or keys % (2 * key_tile) == 0)
+        if forced and not even:
+            raise PlanError(
+                f"group {g.g}: equal split of {hidden} channels and {keys} keys needs tiles {tile}, {key_tile}"
+            )
+        if forced or (vram[i] == vram[j] and even):
             continue
         a, b = (max(1, vram[d] - fixed[g.g]) for d in g.devs)
-        ff = split_width(hidden, alignment[g.g], a, b)
-        if min_hidden:
-            if min_hidden % alignment[g.g] or 2 * min_hidden > hidden:
-                raise ValueError("minimum local expert width is infeasible")
-            ff = min(hidden - min_hidden, max(min_hidden, ff))
+        ff = min(hidden - floor, max(floor, split_width(hidden, tile, a, b)))
         kh = split_width(keys, key_tile, a, b) if keys else 0
-        head = vocab if g == groups[-1] else 0
         rows = split_width(head, 256, a, b) if head and head % 256 == 0 and head >= 512 else head // 2
         # Recurrent states synchronize at every layer. Prefer to use spare
         # memory for expert weights and the final output before skewing them.
         if not spread_keys and keys and keys % (2 * key_tile) == 0 and (2 * ff != hidden or 2 * rows != head):
             kh = keys // 2
-        ranks[i] = Rank("", vram[i], ff, kh, rows)
-        ranks[j] = Rank("", vram[j], hidden - ff, keys - kh, head - rows)
+        ranks[i] = Rank("", vram[i], ff, kh, rows, ff_alignment=tile, ff_min=floor)
+        ranks[j] = Rank("", vram[j], hidden - ff, keys - kh, head - rows, ff_alignment=tile, ff_min=floor)
         asymmetric |= (2 * ff, 2 * kh, 2 * rows) != (hidden, keys, head)
     return tuple(ranks) if asymmetric else ()

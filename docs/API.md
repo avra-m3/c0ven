@@ -75,7 +75,10 @@ Each native rank reports `pci`, zero-based `group` and `rank`, and `peer` for di
 The half-open ranges `layers`, `ff`, `keys`, `q`, `kv` and `vocab` have `_first` and `_end`
 fields. They count model layers, expert hidden channels, recurrent key groups, attention query
 and KV heads, and output rows. An absent projection has an empty range. A replicated KV head
-has the same range on both ranks.
+has the same range on both ranks. For an explicit expert cut, `ff_alignment` gives the
+step in channels required by all the layer's projections and kernel tiles. Each rank needs
+at least `ff_min` channels. A pair with only two such tiles can only split them one each.
+An odd number of tiles can require unequal widths even at equal memory limits.
 
 For Qwen, `ff` describes the cached and shared experts. When that split is unequal,
 `staged_ff_first` and `staged_ff_end` give the other rank's range. This rank computes

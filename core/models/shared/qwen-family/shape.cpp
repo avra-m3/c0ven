@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <variant>
 
+#include "models/shared/groups.h"
 #include "models/shared/qwen-family/router.h"
 #include "quant.h"
 
@@ -219,9 +220,12 @@ std::vector<std::string> check_dimensions(const Shape &s, const Tensors &tensors
   return bad;
 }
 
-std::vector<std::string> check_split(const Shape &s, const Tensors &tensors, uint32_t n) {
+std::vector<std::string> check_split(const Shape &s, const Tensors &tensors, uint32_t n,
+                                     std::span<const shared::Group> groups) {
   const bool split_shared = s.projections == Projections::packed;
   if (!n || (split_shared && n > 2)) return {"card count " + std::to_string(n) + " is unsupported; expected 1 or 2"};
+  for (const auto &group : groups)
+    if (!group.w || group.w > n || group.ff_cut >= s.ff) return {"invalid expert rank range"};
   std::vector<std::string> bad;
   const struct {
     const char *name;
@@ -230,18 +234,24 @@ std::vector<std::string> check_split(const Shape &s, const Tensors &tensors, uin
       {"ssm.group_count", s.gdn_kh},
       {"ssm.time_step_rank", s.gdn_vh},
       {"expert_feed_forward_length", s.ff},
-      {"output.weight's rows", s.vocab},
   };
   for (const auto &f : shared)
     if (f.value % n) bad.push_back(std::string(f.name) + " " + std::to_string(f.value) + " does not divide equally");
+  if (s.vocab % (groups.empty() ? n : groups.back().w))
+    bad.push_back("output.weight's rows " + std::to_string(s.vocab) + " does not divide equally");
+  size_t g = 0;
   for (uint32_t l = 0; l < s.layers; l++) {
+    while (g + 1 < groups.size() && groups[g].l1 <= l) ++g;
+    const uint32_t width = groups.empty() ? n : groups[g].w;
+    const uint32_t cut = !groups.empty() && groups[g].ff_cut ? groups[g].ff_cut : s.ff / width;
     const std::string prefix = "blk." + std::to_string(l) + ".ffn_down_";
     auto check = [&](const std::string &name) {
       auto it = tensors.find(name);
       if (it == tensors.end()) return;
       const uint32_t block = quant_block_values(it->second.type);
-      if (block && (s.ff / n) % block) {
-        bad.push_back(name + ": a card's " + std::to_string(s.ff / n) + " columns are not whole blocks of " +
+      if (block && (cut % block || (s.ff - cut) % block)) {
+        const auto cols = cut % block ? cut : s.ff - cut;
+        bad.push_back(name + ": a card's " + std::to_string(cols) + " columns are not whole blocks of " +
                       std::to_string(block));
         if (split_shared) bad.back().append(" for ").append(ggml_type_label(it->second.type));
       }

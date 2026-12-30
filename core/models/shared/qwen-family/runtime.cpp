@@ -116,7 +116,7 @@ void Runtime::initialize(const std::string &path, const Binding &binding, Transi
     }
   }
   if (mtp_shape_) mtp_split_ = mtp_shape_->split(last_width());
-  if (const auto bad = check_split(shape_, gguf_.tensors(), page_classes_); !bad.empty())
+  if (const auto bad = check_split(shape_, gguf_.tensors(), page_classes_, groups_); !bad.empty())
     throw std::runtime_error(path + ": this file does not split over " + std::to_string(page_classes_) + " cards: " +
                              bad[0]);
   npp_ = (opt_.max_ctx / KV_PAGE_CELLS + page_classes_ - 1) / page_classes_ * page_classes_;

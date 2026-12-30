@@ -442,7 +442,7 @@ def model_memory(
         () if equal else card_vram,
         [weights[g.g] + fixed[g.g] + (draft_bytes if g == last else 0) for g in groups],
         hidden,
-        [tile(g) if g.w == 2 and card_vram and card_vram[g.devs[0]] != card_vram[g.devs[1]] else 64 for g in groups],
+        [tile(g) if g.w == 2 else 64 for g in groups],
         keys=keys_total,
         key_tile=2,
         spread_keys=spread_keys,
