@@ -36,20 +36,20 @@ void Runtime::run_decode(uint32_t key, bool kvs, const StepIn *rows, uint32_t n,
     }
   };
 
-  qwen_family::ExpertLeases leases(cold_.get());
+  qwen_family::ExpertJobs misses(cold_.get());
   std::vector<float> xs(size_t(n) * E);
   auto compute = [&](uint32_t l) {
-    leases.retire();
     HostLayer &hl = *host_layers_[l];
-    for (uint32_t r = 0; r < n; r++) {
-      Job &J = miss_jobs<Job>(l)[r];
-      if (host_poll_) await_step(J.seq, l, "experts");
-      if (opt_.adapt_swaps) note_routing(l, J.all, shape_.used, input == StepInput::decode ? 1.0f : kPromptRouting);
-      if (!J.nmiss) continue;
-      std::memcpy(xs.data() + size_t(r) * E, J.x, E * 4);
-      for (uint32_t k = 0; k < J.nmiss; k++) leases.append(hl, J.ids[k], r, J.w[k]);
-    }
-    const auto &jobs = leases.resolve(hl);
+    const auto &jobs = misses.gather(hl, [&](auto append) {
+      for (uint32_t r = 0; r < n; r++) {
+        Job &J = miss_jobs<Job>(l)[r];
+        if (host_poll_) await_step(J.seq, l, "experts");
+        if (opt_.adapt_swaps) note_routing(l, J.all, shape_.used, input == StepInput::decode ? 1.0f : kPromptRouting);
+        if (!J.nmiss) continue;
+        std::memcpy(xs.data() + size_t(r) * E, J.x, E * 4);
+        for (uint32_t k = 0; k < J.nmiss; k++) append(J.ids[k], r, J.w[k]);
+      }
+    });
     if (jobs.empty()) return;
     stats_.misses += (uint32_t)jobs.size();
     stats_.layers_missed++;

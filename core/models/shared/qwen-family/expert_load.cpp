@@ -164,18 +164,6 @@ ExpertWeights ExpertLeases::get(const HostLayer &layer, uint32_t e) {
   return layer.view(leases_.acquire(e, [&](uint32_t id) { return layer.spans(id); }));
 }
 
-void ExpertLeases::append(const HostLayer &layer, uint32_t e, uint32_t row, float weight) {
-  auto w = layer.miss(e);
-  if (!w.gate) pending_.push_back({e, jobs_.size()});
-  jobs_.push_back({w, row, weight});
-}
-
-const std::vector<CpuExperts::Job> &ExpertLeases::resolve(const HostLayer &layer) {
-  leases_.gather(pending_, [&](uint32_t id) { return layer.spans(id); },
-                 [&](size_t i, const auto &lease) { jobs_[i].expert = layer.view(lease); });
-  return jobs_;
-}
-
 void HostLayer::stage(uint8_t *dst, uint32_t rank, const ExpertWeights &expert) const {
   const uint64_t half = gate_bytes / down_parts, part = down_bytes / down_parts;
   std::memcpy(dst, expert.gate + rank * half, half);
