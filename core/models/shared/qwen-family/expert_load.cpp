@@ -158,7 +158,7 @@ ExpertWeights HostLayer::miss(uint32_t e) const {
   return weights[e];
 }
 
-void HostLayer::stage_routed(const uint32_t *count, std::span<const uint8_t> done, uint32_t cpu_rows,
+void HostLayer::stage_routed(std::span<const uint32_t> count, std::span<const uint8_t> done, uint32_t cpu_rows,
                              shared::MissLeases reads,
                              const std::function<void(uint32_t, const ExpertWeights &)> &emit) const {
   auto needed = [&](uint32_t e) { return count[e] > cpu_rows && !done[e]; };
