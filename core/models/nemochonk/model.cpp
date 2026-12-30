@@ -2417,12 +2417,16 @@ std::vector<LayerPlan> Nano::Transition::placement() {
     const auto it = std::find_if(old.begin(), old.end(), [&](const auto &v) { return v.weights.owns(i); });
     if (it == old.end()) throw std::logic_error("missing Nano source bank");
     const auto order = it->weights.order(i);
+    if (!it->adapt_swaps_) {
+      plan.push_back({b.layer, gpu, b.experts - gpu, 0, std::vector<uint32_t>(order.begin(), order.end())});
+      continue;
+    }
     // Prefer current cache entries, then the existing spill order, before bringing disk entries in.
     std::vector<uint32_t> scores(b.experts);
     for (const auto &e : it->weights.row(i))
       scores[e.id] = (2 - uint32_t(e.tier)) * b.experts;
     for (uint32_t j = 0; j < order.size(); ++j) scores[order[j]] += b.experts - j;
-    plan.push_back({b.layer, gpu, b.experts - gpu, 0, expert_order<uint32_t>(b.experts, gpu, scores)});
+    plan.push_back({b.layer, gpu, b.experts - gpu, 0, expert_priority<uint32_t>(b.experts, scores)});
   }
   return plan;
 }

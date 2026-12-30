@@ -89,14 +89,19 @@ void HostLayer::store_down(uint8_t *dst, const uint8_t *src) const {
 }
 
 void place_experts(HostLayer &hl, const ExpertPlacement &plan, std::span<const uint64_t> profile,
-                   const std::function<uint8_t *(uint64_t)> &piece) {
+                   const std::function<uint8_t *(uint64_t)> &piece, std::span<float> rank) {
   const auto &[n, cap, positions] = plan;
   const auto experts = hl.bank.experts;
   if (!hl.slices[0].layout.slot_bytes || !hl.slot_of.empty() || n > experts || cap > experts || positions > experts)
     throw std::invalid_argument("invalid expert placement");
   hl.slot_of.assign(experts, -1);
   hl.stage_of.assign(experts, -1);
-  const auto order = expert_order<uint64_t>(experts, n, profile);
+  auto priority = expert_priority(experts, profile);
+  if (!rank.empty()) {
+    if (rank.size() != experts) throw std::invalid_argument("invalid expert rank table");
+    for (uint32_t i = 0; i < experts; ++i) rank[priority[i]] = float(experts - i);
+  }
+  const auto order = expert_slots(std::move(priority), n);
   std::vector<bool> resident(experts);
   const uint32_t host = std::min(uint32_t(experts - n), cap);
   const shared::TierCounts tiers{uint32_t(n), host, uint32_t(experts - n - host)};

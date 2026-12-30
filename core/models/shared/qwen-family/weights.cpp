@@ -440,7 +440,10 @@ void Runtime::load_experts(bool first, Transition *tx) {
     budget[card->dev] = free;
   }
   std::vector<uint64_t> profile;
-  if (tx) {
+  if (tx && !opt_.adapt_swaps) {
+    // A fixed cache of a given size always takes the same IDs, even after a change in capacity.
+    profile.assign(tx->source.use_.begin(), tx->source.use_.end());
+  } else if (tx) {
     // Prefer resident IDs over disk, and keep the hot part of each cache when its budget shrinks.
     profile.resize(banks_->experts());
     for (uint32_t l = 0; l < shape_.layers; ++l) {
@@ -528,10 +531,13 @@ void Runtime::load_experts(bool first, Transition *tx) {
           count[l], cold_ ? opt_.host_experts[l] : bank.experts, share_ ? bank.experts - cache_slots(l, 0) : 0};
       std::span<const uint64_t> row;
       if (!profile.empty()) row = banks_->range(l).row(std::span<const uint64_t>(profile));
-      qwen_family::place_experts(*host_layers_[l], placement, row, [&](uint64_t payload) {
+      std::span<float> rank;
+      if (!tx && !opt_.adapt_swaps && !row.empty()) rank = banks_->range(l).row(std::span(use_));
+      auto piece = [&](uint64_t payload) {
         info_.arena_bytes += payload;
         return tx ? tx->piece(align256(payload)) : arena_piece(align256(payload));
-      });
+      };
+      qwen_family::place_experts(*host_layers_[l], placement, row, piece, rank);
     }
     auto &layer = layers.emplace_back(host_layers_[l].get(), count[l], std::vector<qwen_family::ExpertRank>{});
     const uint32_t g = layer_group_[l];

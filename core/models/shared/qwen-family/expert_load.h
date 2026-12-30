@@ -86,8 +86,9 @@ struct ExpertPlacement {
   uint32_t cached, host_cap, positions;  // slots now, arena slots, staging slots at the cache floor
 };
 
+// When supplied, rank receives a compact score per expert before the cache is sorted by ID.
 void place_experts(HostLayer &layer, const ExpertPlacement &p, std::span<const uint64_t> profile,
-                   const std::function<uint8_t *(uint64_t)> &piece);
+                   const std::function<uint8_t *(uint64_t)> &piece, std::span<float> rank = {});
 
 struct ExpertRank {
   ExpertCache *cache;

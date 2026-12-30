@@ -1,5 +1,6 @@
 #include "models/nemochonk/residency.h"
 #include "models/nemochonk/migration.h"
+#include "load/routing.h"
 
 #include <algorithm>
 #include <bitset>
@@ -330,8 +331,9 @@ Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerP
     }
     rows_by_layer_[p.layer] = banks.range(i);
     ++owned;
+    const auto ids = expert_slots(p.order, p.gpu);
     for (uint32_t slot = 0; slot < width; ++slot) {
-      const auto id = p.order.empty() ? slot : p.order[slot];
+      const auto id = ids.empty() ? slot : ids[slot];
       const auto tier = shared::TierCounts{p.gpu, p.host, p.disk}.at(slot);
       experts.push_back({p.layer, id, tier, nullptr, expert_spans(w, p.layer, id)});
       if (cards == 2) {

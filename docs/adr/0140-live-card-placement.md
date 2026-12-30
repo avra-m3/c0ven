@@ -35,6 +35,11 @@ import the next mapping. A transfer between devices writes to an idle exchange b
 on a verified pair. The context change takes place on a single device. Without that
 path, transfers pass through bounded host storage.
 
+A fixed cache keeps the profile priority of every expert, independently of its slot.
+The highest priorities get the available slots in each new placement. Only then are
+those experts sorted by ID for loading. Returning to the same capacity restores the
+same CPU and GPU assignments. Adaptive caches instead prefer their current residents.
+
 Fixed expert banks share one reservation per rank. Adjacent banks can share a page at
 their boundary. A bank gives up its interior pages first. Its recovery image covers all
 its bytes, so a row can cross a page boundary. Once every bank has an image or an inverse,
