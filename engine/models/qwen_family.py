@@ -87,6 +87,10 @@ def bytes_per_card(t: FileTensor, cards: int, split: Callable[[str], SplitKind])
     """Device payload bytes for `t` on one of `cards`, outside the expert cache. `split` places unconverted matrices."""
     if t.category in (Category.EXPERTS, Category.EMBEDDING):
         return 0
+    return _uploaded(t, cards, split(t.name))
+
+
+def _uploaded(t: FileTensor, cards: int, kind: SplitKind) -> int:
     # Both native loaders convert these tensors before uploading. The ABI's split describes the file tensor.
     name = t.name.split(".", 2)[-1] if t.name.startswith("blk.") else t.name
     match name:
@@ -127,7 +131,7 @@ def bytes_per_card(t: FileTensor, cards: int, split: Callable[[str], SplitKind])
         ):
             return F32 * prod(t.shape)
         case _:
-            match split(t.name):
+            match kind:
                 case SplitKind.WHOLE:
                     return t.nbytes
                 case SplitKind.ROWS | SplitKind.COLUMNS:
@@ -291,7 +295,8 @@ def model_memory(
     Raise ValueError for an unsupported card count or incompatible router."""
     if not 1 <= cards <= MAX_CARDS:
         raise ValueError(f"the engine runs on 1 to {MAX_CARDS} cards, not {cards}")
-    layers = table.layers
+    kinds = table.layer_kinds()
+    layers = len(kinds)
     arch = table.architecture
     used = table.field(f"{arch}.expert_used_count")
     width = _int(table, f"{arch}.embedding_length")
@@ -325,16 +330,15 @@ def model_memory(
     extra = max(0, count - working_experts) * ((PROMPT_CHUNK + 3 + 3 * layers) * F32 + 2 * 16)
     # The target and MTP share STEP_MAX_ROWS of decode logits.
     extra += max(0, max(count, head) - working_experts) * 16 * F32
-    expert_total = table.bytes_of(Category.EXPERTS)
     # Each rank stages at most one expert during prompt. Decode can borrow one lease per row and route.
-    host_sizes = tuple(
-        sum(by_name[f"blk.{layer}.ffn_{matrix}_exps.weight"].nbytes for matrix in ("gate", "up", "down")) // count
+    bank_bytes = tuple(
+        sum(by_name[f"blk.{layer}.ffn_{matrix}_exps.weight"].nbytes for matrix in ("gate", "up", "down"))
         for layer in range(layers)
     )
+    host_sizes = tuple(size // count for size in bank_bytes)
     # Three unaligned O_DIRECT spans, one promotion slot and two banks of swap pieces.
     disk_slot = -(-max(host_sizes) // 4096) * 4096 + 6 * 4096
     disk_ring = (max(16 * used, cards) + 1 + 2 * 64) * disk_slot
-    kinds = table.layer_kinds()
     attention = kinds.count(LayerKind.ATTENTION)
     first = kinds.index(LayerKind.ATTENTION)
     kv_values = sum(by_name[f"blk.{first}.attn_{key}.weight"].shape[1] for key in ("k", "v"))
@@ -412,14 +416,25 @@ def model_memory(
     grouped = len(groups) > 1
     by_card = group_of_card(groups, cards) if grouped else []
 
-    def holds(grp: Group, t: FileTensor) -> bool:
-        if t.layer >= 0:
-            return grp.l0 <= t.layer < grp.l1
-        return (t.category is Category.HEAD and grp is last) or (t.category is Category.EMBEDDING and grp.g == 0)
+    # Resolve placement once per tensor, not once per group and again
+    # for file-backed weights. Only the output head has no layer here:
+    # token embeddings stay on the host and experts have their own budget.
+    owner = [g for g in groups for _ in range(g.l0, g.l1)] if grouped else []
 
-    weights = [
-        sum(bytes_per_card(t, grp.w, split_of) for t in table.tensors if not grouped or holds(grp, t)) for grp in groups
-    ]
+    def group_for(t: FileTensor) -> Group:
+        if owner and (layer := t.layer) >= 0:
+            return owner[layer]
+        return last
+
+    weights = [0] * len(groups)
+    files: list[FileTensor] = []
+    for t in table.tensors:
+        kind = split_of(t.name)
+        if kind is SplitKind.FILE:
+            files.append(t)
+        elif kind not in (SplitKind.EXPERT_ROWS, SplitKind.EXPERT_COLUMNS) and t.name != "token_embd.weight":
+            g = group_for(t)
+            weights[g.g] += _uploaded(t, g.w, kind)
     fixed = [CORE_RESERVE + working[grp.w] + extra for grp in groups]
 
     # The prompt products take tiles of 64 rows. Every down projection must also
@@ -458,27 +473,33 @@ def model_memory(
         rank_slots = tuple(
             tuple(staged(i, g.w, ranks[d].ff) for d in g.devs) for g in groups for i in range(g.l0, g.l1)
         )
-        adjusted = []
-        for d, g in enumerate(by_card):
-            ff = ranks[d].ff or hidden // g.w
-            kh = ranks[d].keys or keys_total // g.w
-            size = weights[g.g]
-            for tensor in table.tensors:
-                if not holds(g, tensor):
-                    continue
-                suffix = tensor.name.split(".", 2)[-1]
-                whole = bytes_per_card(tensor, 1, split_of)
-                if tensor.name == "output.weight" and ranks[d].vocab:
-                    size += whole * ranks[d].vocab // table.vocab - whole // g.w
-                elif suffix in {"ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"}:
-                    size += whole * ff // hidden - whole // g.w
-                elif (
-                    tensor.layer >= 0
-                    and kinds[tensor.layer] == LayerKind.DELTANET
-                    and (suffix.startswith("attn_") or (suffix.startswith("ssm_") and suffix != "ssm_norm.weight"))
-                ):
-                    size += whole * kh // keys_total - whole // g.w
-            adjusted.append(size)
+        adjusted = [weights[g.g] for g in by_card]
+        # Price changed projections once for both ranks. In particular,
+        # a skewed expert cache usually leaves recurrent work balanced.
+        skew_keys = any(r.keys and 2 * r.keys != keys_total for r in ranks)
+        for t in table.tensors:
+            suffix = t.name.split(".", 2)[-1]
+            if t.name == "output.weight":
+                g = last
+                width0, total = ranks[g.devs[0]].vocab, table.vocab
+            elif suffix in {"ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"}:
+                g = group_for(t)
+                width0, total = ranks[g.devs[0]].ff, hidden
+            elif (
+                skew_keys
+                and (suffix.startswith("attn_") or (suffix.startswith("ssm_") and suffix != "ssm_norm.weight"))
+                and t.layer >= 0
+                and kinds[t.layer] == LayerKind.DELTANET
+            ):
+                g = group_for(t)
+                width0, total = ranks[g.devs[0]].keys, keys_total
+            else:
+                continue
+            if width0 and 2 * width0 != total:
+                left, right = g.devs
+                whole = bytes_per_card(t, 1, split_of)
+                adjusted[left] += whole * width0 // total - whole // 2
+                adjusted[right] += whole * (total - width0) // total - whole // 2
 
     def working_bytes(o: PlanOptions, pool: int, grp: Group = last) -> int:
         rows = min(PROMPT_CHUNK if o.prompt_chunk is None else o.prompt_chunk, o.context // 64 * 64)
@@ -532,7 +553,6 @@ def model_memory(
             idx = 1 - idx
         return max(row[idx] for row in rank_slots[group.l0 : group.l1])
 
-    files = [t for t in table.tensors if split_of(t.name) is SplitKind.FILE]
     return ModelMemory(
         cards=cards,
         staging_per_uncached=STAGED_LAYERS * max(slots),
@@ -540,7 +560,7 @@ def model_memory(
         draft_per_card=draft_bytes,
         working_per_card=max(fixed),
         banks=banks,
-        expert_bytes=expert_total // banks.offsets[-1],
+        expert_bytes=sum(bank_bytes) // banks.offsets[-1],
         layer_expert_bytes=host_sizes,
         uniform_cache=True,
         ssd_tier=True,
