@@ -21,9 +21,6 @@ struct GgufBank {
   void bind(const std::string &name, Weight &w) const;
 };
 
-// Rearrange a matrix of ggml MXFP4 blocks into adjacent-code and scale planes, in place.
-void unpack_expert(std::span<uint8_t> matrix);
-
 // Return the on-disk slice corresponding to [pos,pos+bytes) in the restored tensor.
 // For GDP updates, request one (head, update) group at a time.
 DiskSpan gguf_slice(const Weight &w, uint64_t pos, uint64_t bytes);
