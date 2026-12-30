@@ -158,7 +158,7 @@ ExpertWeights HostLayer::miss(uint32_t e) const {
   return weights[e];
 }
 
-void HostLayer::stage_routed(const uint32_t *count, std::span<const uint8_t> done, uint32_t cpu_rows,
+void HostLayer::stage_routed(std::span<const uint32_t> count, std::span<const uint8_t> done, uint32_t cpu_rows,
                              shared::MissLeases reads,
                              const std::function<void(uint32_t, const ExpertWeights &)> &emit) const {
   auto needed = [&](uint32_t e) { return count[e] > cpu_rows && !done[e]; };
@@ -172,18 +172,6 @@ void HostLayer::stage_routed(const uint32_t *count, std::span<const uint8_t> don
   reads.consume(parts, [&](auto ids, const auto &batch, double) {
     for (size_t i = 0; i < ids.size(); ++i) emit(ids[i], view(batch.leases[i]));
   });
-}
-
-void ExpertLeases::append(const HostLayer &layer, uint32_t e, uint32_t row, float weight) {
-  auto w = layer.miss(e);
-  if (!w.gate) pending_.push_back({e, jobs_.size()});
-  jobs_.push_back({w, row, weight});
-}
-
-const std::vector<CpuExperts::Job> &ExpertLeases::resolve(const HostLayer &layer) {
-  leases_.gather(pending_, [&](uint32_t id) { return layer.spans(id); },
-                 [&](size_t i, const auto &lease) { jobs_[i].expert = layer.view(lease); });
-  return jobs_;
 }
 
 void HostLayer::stage(uint8_t *dst, uint32_t rank, const ExpertWeights &expert) const {
