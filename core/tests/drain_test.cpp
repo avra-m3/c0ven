@@ -1,4 +1,6 @@
 // Exercise the real overlap ledger and transfer paths with distinct contexts and destructive unmaps.
+#include <unistd.h>
+
 #include <array>
 #include <cstring>
 #include <string>
@@ -269,6 +271,26 @@ void regroup() {
 
 // The second bank fits entirely in the first bank's tail. Unmap the other
 // banks' interiors, then fail at each possible point in the transfer.
+void spill() {
+  const size_t page = getpagesize(), n = 2 * page + 1;
+  std::vector<uint8_t> data(2 * n, 7);
+  Drain d(Transfer::staging + 5 * page);
+  d.remember(0, data.data(), n);
+  d.remember(1, data.data() + n, n);
+  d.protect(0, data.data(), n);
+  std::memset(data.data(), 11, n);
+  EXPECT(d.peak() == Transfer::staging + 3 * page, "did not charge the partial page");
+  EXPECT(d.read(data.data())[n - 1] == 7, "missing tail of recovery image");
+  try {
+    d.protect(1, data.data() + n, n);
+    EXPECT(false, "accepted two rounded images above the recovery budget");
+  } catch (const std::invalid_argument &) {
+    d.reverse();
+    d.restore();
+  }
+  for (auto v : data) EXPECT(v == 7, "damaged spill on refusal");
+}
+
 void packed_banks(size_t stop, size_t edges) {
   constexpr std::array<size_t, 5> widths{83, 13, 75, 112, 101};
   std::array<uint8_t, 6 * bytes> original{}, copy{};
@@ -385,6 +407,7 @@ int main() {
   spare();
   shrink();
   regroup();
+  spill();
   for (size_t edges = 0; edges <= 3; ++edges)
     for (size_t stop = 0; stop <= 5; ++stop) packed_banks(stop, edges);
   rollback(false);
