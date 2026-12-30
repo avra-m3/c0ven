@@ -85,10 +85,11 @@ void cold_experts() {
     EXPECT(false, "bound an incomplete matrix");
   } catch (const std::invalid_argument &) {
   }
-  qwen_family::ExpertLeases leases(&store);
-  leases.append(layer, 1, 0, 1);
-  leases.append(layer, 1, 1, 1);
-  const auto &first = leases.resolve(layer);
+  qwen_family::ExpertJobs misses(&store);
+  const auto &first = misses.gather(layer, [](auto append) {
+    append(1, 0, 1);
+    append(1, 1, 1);
+  });
   const auto w = first[0].expert;
   EXPECT(first[1].expert.gate == w.gate, "repeated row borrowed a second slot");
   EXPECT(w.gate[0] == 17 && w.up[0] == 81 && w.down[0] == 161, "wrong span offset");
@@ -108,27 +109,30 @@ void cold_experts() {
     EXPECT(false, "returned the first slot before retirement");
   } catch (const std::runtime_error &) {
   }
-  leases.retire();
   const auto spans = layer.matrices;
-  layer.matrices[1].offset = data.size();
-  try {
-    leases.append(layer, 2, 0, 1);
-    leases.resolve(layer);
-    EXPECT(false, "accepted truncated up matrix");
-  } catch (const std::runtime_error &) {
-  }
-  layer.matrices = spans;
-  EXPECT(leases.resolve(layer)[0].expert.down[0] == 193, "the next layer could not reuse the ring");
-  leases.retire();
   layer.weights[1] = layer.view(data.data());
-  leases.append(layer, 2, 0, 0.25f);
-  leases.append(layer, 1, 0, 0.75f);
-  leases.append(layer, 2, 1, 1);
-  const auto &jobs = leases.resolve(layer);
+  const auto &jobs = misses.gather(layer, [](auto append) {
+    append(2, 0, 0.25f);
+    append(1, 0, 0.75f);
+    append(2, 1, 1);
+  });
   EXPECT(jobs.size() == 3 && jobs[0].w == 0.25f && jobs[1].w == 0.75f && jobs[2].tok == 1, "reordered CPU jobs");
   EXPECT(jobs[1].expert == layer.weights[1] && jobs[0].expert == jobs[2].expert &&
              jobs[2].expert.row_major_down && jobs[2].expert.down[0] == 193, "changed a job's planes");
-  leases.retire();
+  const auto single_miss = [](auto append) { append(2, 0, 1); };
+  auto other = layer;
+  other.matrices[1].offset = data.size();
+  try {
+    misses.gather(other, single_miss);
+    EXPECT(false, "reused a lease across layers");
+  } catch (const std::runtime_error &) {
+  }
+  other.matrices = spans;
+  other.matrices[2].offset += 8;
+  const auto &next = misses.gather(other, single_miss);
+  EXPECT(next.size() == 1 && next[0].expert.down[0] == 201, "a failed bank leaked jobs or slots");
+  EXPECT(misses.gather(layer, [](auto) {}).empty(), "empty bank retained jobs");
+
   auto reads = [&] { return shared::MissLeases(&store.backing(), store.backing().stream_slots(1)); };
   const uint32_t count[] = {0, 2, 1};
   uint8_t done[] = {0, 0, 0};

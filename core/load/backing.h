@@ -60,12 +60,12 @@ class DiskBacking {
 
   // Per-stream slot budget for overlapping disk reads with staging. All concurrent
   // streams must use the same count. Throws if there is not even one slot per stream.
-  size_t stream_slots(size_t streams) const;
+  size_t stream_slots(size_t streams, size_t spans = 1) const;
 
   struct Batch {
     std::vector<Lease> leases;
     uint64_t bytes;  // aligned spans actually read by this batch
-    double seconds;  // worker time from submission to completion, excluding any wait by the consumer
+    double seconds;  // worker time for this batch, excluding queue wait and consumer wait
     std::chrono::steady_clock::time_point begin, end;
   };
   // Issue one batch in input order. Concurrent submissions to this backing share its worker.
