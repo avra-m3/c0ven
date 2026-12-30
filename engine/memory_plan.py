@@ -330,17 +330,22 @@ class PlanOptions:
         """Whether to size an equal-tensor alternative on the same devices."""
         return isinstance(self, _Selected) and self.force_equal
 
+    @property
+    def live(self) -> bool:
+        """Whether this plan is for the open engine with its existing tables and request settings."""
+        return isinstance(self, _Live)
+
     def placed(
-        self, *, devices: tuple[tuple[int, ...], ...] | None = None, equal: bool = False, keep_table: bool = False
+        self, *, devices: tuple[tuple[int, ...], ...] | None = None, equal: bool = False, live: bool = False
     ) -> PlanOptions:
-        """Select groups or tensor balance. A table already in use stays bound across alternative cuts."""
+        """Select groups or tensor balance. Live sizing preserves existing tables across alternative cuts."""
         groups = self.devices if devices is None else devices
-        bound = isinstance(self, _BoundTable) or (keep_table and self.ngram_hugetlb > 0)
-        if self.devices == groups and self.equal == equal and bound == isinstance(self, _BoundTable):
+        bound = self.live or live
+        if self.devices == groups and self.equal == equal and bound == self.live:
             return self
         values = {f.name: getattr(self, f.name) for f in fields(PlanOptions)}
         if bound:
-            return _BoundTable(**values, assignment=groups, force_equal=equal)
+            return _Live(**values, assignment=groups, force_equal=equal)
         if not groups and not equal:
             return PlanOptions(**values)
         return _Selected(**values, assignment=groups, force_equal=equal)
@@ -372,8 +377,8 @@ class _Selected(PlanOptions):
 
 
 @dataclass(frozen=True, slots=True)
-class _BoundTable(_Selected):
-    """The existing n-gram table or row cache keeps its pages before the arena can grow."""
+class _Live(_Selected):
+    """The active engine keeps its table pages and drafter across the change."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -484,8 +489,6 @@ class MemoryPlan:
     """Host bytes an SSD-backed plan needs for its ring. None if this model cannot spill."""
     draft_host_bytes: int = 0
     """As ModelMemory.draft_host, when drafting."""
-    draft_codebook_bytes: int = 0
-    """Selector tables within draft_host_bytes, shared across successive layouts."""
     prompt_host_ring_bytes: int = 0
     """As ModelMemory.prompt_host_ring, host bytes."""
     prompt_staging_per_card: int = 0
@@ -568,7 +571,7 @@ class MemoryPlan:
             self.options.kv_hugetlb and self.ssd_ring_if_spilled is not None and self.ordinary_host_limit is not None
         ):
             pool = self.options.arena_pool
-        elif isinstance(self.options, _BoundTable):
+        elif self.options.live:
             pool -= self.options.ngram_hugetlb
         bound = self.arena_bound_bytes
         pieces = -(-bound // self.arena_piece_payload) + 1 if bound else 0
@@ -751,6 +754,8 @@ class SplitPlan(MemoryPlan):
 
     widths: tuple[Rank, ...] = ()
     spans: tuple[tuple[int, int], ...] = ()
+    draft_codebook_bytes: int = 0
+    """Immutable selector tables in draft_host_bytes handed over at a live change."""
 
 
 def model_files(model: Path) -> tuple[Path, ...]:
@@ -1292,7 +1297,14 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
     if o.devices and len(m.groups) > 1:
         owners = {d: span for group, span in _groups(m) for d in group}
         spans = tuple(owners[d] for d in range(m.cards))
-    make = partial(SplitPlan, widths=m.ranks, spans=spans) if m.ranks or spans else MemoryPlan
+    # Only a live target needs the handoff count. Ordinary plans, including
+    # those with selectors, must still unpack in the previous verifier.
+    books = m.draft_codebooks if o.live and o.draft else 0
+    make = (
+        partial(SplitPlan, widths=m.ranks, spans=spans, draft_codebook_bytes=books)
+        if m.ranks or spans or books
+        else MemoryPlan
+    )
     result = make(
         options=o,
         cards=m.cards,
@@ -1302,7 +1314,6 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         weights_per_card=max(weights),
         draft_per_card=draft,
         draft_host_bytes=m.draft_host if o.draft else 0,
-        draft_codebook_bytes=m.draft_codebooks if o.draft else 0,
         working_per_card=working,
         reserve_per_sequence=per_sequence,
         reserve_per_card=reserve,
