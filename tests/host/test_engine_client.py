@@ -72,6 +72,50 @@ def test_requests_and_cancellation_pass_a_pending_plan(monkeypatch: pytest.Monke
     asyncio.run(main())
 
 
+def test_interleaved_request_and_control_replies():
+    # Hold all replies until the request, stats and change have reached the same child.
+    child = """
+import sys
+print("READY 4096 2", flush=True)
+lines = [sys.stdin.readline().split() for _ in range(3)]
+rid = next(line[1] for line in lines if line[0] == "GEN")
+print(f"PP {rid} 2 3 0.125")
+print('PLACEMENT draining {}')
+print(f"T {rid} 7,8")
+print("STATS count=1")
+print(f"ERR {rid} request failed")
+print('PLACEMENT failed {"error":"cannot fit"}', flush=True)
+assert sys.stdin.readline().strip() == "QUIT"
+"""
+
+    async def main() -> None:
+        client = EngineClient([sys.executable, "-c", child])
+        await client.start()
+        replies: list[protocol.Placement] = []
+        try:
+            async with asyncio.timeout(10):
+                events, stats, _ = await asyncio.gather(
+                    run(client, (1, 2, 3), 8),
+                    client.stats(),
+                    client.reshard(protocol.Reshard(("0000:01:00.0",)), replies.append),
+                )
+            assert events == [
+                protocol.Progress(1, 2, 3, 0.125),
+                protocol.Tokens(1, (7, 8)),
+                protocol.Error(1, "request failed"),
+            ]
+            assert replies == [
+                protocol.Placement("draining", {}),
+                protocol.Placement("failed", {"error": "cannot fit"}),
+            ]
+            assert stats == {"count": "1"}
+            assert client.alive
+        finally:
+            await client.close()
+
+    asyncio.run(main())
+
+
 def test_generate_two_at_once():
     async def main() -> None:
         client = EngineClient(ARGV)
