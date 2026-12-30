@@ -19,6 +19,26 @@ class MissLeases {
   // The backing outlives the owner. A host-only bank can pass null. Limit counts staging slots.
   explicit MissLeases(DiskBacking *backing, size_t limit = SIZE_MAX)
       : backing_(backing), slots_(backing ? std::min(limit, backing->capacity()) : 0) {}
+  MissLeases(const MissLeases &) = delete;
+  MissLeases &operator=(const MissLeases &) = delete;
+  MissLeases(MissLeases &&other) noexcept
+      : backing_(other.backing_),
+        slots_(other.slots_),
+        held_(std::move(other.held_)),
+        batch_(std::exchange(other.batch_, 0)),
+        ids_(std::exchange(other.ids_, {})),
+        next_(std::move(other.next_)) {}
+  MissLeases &operator=(MissLeases &&other) noexcept {
+    if (this == &other) return *this;
+    retire();
+    backing_ = other.backing_;
+    slots_ = other.slots_;
+    held_ = std::move(other.held_);
+    batch_ = std::exchange(other.batch_, 0);
+    ids_ = std::exchange(other.ids_, {});
+    next_ = std::move(other.next_);
+    return *this;
+  }
 
   struct Request {
     uint32_t id;
