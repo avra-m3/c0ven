@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <thread>
 
+#include "cpu/multirow.h"
 #include "models/shared/qwen-family/card.h"
 #include "models/shared/qwen-family/expert_budget.h"
 #include "models/shared/qwen-family/prompt_events.h"
@@ -396,7 +397,7 @@ std::vector<std::vector<Candidate>> Runtime::prompt_runs(const PromptRun *runs, 
   head_plan_->nrows = nruns;
   head_plan_->nhead = nruns;
   const GgufTensor &te = token_embedding_;
-  auto to_float = ggml_get_type_traits((ggml_type)te.type)->to_float;
+  auto to_float = row_decoder_for(te.type);
   std::vector<uint32_t> row0(nruns);
   for (uint32_t r = 0, at = 0; r < PROMPT_MAX_RUNS; r++) {
     if (r >= nruns) {
