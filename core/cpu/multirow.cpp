@@ -1,12 +1,12 @@
-// One weight row against several activation rows at once, its blocks decoded once for all of them (the CPU's
-// misses, experts.cpp). Integer groups keep ggml's lane assignments. The floating-point reductions must match
-// vec_dot bit for bit (core/tests/multirow_test.cpp).
+// Packed rows supply the same codes to float conversion and CPU expert products.
+// Keep ggml's lane assignments and scale order for bitwise agreement (core/tests/multirow_test.cpp).
 #include "multirow.h"
 
 #include <immintrin.h>
 
 #include <bit>
 #include <cstring>
+#include <type_traits>
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -99,11 +99,43 @@ inline __m256i iq4_values(const uint8_t *p) {
   return _mm256_shuffle_epi8(grid, _mm256_and_si256(indices, _mm256_set1_epi8(15)));
 }
 
-inline Iq32 decode32(const block_iq4_xs &x, int j) {
-  const auto v = iq4_values(x.qs + 16 * j);
+inline int iq4_scale(const block_iq4_xs &x, int j) {
   const int lo = (x.scales_l[j / 2] >> (4 * (j % 2))) & 15;
   const int hi = (x.scales_h >> (2 * j)) & 3;
-  return {_mm256_abs_epi8(v), v, _mm256_set1_epi16(lo + 16 * hi - 32)};
+  return lo + 16 * hi - 32;
+}
+
+inline Iq32 decode32(const block_iq4_xs &x, int j) {
+  const auto v = iq4_values(x.qs + 16 * j);
+  return {_mm256_abs_epi8(v), v, _mm256_set1_epi16(iq4_scale(x, j))};
+}
+
+inline void expand16(__m128i codes, __m256 scale, float *out) {
+  const auto lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(codes));
+  const auto hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(codes, 8)));
+  _mm256_storeu_ps(out, _mm256_mul_ps(scale, lo));
+  _mm256_storeu_ps(out + 8, _mm256_mul_ps(scale, hi));
+}
+
+template <class Block>
+void expand_row(const void *src, float *out, int64_t n) {
+  constexpr int groups = std::is_same_v<Block, block_iq4_xs> ? QK_K / 32 : 1;
+  const auto *x = static_cast<const Block *>(src);
+  for (int64_t i = 0; i < n; i += 32 * groups, ++x) {
+    const float d = fp16_to_fp32(x->d);
+    for (int j = 0; j < groups; ++j) {
+      __m256i codes;
+      if constexpr (std::is_same_v<Block, block_q8_0>)
+        codes = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x->qs));
+      else
+        codes = iq4_values(x->qs + 16 * j);
+      float scale = d;
+      if constexpr (std::is_same_v<Block, block_iq4_xs>) scale *= iq4_scale(*x, j);
+      const auto s = _mm256_set1_ps(scale);
+      expand16(_mm256_castsi256_si128(codes), s, out + i + 32 * j);
+      expand16(_mm256_extracti128_si256(codes, 1), s, out + i + 32 * j + 16);
+    }
+  }
 }
 
 template <class Block, int R, int Divisor>
@@ -213,12 +245,27 @@ template <class Block, int Divisor>
 constexpr DotRows iq_rows =
     rows<iq_dot<Block, 1, Divisor>, iq_dot<Block, 2, Divisor>, iq_dot<Block, 3, Divisor>, iq_dot<Block, 4, Divisor>>;
 
+// ggml_cpu_has_* reports build flags, not the CPU running this code.
+bool packed_rows() {
+  return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c");
+}
+
 }  // namespace
 
+RowDecoder row_decoder_for(uint32_t type) {
+  if (packed_rows()) {
+    switch ((ggml_type)type) {
+      case GGML_TYPE_IQ4_NL: return expand_row<block_iq4_nl>;
+      case GGML_TYPE_IQ4_XS: return expand_row<block_iq4_xs>;
+      case GGML_TYPE_Q8_0: return expand_row<block_q8_0>;
+      default: break;
+    }
+  }
+  return ggml_get_type_traits((ggml_type)type)->to_float;
+}
+
 DotRows dot_rows_for(uint32_t type) {
-  // The CPU's own features: ggml_cpu_has_* report what ggml was compiled for.
-  if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma") || !__builtin_cpu_supports("f16c"))
-    return nullptr;
+  if (!packed_rows()) return nullptr;
   switch ((ggml_type)type) {
     case GGML_TYPE_IQ2_S: return iq_rows<block_iq2_s, 8>;
     case GGML_TYPE_IQ3_XXS: return iq_rows<block_iq3_xxs, 4>;

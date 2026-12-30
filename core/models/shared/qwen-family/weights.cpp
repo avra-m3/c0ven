@@ -1,4 +1,5 @@
 // Shard the Qwen weights and allocate each card's state, including the routed expert cache.
+#include "cpu/multirow.h"
 #include "models/shared/qwen-family/card.h"
 
 #include <algorithm>
@@ -87,13 +88,13 @@ void Runtime::load_card(Card &card) {
     if (t.type != QT_F16 && (!packed_projections || t.type != QT_BF16))
       throw std::runtime_error(name + " is " + ggml_type_label(t.type) + "; the engine reads it as F32");
     std::vector<float> f(t.elements());
-    ggml_get_type_traits((ggml_type)t.type)->to_float(t.data, f.data(), (int64_t)f.size());
+    row_decoder_for(t.type)(t.data, f.data(), (int64_t)f.size());
     return upload<float>(card, f.data(), f.size() * sizeof(float));
   };
   // A tensor the kernels take as BF16, as BF16 values from the type the file stores it in. A file may store one in
   // another type (blk.1.ple_key is Q2_0 in the Q2_0 file; Unsloth's UD-IQ4_XS has Q8_0 and F32 ones). F32 values are
   // rounded to BF16, exactly when their low 16 bits are zero (f32_inexact counts the others); a quantised type is
-  // widened by ggml and rounded (a Q8_0 value can need 18 bits of significand, BF16 keeps 8).
+  // widened to F32 and rounded (a Q8_0 value can need 18 bits of significand, BF16 keeps 8).
   uint64_t f32_values = 0, f32_inexact = 0;
   auto bf16_values = [&](const GgufTensor &t) {
     std::vector<uint16_t> b(t.elements());
@@ -113,7 +114,7 @@ void Runtime::load_card(Card &card) {
       if (quant_block_bytes(t.type) == 0)
         throw std::runtime_error(t.name + " is " + ggml_type_label(t.type) + "; the engine cannot read it as BF16");
       std::vector<float> f(b.size());
-      ggml_get_type_traits((ggml_type)t.type)->to_float(t.data, f.data(), (int64_t)f.size());
+      row_decoder_for(t.type)(t.data, f.data(), (int64_t)f.size());
       for (size_t i = 0; i < f.size(); i++) b[i] = bf16_bits(f[i]);
     }
     return b;
