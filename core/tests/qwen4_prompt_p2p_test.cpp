@@ -1,4 +1,4 @@
-// Split-aware Qwen4 prompt P2P kernels in kernels/models/qwen4/prompt.cl: p_moe_combine row bounds and mirrors,
+// Qwen prompt P2P: p_moe_combine row bounds and mirrors in both families, and Qwen4
 // p_hc_mix coalesced loads and bit-exact FP16 and BF16 peer mirrors.
 #include <algorithm>
 #include <cmath>
@@ -39,31 +39,33 @@ int main() {
   std::memset(pp, 0, sizeof(PromptPlan));
 
   // 1. p_moe_combine: full rows, split [r0, r1) vs [y2_r0, y2_r1), partial pp->n < T, and null out2.
-  {
-    const uint32_t yg_rows = T * Q_USED;
-    auto *d_y = static_cast<uint16_t *>(rt.alloc_host((size_t)yg_rows * Q_EMBD * sizeof(uint16_t)));
-    auto *d_inv = static_cast<uint32_t *>(rt.alloc_host((size_t)T * Q_USED * sizeof(uint32_t)));
-    auto *d_w = static_cast<float *>(rt.alloc_host((size_t)T * Q_USED * sizeof(float)));
-    auto *d_s = static_cast<float *>(rt.alloc_host((size_t)T * Q_EMBD * sizeof(float)));
+  for (uint32_t used : {8u, 10u}) {
+    const uint32_t embd = used == 8 ? Q_EMBD : 2560;
+    const char *module = used == 8 ? "qwen4_35b_prompt" : "qwen4exp_prompt";
+    const uint32_t yg_rows = T * used;
+    auto *d_y = static_cast<uint16_t *>(rt.alloc_host((size_t)yg_rows * embd * sizeof(uint16_t)));
+    auto *d_inv = static_cast<uint32_t *>(rt.alloc_host((size_t)T * used * sizeof(uint32_t)));
+    auto *d_w = static_cast<float *>(rt.alloc_host((size_t)T * used * sizeof(float)));
+    auto *d_s = static_cast<float *>(rt.alloc_host((size_t)T * embd * sizeof(float)));
     auto *d_rl = static_cast<float *>(rt.alloc_host((size_t)T * (kExperts + 1) * sizeof(float)));
-    auto *d_out = static_cast<uint16_t *>(rt.alloc_host((size_t)T * Q_EMBD * sizeof(uint16_t)));
-    auto *d_out2 = static_cast<uint16_t *>(rt.alloc_host((size_t)T * Q_EMBD * sizeof(uint16_t)));
+    auto *d_out = static_cast<uint16_t *>(rt.alloc_host((size_t)T * embd * sizeof(uint16_t)));
+    auto *d_out2 = static_cast<uint16_t *>(rt.alloc_host((size_t)T * embd * sizeof(uint16_t)));
 
-    for (size_t i = 0; i < (size_t)yg_rows * Q_EMBD; i++) d_y[i] = ggml_fp32_to_fp16(normal(rng));
+    for (size_t i = 0; i < (size_t)yg_rows * embd; i++) d_y[i] = ggml_fp32_to_fp16(normal(rng));
     for (uint32_t t = 0; t < T; t++) {
-      for (uint32_t k = 0; k < Q_USED; k++) {
-        d_inv[t * Q_USED + k] = (t * 5u + k * 7u) % yg_rows;
-        d_w[t * Q_USED + k] = normal(rng) * 0.25f;
+      for (uint32_t k = 0; k < used; k++) {
+        d_inv[t * used + k] = (t * 5u + k * 7u) % yg_rows;
+        d_w[t * used + k] = normal(rng) * 0.25f;
       }
       for (uint32_t c = 0; c <= kExperts; c++) d_rl[t * (kExperts + 1) + c] = normal(rng);
-      for (uint32_t i = 0; i < Q_EMBD; i++) d_s[(size_t)t * Q_EMBD + i] = normal(rng);
+      for (uint32_t i = 0; i < embd; i++) d_s[(size_t)t * embd + i] = normal(rng);
     }
 
     auto ref_val = [&](uint32_t t, uint32_t i) -> float {
       float acc = 0.0f;
-      for (uint32_t k = 0; k < Q_USED; k++)
-        acc += d_w[t * Q_USED + k] * ggml_fp16_to_fp32(d_y[(size_t)d_inv[t * Q_USED + k] * Q_EMBD + i]);
-      acc += host_sigmoid(d_rl[(size_t)t * (kExperts + 1) + kExperts]) * d_s[(size_t)t * Q_EMBD + i];
+      for (uint32_t k = 0; k < used; k++)
+        acc += d_w[t * used + k] * ggml_fp16_to_fp32(d_y[(size_t)d_inv[t * used + k] * embd + i]);
+      acc += host_sigmoid(d_rl[(size_t)t * (kExperts + 1) + kExperts]) * d_s[(size_t)t * embd + i];
       return ggml_fp16_to_fp32(ggml_fp32_to_fp16(acc));
     };
 
@@ -74,22 +76,24 @@ int main() {
     const Case cases[] = {
         {5, 0, T, 0, T, true},
         {5, 1, 3, 3, T, true},
+        {5, 3, T, 0, 3, true},
+        {2, 3, T, 0, 3, true},
         {4, 0, T, 0, 0, false},
     };
     for (const Case &cs : cases) {
       pp->n = cs.n;
-      std::fill_n(d_out, (size_t)T * Q_EMBD, kSentinel);
-      std::fill_n(d_out2, (size_t)T * Q_EMBD, kSentinel);
+      std::fill_n(d_out, (size_t)T * embd, kSentinel);
+      std::fill_n(d_out2, (size_t)T * embd, kSentinel);
       uint16_t *p2 = cs.use_out2 ? d_out2 : nullptr;
-      list.launch(lib.get(card, "qwen4_35b_prompt", "p_moe_combine"),
-                  {d_y, d_inv, d_w, d_s, d_rl, pp, d_out, p2, cs.r0, cs.r1, cs.y2_r0, cs.y2_r1, kExperts}, Q_EMBD / 512, T, 1,
+      list.launch(lib.get(card, module, "p_moe_combine"),
+                  {d_y, d_inv, d_w, d_s, d_rl, pp, d_out, p2, cs.r0, cs.r1, cs.y2_r0, cs.y2_r1, kExperts}, embd / 512, T, 1,
                   64);
       list.synchronize();
       for (uint32_t t = 0; t < T; t++) {
         const bool want_out = t < cs.n && t >= cs.r0 && t < cs.r1;
         const bool want_out2 = cs.use_out2 && t < cs.n && t >= cs.y2_r0 && t < cs.y2_r1;
-        for (uint32_t i = 0; i < Q_EMBD; i++) {
-          const size_t idx = (size_t)t * Q_EMBD + i;
+        for (uint32_t i = 0; i < embd; i++) {
+          const size_t idx = (size_t)t * embd + i;
           if (want_out) {
             const float got = ggml_fp16_to_fp32(d_out[idx]);
             const float want = ref_val(t, i);

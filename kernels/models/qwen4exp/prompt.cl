@@ -532,20 +532,7 @@ __kernel void p_swiglu(__global const float *g, __global const float *u, uint ff
   h16[(ulong)t * ff + i] = convert_half(silu(g[(ulong)t * ff + i]) * u[(ulong)t * ff + i]);
 }
 
-// This card's partial sum of the block for row t: routed experts (kernels/shared/moe_prompt.h) plus the gated shared
-// expert, as fp16 into out and, when set, out2. Groups (Q_EMBD / 128, T), 64.
-__kernel void p_moe_combine(__global const half *y, __global const uint *inv, __global const float *w,
-                            __global const float *s, __global const float *rl, __global const PromptPlan *pp,
-                            __global half *out, __global half *out2, uint experts) {
-  uint i = 2 * get_global_id(0), t = get_group_id(1);
-  ROW_OR_RETURN(t)
-  float2 a = moe_prompt_combine_pair(y, inv, w, t, i, Q_EMBD, Q_USED);
-  const float g = sigmoid(rl[(ulong)t * (experts + 1) + experts]);
-  a.x += g * s[(ulong)t * Q_EMBD + i];
-  a.y += g * s[(ulong)t * Q_EMBD + i + 1];
-  vstore_half2(a, 0, out + (ulong)t * Q_EMBD + i);
-  if (out2) vstore_half2(a, 0, out2 + (ulong)t * Q_EMBD + i);
-}
+#include "qwen-family/prompt_combine.h"
 
 // The PLE module on layer 1, per row. pk[t] = W_k u[t] (Q_HC_DIM), pv[t] = W_v u[t] (Q_EMBD).
 

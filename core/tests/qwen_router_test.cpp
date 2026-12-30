@@ -106,14 +106,9 @@ void check_combine(ze::Runtime &rt, ze::Library &lib, ze::List &list, Scratch &s
               {gpu, &s.weights[0], &s.slots[0], shared, &s.logits[0], cpu, &s.misses[0], &s.step, out, n},
               width / 64, rows, 1, 64);
   ggml_fp16_t *peer = nullptr;
-  if (used == 8)
-    list.launch(lib.get(0, prompt, "p_moe_combine"),
-                {packed, inv, &s.weights[0], shared, &s.logits[0], &s.pp, half, peer, 0u, rows, 0u, 0u, n},
-                width / 512, rows, 1, 64);
-  else
-    list.launch(lib.get(0, prompt, "p_moe_combine"),
-                {packed, inv, &s.weights[0], shared, &s.logits[0], &s.pp, half, peer, n},
-                width / 128, rows, 1, 64);
+  list.launch(lib.get(0, prompt, "p_moe_combine"),
+              {packed, inv, &s.weights[0], shared, &s.logits[0], &s.pp, half, peer, 0u, rows, 0u, 0u, n},
+              width / 512, rows, 1, 64);
   list.synchronize();
   for (uint32_t i = 0; i < cells; ++i) {
     const uint32_t r = i / width;
