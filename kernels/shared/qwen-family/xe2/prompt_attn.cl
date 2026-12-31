@@ -1,5 +1,7 @@
-// Sparse prompt attention on Xe2 for Qwen4-35B-A3B.
-#include "prompt_attn_common.h"
+// Flash-Next prompt attention on Xe2 (docs/spec/MODEL_LAYER.md, 3.5 and 3.6). A sub-group takes eight heads
+// of one row. It reads Q from local memory for each tile so the 8 x 256 output stays in registers and K and V
+// loads can overlap. Each online softmax step covers two tiles of 16 cells.
+#include "qwen-family/prompt_attn_common.h"
 #include "qwen-family/attn_xmx.h"
 
 #if Q_ATT_SLOTS % 8 || Q_ATT_SLOTS < Q_ATT_H / Q_ATT_KV
@@ -22,7 +24,7 @@ REQD_SG __attribute__((reqd_work_group_size(16 * Q_ATT_XMX_SG, 1, 1))) __kernel 
   cells_all += r0 * Q_IDX_CELLS;
   ncells += r0;
   o16 += r0 * nq * Q_ATT_D;
-  // KV head c; the sub-group's first query slot is hk0.
+  // KV head c; the sub-group's slots are its heads hk0 .. hk0 + 7, those under 12 real.
   const uint c = h0 / Q_ATT_SLOTS, hk0 = h0 % Q_ATT_SLOTS;
   const uint n = ncells[t];
   __global const uint *cells = cells_all + (ulong)t * Q_IDX_CELLS;

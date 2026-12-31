@@ -16,11 +16,10 @@ foreach(experts 512 256)
   engine_add_kernel_module(qwen4exp_prompt${suffix} SOURCE kernels/models/qwen4exp/prompt.cl
                            OPTIONS -DRT_EXPERTS=${experts} -I${CMAKE_SOURCE_DIR}/core/models/qwen4exp)
 endforeach()
-engine_add_kernel_module(qwen4exp_attn SOURCE_XE2 kernels/models/qwen4exp/xe2/prompt_attn.cl
-                         SOURCE_XE_HPG kernels/models/qwen4exp/xe_hpg/prompt_attn.cl
-                         OPTIONS -cl-intel-256-GRF-per-thread -I${CMAKE_SOURCE_DIR}/core/models/qwen4exp
-                                 -I${CMAKE_SOURCE_DIR}/kernels/models/qwen4exp)
-engine_add_kernel_module(qwen4exp_gdn SOURCE kernels/models/qwen4exp/prompt_gdn.cl
+engine_add_kernel_module(qwen4exp_attn SOURCE_XE2 kernels/shared/qwen-family/xe2/prompt_attn.cl
+                         SOURCE_XE_HPG kernels/shared/qwen-family/xe_hpg/prompt_attn.cl
+                         OPTIONS -cl-intel-256-GRF-per-thread -I${CMAKE_SOURCE_DIR}/core/models/qwen4exp)
+engine_add_kernel_module(qwen4exp_gdn SOURCE kernels/shared/qwen-family/prompt_gdn.cl
                          OPTIONS -I${CMAKE_SOURCE_DIR}/core/models/qwen4exp)
 engine_add_kernel_module(qwen4exp_gdn_chunk FAMILIES xe2 SOURCE kernels/models/qwen4exp/prompt_gdn_chunk.cl
                          OPTIONS -cl-intel-256-GRF-per-thread -I${CMAKE_SOURCE_DIR}/core/models/qwen4exp)
@@ -28,8 +27,8 @@ engine_add_kernel_module(qwen4exp_gdn_chunk FAMILIES xe2 SOURCE kernels/models/q
 engine_add_kernel_module(qwen4exp_dflash SOURCE kernels/models/qwen4exp/dflash.cl
                          OPTIONS -I${CMAKE_SOURCE_DIR}/core/models/qwen4exp)
 # The image encoder's steps between its products (docs/spec/MODEL_VISION.md).
-engine_add_kernel_module(qwen4exp_vision SOURCE kernels/models/qwen4exp/vision.cl
+engine_add_kernel_module(qwen4exp_vision SOURCE kernels/shared/qwen-family/vision.cl
                          OPTIONS -I${CMAKE_SOURCE_DIR}/core/models/qwen4exp)
-engine_add_kernel_module(qwen4exp_vision_attn SOURCE_XE2 kernels/models/qwen4exp/xe2/vision_attn.cl
-                         SOURCE_XE_HPG kernels/models/qwen4exp/xe_hpg/vision_attn.cl
+engine_add_kernel_module(qwen4exp_vision_attn SOURCE_XE2 kernels/shared/qwen-family/xe2/vision_attn.cl
+                         SOURCE_XE_HPG kernels/shared/qwen-family/xe_hpg/vision_attn.cl
                          OPTIONS -cl-intel-256-GRF-per-thread -I${CMAKE_SOURCE_DIR}/core/models/qwen4exp)
