@@ -22,8 +22,11 @@ A host-visible event can signal those points inside a single list ([Level Zero, 
    Each ready wait uses the list deadline (`EventPool::synchronize`).
 3. If host work fails after full group submission, release all outstanding host waits (including the n-gram wait)
    and drain every card's fence. Mark queues stuck on partial group submission, timeout, device loss or failed cleanup.
-4. Keep `ze::List::split()` intact for Nano (`core/models/nemochonk/moe.cpp`) and isolate the non-polling host-event
-   runner in `Runtime::run_decode_events` (`[[gnu::noinline]]`) so the Battlemage polling path is untouched.
+4. Nano (`core/models/nemochonk/moe.cpp`) uses the same single-submission `run_event_decode` handoff for its MoE
+   layers: rank zero signals `router_ready(i)` after copying IDs and inputs to host memory, both ranks wait on
+   `miss_done(i)`, and error cleanup zeroes `packets[i].output` before signaling remaining waits.
+5. Keep `ze::List::split()` intact in `ze::List` and isolate the Qwen host-event runner in
+   `Runtime::run_decode_events` (`[[gnu::noinline]]`) so the Battlemage polling path is untouched.
 
 ## Consequences
 

@@ -28,7 +28,7 @@
 #include "models/shared/expert_movement.h"
 #include "models/shared/expert_transfer.h"
 #include "models/shared/kernel_layout.h"
-#include "models/shared/split_decode.h"
+#include "models/shared/event_decode.h"
 
 namespace engine::nemochonk {
 namespace {
@@ -287,7 +287,7 @@ struct Moe::Impl {
       pair.emplace(rt, r.hc.lib, 1);
       if (w.banks.size() == layers && w.experts.size() == w.banks.experts()) {
         if (!rt.cards()[0].host_flag_polling || !rt.cards()[1].host_flag_polling)
-          miss_events.emplace(rt, layers);
+          miss_events.emplace(rt, 2 * layers);
         packets = b.alloc<Packet>(layers, true);
         uint32_t max_host = 0, max_disk = 0;
         for (uint32_t i = 0; i < layers; ++i) {
@@ -809,8 +809,8 @@ void Moe::record(Pair &chain, uint32_t round, uint32_t index, uint32_t layer, IO
     if (!c) q.copy(p.ids, l.gate.ids, rows * K * sizeof(int32_t));
     l.router.project_input(q, layer, batch, gate_in, l.down);
     if (!c) q.copy(p.input, l.down, rows * D * sizeof(uint16_t));
-    // On the event path the router fence publishes IDs and input to the CPU (ADR-0082).
-    if (m.miss_events) q.split();
+    // On the event path rank zero signals router_ready after copying IDs and input to host memory (ADR-0142).
+    if (m.miss_events && !c) q.signal((*m.miss_events)[model_ops::router_ready(index)]);
     // Gate logits die after top-k. Keep the per-rank mask there until route_sum.
     auto *mask = reinterpret_cast<uint8_t *>(l.gate.logits);
     mark(1);
@@ -826,7 +826,7 @@ void Moe::record(Pair &chain, uint32_t round, uint32_t index, uint32_t layer, IO
              {(c ? l.remote : l.products) + offset, (c ? l.products : l.remote) + offset, l.shared},
              rows * E / 256, 1, 1, 64);
     mark(3);
-    if (m.miss_events) q.wait({(*m.miss_events)[index]});
+    if (m.miss_events) q.wait({(*m.miss_events)[model_ops::miss_done(index)]});
     else q.launch(hc.lib.get(c, "moe_mxfp4", "moe_decode_join"), {mask, rows * K, &p.answer, &p.stuck[c]}, 1, 1, 1, 1);
     mark(4);
     m.finish(layer, rows, c, l, q, io, p.output, mask);
@@ -915,21 +915,26 @@ double Moe::service(Pair &chain) {
   if (m.miss_events) {
     chain.take_splits(layers);
     auto &events = *m.miss_events;
-    for (uint32_t i = 0; i < layers; ++i) ZE_CHECK(zeEventHostReset(events[i]));
-    model_ops::run_split_decode(
-        2, layers,
-        [&](uint32_t c, uint32_t part) { chain.list(c).execute_part(part); },
-        [&](uint32_t c, uint32_t part) {
+    for (uint32_t i = 0; i < events.size(); ++i) ZE_CHECK(zeEventHostReset(events[i]));
+    bool computed = false;
+    model_ops::run_event_decode(
+        2, 0, layers,
+        [&](uint32_t c) { chain.list(c).execute(); },
+        [&](uint32_t c) { chain.list(c).synchronize(); },
+        [] {}, [] {},  // Nano has no n-gram gather.
+        [&](uint32_t i) {
           const auto start = Clock::now();
-          chain.list(c).synchronize_part(part);
-          if (part < layers) waiting += ms(Clock::now() - start);
+          events.synchronize(model_ops::router_ready(i));
+          waiting += ms(Clock::now() - start);
         },
-        [] {}, [] { return true; },  // Nano has no n-gram gather.
-        service_layer,
-        [&](uint32_t i) { ZE_CHECK(zeEventHostSignal(events[i])); },
-        [&](uint32_t i) noexcept {
-          std::fill_n(m.packets[i].output, kRows * K * D, 0.f);
-          return zeEventHostSignal(events[i]) == ZE_RESULT_SUCCESS;
+        [&](uint32_t i) {
+          service_layer(i);
+          computed = true;
+        },
+        [&](uint32_t i) {
+          if (!computed) std::fill_n(m.packets[i].output, kRows * K * D, 0.f);
+          computed = false;
+          ZE_CHECK(zeEventHostSignal(events[model_ops::miss_done(i)]));
         },
         ze::queue_stuck, ze::mark_stuck);
     return waiting;
