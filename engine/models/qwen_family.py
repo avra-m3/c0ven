@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from functools import lru_cache
-from math import prod
+from math import lcm, prod
 from pathlib import Path
 from typing import cast
+
+import gguf
 
 from engine.api.abi import MAX_CARDS
 from engine.api.interface import CORE_RESERVE, PAGE_CELLS, OpenConfig, SplitKind, Tensor
@@ -28,7 +29,7 @@ from engine.models.qwen4exp.tensors import Category, FileTensor, LayerKind, Tens
 from engine.models.qwen_checkpoint import checkpoint, router_width
 from engine.models.shared.banks import BankLayout, ExpertBank
 from engine.models.shared.dflash import DflashTensors, find_dflash_dir
-from engine.models.shared.groups import Group, group_of_card, page_classes_of, plan_groups
+from engine.models.shared.groups import Group, group_of_card, page_classes_of, plan_groups, rank_widths
 from engine.models.shared.open_config import build_open_config
 from engine.safetensors import is_safetensors
 
@@ -47,91 +48,121 @@ def family(architecture: str, embedding_length: object) -> str:
     return architecture
 
 
-_RULES: list[tuple[re.Pattern[str], SplitKind]] = [
-    (re.compile(p), k)
-    for p, k in [
-        (r"blk\.\d+\.ffn_(gate|up)_exps\.weight", SplitKind.EXPERT_ROWS),
-        (r"blk\.\d+\.ffn_down_exps\.weight", SplitKind.EXPERT_COLUMNS),
-        (r"blk\.\d+\.ffn_gate_inp(_shexp)?\.weight", SplitKind.WHOLE),
-        (r"blk\.\d+\.ffn_(gate|up)_shexp\.weight", SplitKind.ROWS),
-        (r"blk\.\d+\.ffn_down_shexp\.weight", SplitKind.COLUMNS),
-        (r"blk\.\d+\.(attn_output|ssm_out)\.weight", SplitKind.COLUMNS),
-        (r"blk\.\d+\.(attn_q|attn_k|attn_v|attn_gate|attn_qkv)\.weight", SplitKind.ROWS),
-        (r"blk\.\d+\.(attn_q_norm|attn_k_norm|ssm_norm)\.weight", SplitKind.WHOLE),
-        (r"blk\.\d+\.ssm_(a|dt\.bias|alpha\.weight|beta\.weight|conv1d\.weight)", SplitKind.ROWS),
-        (r"blk\.\d+\.indexer\..*", SplitKind.WHOLE),
-        (r"blk\.\d+\.hc_(attn|ffn)_norm\.weight", SplitKind.WHOLE),
-        (r"blk\.\d+\.hc_(attn|ffn)_(down|up|inject)\.weight", SplitKind.ROWS),
-        (r"blk\.\d+\.ple_norm_.*", SplitKind.WHOLE),
-        (r"blk\.\d+\.ple_(conv1d|key|value)\.weight", SplitKind.ROWS),
-        (r"token_embd\.weight", SplitKind.COLUMNS),
-        (r"output\.weight", SplitKind.ROWS),
-        (r"output_hc_norm\.weight", SplitKind.WHOLE),
-        (r"output_hc_(down|up)\.weight", SplitKind.ROWS),
-        (r"per_layer_token_embd\.weight", SplitKind.FILE),
-    ]
-]
+_GLOBAL_SPLITS = {
+    "token_embd.weight": SplitKind.COLUMNS,
+    "output.weight": SplitKind.ROWS,
+    "output_hc_norm.weight": SplitKind.WHOLE,
+    "output_hc_down.weight": SplitKind.ROWS,
+    "output_hc_up.weight": SplitKind.ROWS,
+    "per_layer_token_embd.weight": SplitKind.FILE,
+}
+
+_BLOCK_SPLITS = {
+    "ffn_gate_exps.weight": SplitKind.EXPERT_ROWS,
+    "ffn_up_exps.weight": SplitKind.EXPERT_ROWS,
+    "ffn_down_exps.weight": SplitKind.EXPERT_COLUMNS,
+    "ffn_gate_inp.weight": SplitKind.WHOLE,
+    "ffn_gate_inp_shexp.weight": SplitKind.WHOLE,
+    "ffn_gate_shexp.weight": SplitKind.ROWS,
+    "ffn_up_shexp.weight": SplitKind.ROWS,
+    "ffn_down_shexp.weight": SplitKind.COLUMNS,
+    "attn_output.weight": SplitKind.COLUMNS,
+    "attn_q.weight": SplitKind.ROWS,
+    "attn_k.weight": SplitKind.ROWS,
+    "attn_v.weight": SplitKind.ROWS,
+    "attn_gate.weight": SplitKind.ROWS,
+    "attn_qkv.weight": SplitKind.ROWS,
+    "attn_q_norm.weight": SplitKind.WHOLE,
+    "attn_k_norm.weight": SplitKind.WHOLE,
+    "ssm_out.weight": SplitKind.COLUMNS,
+    "ssm_norm.weight": SplitKind.WHOLE,
+    "ssm_a": SplitKind.ROWS,
+    "ssm_dt.bias": SplitKind.ROWS,
+    "ssm_alpha.weight": SplitKind.ROWS,
+    "ssm_beta.weight": SplitKind.ROWS,
+    "ssm_conv1d.weight": SplitKind.ROWS,
+    "hc_attn_norm.weight": SplitKind.WHOLE,
+    "hc_ffn_norm.weight": SplitKind.WHOLE,
+    "hc_attn_down.weight": SplitKind.ROWS,
+    "hc_attn_up.weight": SplitKind.ROWS,
+    "hc_attn_inject.weight": SplitKind.ROWS,
+    "hc_ffn_down.weight": SplitKind.ROWS,
+    "hc_ffn_up.weight": SplitKind.ROWS,
+    "hc_ffn_inject.weight": SplitKind.ROWS,
+    "ple_conv1d.weight": SplitKind.ROWS,
+    "ple_key.weight": SplitKind.ROWS,
+    "ple_value.weight": SplitKind.ROWS,
+}
 
 
 def backbone_split(name: str) -> SplitKind:
     """Placement for the Qwen models' shared, unpacked tensors. Raise KeyError for an unknown GGUF name."""
-    for pattern, kind in _RULES:
-        if pattern.fullmatch(name):
-            return kind
-    raise KeyError(f"no split rule for {name}")
+    # A placement visits the entire tensor table. Do one lookup per layer suffix rather
+    # than matching the block number over and over for unrelated projections.
+    parts = name.split(".", 2)
+    if len(parts) == 3 and parts[0] == "blk" and parts[1].isdecimal():
+        suffix = parts[2]
+        kind = _BLOCK_SPLITS.get(suffix)
+        if kind is None and suffix.startswith(("indexer.", "ple_norm_")) and "\n" not in suffix:
+            return SplitKind.WHOLE
+    else:
+        kind = _GLOBAL_SPLITS.get(name)
+    if kind is None:
+        raise KeyError(f"no split rule for {name}")
+    return kind
 
 
 def bytes_per_card(t: FileTensor, cards: int, split: Callable[[str], SplitKind]) -> int:
     """Device payload bytes for `t` on one of `cards`, outside the expert cache. `split` places unconverted matrices."""
     if t.category in (Category.EXPERTS, Category.EMBEDDING):
         return 0
+    suffix = t.name.split(".", 2)[-1] if t.name.startswith("blk.") else t.name
+    return _uploaded(t, cards, split(t.name), suffix)
+
+
+def _uploaded(t: FileTensor, cards: int, kind: SplitKind, name: str) -> int:
     # Both native loaders convert these tensors before uploading. The ABI's split describes the file tensor.
-    name = t.name.split(".", 2)[-1] if t.name.startswith("blk.") else t.name
-    match name:
-        case (
-            "hc_attn_down.weight"
-            | "hc_attn_down_inject.weight"
-            | "hc_attn_inject.weight"
-            | "hc_attn_up.weight"
-            | "hc_ffn_down.weight"
-            | "hc_ffn_down_inject.weight"
-            | "hc_ffn_inject.weight"
-            | "hc_ffn_up.weight"
-            | "output_hc_down.weight"
-            | "output_hc_up.weight"
-            | "ffn_gate_inp.weight"
-            | "ffn_gate_inp_shexp.weight"
-            | "indexer.k_proj.weight"
-            | "indexer.q_proj.weight"
-            | "ple_key.weight"
-            | "ple_value.weight"
-        ):
-            return BF16 * prod(t.shape)
-        case "ssm_alpha.weight" | "ssm_beta.weight" | "ssm_beta_alpha.weight":
-            return BF16 * prod(t.shape) // cards
-        case (
-            "attn_q_norm.weight"
-            | "attn_k_norm.weight"
-            | "hc_attn_norm.weight"
-            | "hc_ffn_norm.weight"
-            | "indexer.k_norm.weight"
-            | "indexer.q_norm.weight"
-            | "output_hc_norm.weight"
-            | "ple_norm_conv.weight"
-            | "ple_norm_key.weight"
-            | "ple_norm_query.weight"
-            | "ple_conv1d.weight"
-            | "ssm_norm.weight"
-        ):
-            return F32 * prod(t.shape)
-        case _:
-            match split(t.name):
-                case SplitKind.WHOLE:
-                    return t.nbytes
-                case SplitKind.ROWS | SplitKind.COLUMNS:
-                    return -(-t.nbytes // cards)
-                case _:
-                    return 0
+    if name in {
+        "hc_attn_down.weight",
+        "hc_attn_down_inject.weight",
+        "hc_attn_inject.weight",
+        "hc_attn_up.weight",
+        "hc_ffn_down.weight",
+        "hc_ffn_down_inject.weight",
+        "hc_ffn_inject.weight",
+        "hc_ffn_up.weight",
+        "output_hc_down.weight",
+        "output_hc_up.weight",
+        "ffn_gate_inp.weight",
+        "ffn_gate_inp_shexp.weight",
+        "indexer.k_proj.weight",
+        "indexer.q_proj.weight",
+        "ple_key.weight",
+        "ple_value.weight",
+    }:
+        return BF16 * prod(t.shape)
+    if name in {"ssm_alpha.weight", "ssm_beta.weight", "ssm_beta_alpha.weight"}:
+        return BF16 * prod(t.shape) // cards
+    if name in {
+        "attn_q_norm.weight",
+        "attn_k_norm.weight",
+        "hc_attn_norm.weight",
+        "hc_ffn_norm.weight",
+        "indexer.k_norm.weight",
+        "indexer.q_norm.weight",
+        "output_hc_norm.weight",
+        "ple_norm_conv.weight",
+        "ple_norm_key.weight",
+        "ple_norm_query.weight",
+        "ple_conv1d.weight",
+        "ssm_norm.weight",
+    }:
+        return F32 * prod(t.shape)
+    if kind is SplitKind.WHOLE:
+        return t.nbytes
+    if kind in (SplitKind.ROWS, SplitKind.COLUMNS):
+        return -(-t.nbytes // cards)
+    return 0
 
 
 @lru_cache(maxsize=4)
@@ -262,7 +293,10 @@ def _int(table: TensorTable, key: str) -> int:
     return int(cast("int", table.field(key)))
 
 
-def model_memory(
+MemorySizer = Callable[..., ModelMemory]
+
+
+def memory_sizer(
     table: TensorTable,
     cards: int,
     shapes: dict[str, tuple[int, ...]],
@@ -273,19 +307,25 @@ def model_memory(
     kv_tail_claims: int = 2,
     card_vram: Sequence[int] = (),
     widths: Sequence[int] = (),
+    devices: tuple[tuple[int, ...], ...] = (),
+    max_slots: int | None = None,
     dflash_attention_input: bool = False,
     mtp_expert_bytes: tuple[int, int] | None = None,
-) -> ModelMemory:
-    """Bytes per card for `table` on 1..MAX_CARDS cards. One or two cards in a single group hold every layer; more
-    cards (or an ENGINE_GROUPS override) split layers into asymmetric groups of width 1 or 2. `shapes` describes the
-    drafter (empty for none); `split_of` returns each tensor's placement. `working` maps group width (1 or 2) to
-    fixed working bytes per card at `working_experts` rows per router, excluding the reserve.
+) -> MemorySizer:
+    """Prepare a function of (equal, spread_keys) for `table` on 1..MAX_CARDS cards.
+    A single group of one or two cards holds every layer. More cards (or an ENGINE_GROUPS override) split
+    layers into groups of width 1 or 2. `shapes` describes the drafter (empty for none); `split_of` returns
+    each tensor's placement. `working` maps group width to fixed working bytes per card at `working_experts`
+    rows per router, excluding the reserve.
+    Resolve the topology, tensor placement and bank sizes once per target. Discard the sizing function after
+    comparing cuts: equal forces symmetric widths, spread_keys lets an uneven pair skew recurrent states.
     Each verifier row needs `kv_tail_claims` pages beyond its indexer selection and read-ahead.
     With dflash_attention_input, the drafter taps the mixer after each configured target layer.
     Raise ValueError for an unsupported card count or incompatible router."""
     if not 1 <= cards <= MAX_CARDS:
         raise ValueError(f"the engine runs on 1 to {MAX_CARDS} cards, not {cards}")
-    layers = table.layers
+    kinds = table.layer_kinds()
+    layers = len(kinds)
     arch = table.architecture
     used = table.field(f"{arch}.expert_used_count")
     width = _int(table, f"{arch}.embedding_length")
@@ -319,16 +359,15 @@ def model_memory(
     extra = max(0, count - working_experts) * ((PROMPT_CHUNK + 3 + 3 * layers) * F32 + 2 * 16)
     # The target and MTP share STEP_MAX_ROWS of decode logits.
     extra += max(0, max(count, head) - working_experts) * 16 * F32
-    expert_total = table.bytes_of(Category.EXPERTS)
     # Each rank stages at most one expert during prompt. Decode can borrow one lease per row and route.
-    host_sizes = tuple(
-        sum(by_name[f"blk.{layer}.ffn_{matrix}_exps.weight"].nbytes for matrix in ("gate", "up", "down")) // count
+    bank_bytes = tuple(
+        sum(by_name[f"blk.{layer}.ffn_{matrix}_exps.weight"].nbytes for matrix in ("gate", "up", "down"))
         for layer in range(layers)
     )
+    host_sizes = tuple(size // count for size in bank_bytes)
     # Three unaligned O_DIRECT spans, one promotion slot and two banks of swap pieces.
     disk_slot = -(-max(host_sizes) // 4096) * 4096 + 6 * 4096
     disk_ring = (max(16 * used, cards) + 1 + 2 * 64) * disk_slot
-    kinds = table.layer_kinds()
     attention = kinds.count(LayerKind.ATTENTION)
     first = kinds.index(LayerKind.ATTENTION)
     kv_values = sum(by_name[f"blk.{first}.attn_{key}.weight"].shape[1] for key in ("k", "v"))
@@ -351,19 +390,20 @@ def model_memory(
     head_draft = by_name["output.weight"].nbytes + (
         (1536 * MIB if "fc.weight" in shapes else 2048 * MIB) if shapes else 0
     )
-    groups = plan_groups(cards, card_vram, layers, head_draft, widths)
+    groups = plan_groups(cards, card_vram, layers, head_draft, widths, devices=devices)
     last = groups[-1]
+    vocab = table.vocab
     vocab_bytes = 0
     if isinstance(shapes, DflashTensors) and shapes.ids:
-        if shapes.ids[-1] >= table.vocab:
+        if shapes.ids[-1] >= vocab:
             raise ValueError("draft-vocab.u32 contains an ID outside the target vocabulary")
         vocab_bytes = 4 * len(shapes.ids)
     df = shapes.geometry if isinstance(shapes, DflashTensors) else None
     if df is not None:
         df.check_cards(last.w)
-        if df.selector_rank and df.selector_vocab != table.vocab:
+        if df.selector_rank and df.selector_vocab != vocab:
             raise ValueError("DFlash 2 candidate selector vocabulary mismatch")
-        if df.embd != table.field(f"{table.architecture}.embedding_length") or df.mask >= table.vocab:
+        if df.embd != table.field(f"{table.architecture}.embedding_length") or df.mask >= vocab:
             raise ValueError("DFlash 2 hidden_size or mask_token_id is incompatible with this target")
         if df.targets[-1] + int(dflash_attention_input) >= layers:
             raise ValueError("DFlash 2 target_layer_ids exceed the decoder's readouts")
@@ -387,10 +427,12 @@ def model_memory(
 
     checkpoint_bytes = kinds.count(LayerKind.DELTANET) * gdn_state + sum(g.w * history(g) for g in groups)
 
-    def staged(layer: int, w: int) -> int:
+    def staged(layer: int, w: int, channels: int = 0) -> int:
         # Prompt staging aligns gate, up and down separately on every rank.
         def aligned(matrix: str) -> int:
-            size = by_name[f"blk.{layer}.ffn_{matrix}_exps.weight"].nbytes // count // w
+            size = (
+                by_name[f"blk.{layer}.ffn_{matrix}_exps.weight"].nbytes // count * (channels or hidden // w) // hidden
+            )
             return -(-size // STAGE_ALIGN) * STAGE_ALIGN
 
         return 2 * aligned("gate") + aligned("down")
@@ -401,18 +443,61 @@ def model_memory(
     draft_bytes = draft_per_card(shapes, last.w, mtp_expert_bytes=mtp_expert_bytes)
     draft_ring = draft_kv // last.w
 
-    grouped = len(groups) > 1
-    by_card = group_of_card(groups, cards) if grouped else []
+    # Resolve placement once per tensor, not once per group and again
+    # for file-backed weights. Global output tensors belong to the final group;
+    # token embeddings stay on the host and experts have their own budget.
+    owner = [g for g in groups for _ in range(g.l0, g.l1)] if len(groups) > 1 else []
 
-    def holds(grp: Group, t: FileTensor) -> bool:
-        if t.layer >= 0:
-            return grp.l0 <= t.layer < grp.l1
-        return (t.category is Category.HEAD and grp is last) or (t.category is Category.EMBEDDING and grp.g == 0)
-
-    weights = [
-        sum(bytes_per_card(t, grp.w, split_of) for t in table.tensors if not grouped or holds(grp, t)) for grp in groups
-    ]
+    # Keep the uncut byte lengths for the projections that may move. Round each
+    # tensor separately when cutting it, as the native loader does.
+    shared_sizes: list[list[int]] = [[] for _ in groups]
+    recurrent_sizes: list[list[int]] = [[] for _ in groups]
+    weights = [0] * len(groups)
+    files: list[FileTensor] = []
+    output = 0
+    for t in table.tensors:
+        kind = split_of(t.name)
+        if kind is SplitKind.FILE:
+            files.append(t)
+            continue
+        if kind in (SplitKind.EXPERT_ROWS, SplitKind.EXPERT_COLUMNS) or t.name == "token_embd.weight":
+            continue
+        parts = t.name.split(".", 2)
+        suffix = parts[2] if len(parts) == 3 else t.name
+        layer = int(parts[1]) if len(parts) == 3 else -1
+        g = owner[layer] if owner and layer >= 0 else last
+        weights[g.g] += _uploaded(t, g.w, kind, suffix)
+        if g.w == 1:
+            continue
+        if t.name == "output.weight":
+            output = _uploaded(t, 1, kind, suffix)
+        elif suffix in {"ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"}:
+            shared_sizes[g.g].append(_uploaded(t, 1, kind, suffix))
+        elif (
+            layer >= 0
+            and kinds[layer] == LayerKind.DELTANET
+            and (suffix.startswith("attn_") or (suffix.startswith("ssm_") and suffix != "ssm_norm.weight"))
+        ):
+            recurrent_sizes[g.g].append(_uploaded(t, 1, kind, suffix))
     fixed = [CORE_RESERVE + working[grp.w] + extra for grp in groups]
+
+    # The prompt products take tiles of 64 rows. Every down projection must also
+    # start on a quantization block, including the shared branch.
+    def tile(grp: Group) -> int:
+        return lcm(
+            64,
+            *(
+                gguf.GGML_QUANT_SIZES[gguf.GGMLQuantizationType(by_name[f"blk.{i}.ffn_down_{kind}.weight"].ggml_type)][
+                    0
+                ]
+                for i in range(grp.l0, grp.l1)
+                for kind in ("exps", "shexp")
+            ),
+        )
+
+    keys_total = _int(table, f"{arch}.ssm.group_count")
+    costs = [weights[g.g] + fixed[g.g] + (draft_bytes if g == last else 0) for g in groups]
+    tiles = [tile(g) if g.w == 2 else 64 for g in groups]
 
     def working_bytes(o: PlanOptions, pool: int, grp: Group = last) -> int:
         rows = min(PROMPT_CHUNK if o.prompt_chunk is None else o.prompt_chunk, o.context // 64 * 64)
@@ -423,9 +508,6 @@ def model_memory(
         planned = o.slots * (draft_ring if grp is last else 0) + keys[grp.g] * (o.slots * o.context - pool)
         return by_context + by_pool + drafter - planned
 
-    def card_working_of(o: PlanOptions, pool: int) -> tuple[int, ...]:
-        return tuple(working_bytes(o, pool, grp) for grp in by_card)
-
     kv = [attn[grp.g] * _q8(kv_values) // grp.w for grp in groups]
 
     def fixed_state(grp: Group) -> int:
@@ -434,52 +516,129 @@ def model_memory(
 
     states = [fixed_state(grp) for grp in groups]
 
-    def card_reserve_of(o: PlanOptions) -> tuple[int, ...]:
-        cells = min(o.context, numbers.RESIDENT_CELLS)
-        return tuple(kv[grp.g] * cells + keys[grp.g] * o.context + states[grp.g] for grp in by_card)
+    def size(equal: bool, spread_keys: bool, ff_cuts: Sequence[int] = ()) -> ModelMemory:
+        ranks = rank_widths(
+            groups,
+            () if equal else card_vram,
+            costs,
+            hidden,
+            tiles,
+            keys=keys_total,
+            key_tile=2,
+            spread_keys=spread_keys,
+            vocab=vocab,
+            ff_cuts=ff_cuts,
+        )
+        grouped = len(groups) > 1 or bool(ranks)
+        by_card = group_of_card(groups, cards) if grouped else []
+        rank_slots: tuple[tuple[int, ...], ...] = ()
+        adjusted: list[int] = [weights[g.g] for g in by_card]
+        if ranks:
+            # Match stage_rank in expert_budget.h. A zero width uses the default split.
+            ranks = tuple(replace(r, stage_peer=bool(r.ff and 2 * r.ff != hidden)) for r in ranks)
+            rank_slots = tuple(
+                tuple(staged(i, g.w, ranks[d].ff) for d in g.devs) for g in groups for i in range(g.l0, g.l1)
+            )
 
-    files = [t for t in table.tensors if split_of(t.name) is SplitKind.FILE]
-    return ModelMemory(
-        cards=cards,
-        staging_per_uncached=STAGED_LAYERS * max(slots),
-        weights_per_card=max(weights),
-        draft_per_card=draft_bytes,
-        working_per_card=max(fixed),
-        banks=banks,
-        expert_bytes=expert_total // banks.offsets[-1],
-        layer_expert_bytes=host_sizes,
-        uniform_cache=True,
-        ssd_tier=True,
-        ssd_headroom=SSD_HOST_FLOOR,
-        ssd_staging_ring=disk_ring,
-        kv_cell_per_card=kv_cell // cards,
-        indexer_cell_per_card=indexer_cell // cards,
-        state_per_card=checkpoint_bytes // cards,
-        draft_kv_per_card=draft_ring,
-        resident_cells=numbers.RESIDENT_CELLS,
-        min_stream_pages=min_stream_pages,
-        kv_cell_host=kv_cell,
-        draft_kv_host=0,
-        draft_host=df.selector_host_bytes + vocab_bytes if df else 0,
-        host_kv_only_if_streamed=True,
-        checkpoint_bytes=checkpoint_bytes,
-        max_context=numbers.MAX_YARN_SCALE * table.context_length,
-        trained_context=table.context_length,
-        ngram_bytes=sum(t.nbytes for t in files),
-        ngram_row_bytes=next((t.nbytes // t.shape[-1] for t in files if t.shape), 0),
-        cache_slot_bytes=slots,
-        working_of=None if grouped else working_bytes,
-        card_kv_cell=tuple(kv[grp.g] for grp in by_card),
-        card_weights=tuple(weights[grp.g] for grp in by_card),
-        groups=tuple(grp.devs for grp in groups) if grouped else (),
-        group_layers=tuple((grp.l0, grp.l1) for grp in groups) if grouped else (),
-        card_draft=tuple(draft_bytes if grp is last else 0 for grp in by_card),
-        card_working=tuple(fixed[grp.g] for grp in by_card),
-        card_working_of=card_working_of if grouped else None,
-        card_reserve_of=card_reserve_of if grouped else None,
-        card_staging_per_uncached=tuple(STAGED_LAYERS * max(slots[grp.l0 : grp.l1]) for grp in by_card),
-        page_classes=page_classes_of(groups) if grouped else 0,
-    )
+            def price(g: Group, lengths: Sequence[int], width0: int, total: int) -> None:
+                if not width0 or 2 * width0 == total:
+                    return
+                left, right = g.devs
+                for whole in lengths:
+                    adjusted[left] += whole * width0 // total - whole // 2
+                    adjusted[right] += whole * (total - width0) // total - whole // 2
+
+            for g in groups:
+                rank = ranks[g.devs[0]]
+                price(g, shared_sizes[g.g], rank.ff, hidden)
+                price(g, recurrent_sizes[g.g], rank.keys, keys_total)
+            price(last, (output,), ranks[last.devs[0]].vocab, vocab)
+
+        def card_working_of(o: PlanOptions, pool: int) -> tuple[int, ...]:
+            sizes = [working_bytes(o, pool, grp) for grp in by_card]
+            if ranks:
+                rows = min(PROMPT_CHUNK if o.prompt_chunk is None else o.prompt_chunk, o.context // 64 * 64)
+                # Each rank uses its own shared expert but needs room for the wider of
+                # its cached and staged products. A single card already holds both.
+                for d, rank in enumerate(ranks):
+                    if not rank.ff:
+                        continue
+                    extra_ff = rank.ff - hidden // 2
+                    sizes[d] += rows * (
+                        abs(extra_ff) * 2 * used
+                        + max(0, extra_ff) * 10
+                        + max(0, rank.keys - keys_total // 2) * _int(table, f"{arch}.ssm.state_size") * 64
+                    ) + 16 * 4 * max(0, rank.vocab - vocab // 2)
+            return tuple(sizes)
+
+        def card_reserve_of(o: PlanOptions) -> tuple[int, ...]:
+            cells = min(o.context, numbers.RESIDENT_CELLS)
+            out = [kv[g.g] * cells + keys[g.g] * o.context + states[g.g] for g in by_card]
+            if ranks:
+                for d, g in enumerate(by_card):
+                    if ranks[d].keys:
+                        recurrent = kinds[g.l0 : g.l1].count(LayerKind.DELTANET) * gdn_state
+                        out[d] += recurrent * ranks[d].keys // keys_total - recurrent // g.w
+            return tuple(out)
+
+        def stage_slot(d: int, group: Group) -> int:
+            if not ranks:
+                return max(slots[group.l0 : group.l1])
+            idx = group.devs.index(d)
+            if ranks[d].stage_peer:
+                idx = 1 - idx
+            return max(row[idx] for row in rank_slots[group.l0 : group.l1])
+
+        return ModelMemory(
+            cards=cards,
+            # A prompt tile needs 64 tokens and the indexer reads four-token blocks.
+            min_context=64,
+            context_multiple=4,
+            max_slots=max_slots,
+            staging_per_uncached=STAGED_LAYERS * max(slots),
+            weights_per_card=max(adjusted or weights),
+            draft_per_card=draft_bytes,
+            working_per_card=max(fixed),
+            banks=banks,
+            expert_bytes=sum(bank_bytes) // banks.offsets[-1],
+            layer_expert_bytes=host_sizes,
+            uniform_cache=True,
+            ssd_tier=True,
+            ssd_headroom=SSD_HOST_FLOOR,
+            ssd_staging_ring=disk_ring,
+            kv_cell_per_card=kv_cell // cards,
+            indexer_cell_per_card=indexer_cell // cards,
+            state_per_card=checkpoint_bytes // cards,
+            draft_kv_per_card=draft_ring,
+            resident_cells=numbers.RESIDENT_CELLS,
+            min_stream_pages=min_stream_pages,
+            kv_cell_host=kv_cell,
+            draft_kv_host=0,
+            draft_host=df.selector_host_bytes + vocab_bytes if df else 0,
+            draft_codebooks=df.codebook_bytes if df else 0,
+            host_kv_only_if_streamed=True,
+            checkpoint_bytes=checkpoint_bytes,
+            max_context=numbers.MAX_YARN_SCALE * table.context_length,
+            trained_context=table.context_length,
+            ngram_bytes=sum(t.nbytes for t in files),
+            ngram_row_bytes=next((t.nbytes // t.shape[-1] for t in files if t.shape), 0),
+            cache_slot_bytes=() if ranks else slots,
+            ranks=ranks,
+            rank_slot_bytes=rank_slots,
+            working_of=None if grouped else working_bytes,
+            card_kv_cell=tuple(kv[grp.g] for grp in by_card),
+            card_weights=tuple(adjusted),
+            groups=tuple(grp.devs for grp in groups) if grouped else (),
+            group_layers=tuple((grp.l0, grp.l1) for grp in groups) if grouped else (),
+            card_draft=tuple(draft_bytes if grp is last else 0 for grp in by_card),
+            card_working=tuple(fixed[grp.g] for grp in by_card),
+            card_working_of=card_working_of if grouped else None,
+            card_reserve_of=card_reserve_of if grouped else None,
+            card_staging_per_uncached=tuple(STAGED_LAYERS * stage_slot(d, g) for d, g in enumerate(by_card)),
+            page_classes=page_classes_of(groups) if grouped else 0,
+        )
+
+    return size
 
 
 def open_from_plan(
@@ -488,13 +647,15 @@ def open_from_plan(
     mp: MemoryPlan,
     split_of: Callable[[str], SplitKind],
     *,
+    replan: Callable[[PlanOptions], MemoryPlan],
     served: bool,
     draft: Path | None,
     deterministic: bool,
     cpu_workers: int,
 ) -> tuple[OpenConfig, MemoryPlan]:
     """Build the ABI config for `mp` and `options`. A served model supplies its tensor offsets and splits;
-    the mock has none. `draft` is the optional drafter path. `ENGINE_CPU_WORKERS` overrides `cpu_workers`."""
+    the mock has none. `replan` retains only the metadata needed to size new targets.
+    `draft` is the optional drafter path. `ENGINE_CPU_WORKERS` overrides `cpu_workers`."""
     tensors = (
         tuple(
             Tensor(t.name, t.ggml_type, t.shard - 1, t.offset, t.nbytes, t.shape, split_of(t.name), t.layer)
@@ -518,4 +679,4 @@ def open_from_plan(
     )
     if served and table.shard_paths and is_safetensors(table.shard_paths[0]):
         config = replace(config, prepare=checkpoint(table.shard_paths[0]).prepare)
-    return config, mp
+    return replace(config, replan=replan), mp

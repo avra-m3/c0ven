@@ -18,6 +18,7 @@ from engine.memory_plan import (
     SSD_HOST_FLOOR,
     PlanError,
     PlanOptions,
+    SplitPlan,
     ngram_fits,
     plan,
     read_working,
@@ -374,8 +375,15 @@ def test_selector_bytes_are_shared_across_cards_and_slots():
     assert model.draft_host == 4 * 256 * (TABLE.vocab + 16)
     for slots in (1, 2):
         options = plan_options(cards=2, slots=slots, context=4096, draft=True)
-        assert plan(model, options).draft_host_bytes == model.draft_host
-        assert plan(model, replace(options, draft=False)).draft_host_bytes == 0
+        enabled = plan(model, options)
+        assert enabled.draft_host_bytes == model.draft_host
+        assert not hasattr(enabled, "draft_codebook_bytes")
+        live = plan(model, options.placed(live=True))
+        assert isinstance(live, SplitPlan)
+        assert live.draft_codebook_bytes == 4 * 256 * TABLE.vocab
+        assert live.host_bytes == enabled.host_bytes
+        disabled = plan(model, replace(options, draft=False))
+        assert disabled.draft_host_bytes == 0
 
 
 @pytest.mark.parametrize(

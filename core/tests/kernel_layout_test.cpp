@@ -201,9 +201,23 @@ int main() {
   // QGEMM wide (B60 AOT only) and banded (B60 device_id only).
   {
     for (const auto &p : {b60, b580, acm_g10, acm_g11, acm_g12, xe3}) {
-      const auto gu = kl::select_qgemm_gate_up(p, QT_IQ2_S, 320, 2560, false, false, true);
       const bool expect_wide = (p.ip_version == make_ip(20, 1, 0));
-      EXPECT(gu.wide == expect_wide && gu.wg == (expect_wide ? 160u : 64u), "wide gate/up IP 0x%x", p.ip_version);
+      for (uint32_t rows : {320u, 640u}) {
+        const auto gu = kl::select_qgemm_gate_up(p, QT_IQ2_S, rows, 2560, false, false, true);
+        EXPECT(gu.wide == expect_wide && gu.wg == (expect_wide ? 160u : 64u), "wide gate/up IP 0x%x", p.ip_version);
+        EXPECT(!expect_wide || gu.module == "qgemm_iq2_s_wide", "wide gate/up module");
+      }
+      for (uint32_t rows : {128u, 256u, 384u, 512u}) {
+        const auto part = kl::select_qgemm_gate_up(p, QT_IQ2_S, rows, 2560, true, false, true);
+        EXPECT(part.wide == expect_wide && part.wg == (expect_wide ? 128u : 64u), "split gate/up IP 0x%x", p.ip_version);
+        EXPECT(!expect_wide || part.module == "qgemm_iq2_s_file_wide128", "split gate/up module");
+        EXPECT(!kl::select_qgemm_gate_up(p, QT_IQ2_S, rows, 2560, false, true, true).wide, "split SPIR-V");
+        EXPECT(!kl::select_qgemm_gate_up(p, QT_IQ3_S, rows, 2560, false, false, false).wide, "split fallback");
+      }
+      for (uint32_t rows : {192u, 448u}) {
+        const auto narrow = kl::select_qgemm_gate_up(p, QT_IQ2_S, rows, 2560, false, false, true);
+        EXPECT(!narrow.wide && narrow.wg == 64u, "unaligned wide gate/up fallback");
+      }
       const auto gu_spv = kl::select_qgemm_gate_up(p, QT_IQ2_S, 320, 2560, false, true, true);
       EXPECT(!gu_spv.wide && gu_spv.wg == 64, "no wide gate/up under SPIR-V");
       const auto dn = kl::select_qgemm_down(p, QT_Q5_K, false, true, true);

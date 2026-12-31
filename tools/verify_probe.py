@@ -9,8 +9,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from engine import host
+from engine.api.interface import Rank
 from engine.gguf_files import shard_paths
-from engine.memory_plan import MemoryPlan, PlanError, PlanOptions
+from engine.memory_plan import MemoryPlan, PlanError, PlanOptions, SplitPlan
 from engine.models.shared.banks import BankLayout, ExpertBank
 from tools import check, check_child, fixtures
 from tools.verify_files import digest, encode, parse, require
@@ -200,6 +201,12 @@ class _Setup:
             row[key] = tuple(row[key])
         layers: list[list[int]] = row["card_layer_experts"]
         row["card_layer_experts"] = tuple(tuple(values) for values in layers)
+        if "widths" in row:
+            row["widths"] = tuple(Rank(**width) for width in row["widths"])
+            row["spans"] = tuple((lo, hi) for lo, hi in row.get("spans", []))
+            for key in ("widths", "spans"):
+                require(len(row[key]) in (0, options.cards), f"invalid placement {key}")
+            return None, SplitPlan(**row)
         return None, MemoryPlan(**row)
 
 

@@ -1,5 +1,5 @@
 // Open, sleep, wake and submit the host side of a Qwen session.
-#include "models/shared/qwen-family/card.h"
+#include "models/shared/qwen-family/migration.h"
 
 #include <array>
 #include <algorithm>
@@ -45,9 +45,10 @@ uint32_t Runtime::handoff_ev(uint32_t dev) const {
 }
 uint32_t Runtime::df_tap_ev(uint32_t k) const { return handoff_ev(0) + ncards_ + k; }
 
-Runtime::Runtime(const std::string &path, const Options &opt) : opt_(opt), gguf_(path) {}
+Runtime::Runtime(const std::string &path, const Options &opt)
+    : opt_(opt), files_(std::make_shared<GgufModel>(path)), gguf_(*files_) {}
 
-void Runtime::initialize(const std::string &path, const Binding &binding) {
+void Runtime::initialize(const std::string &path, const Binding &binding, Transition *tx) {
   auto t0 = std::chrono::steady_clock::now();
   if (gguf_.get_string("general.architecture") != "qwen4exp") throw std::runtime_error("not a qwen4exp model");
   shape_ = binding.read(gguf_.metadata(), gguf_.tensors());
@@ -61,8 +62,9 @@ void Runtime::initialize(const std::string &path, const Binding &binding) {
   default_profile_ = binding.default_profile;
   prompt_layout_ = binding.prompt;
   if (opt_.max_ctx % shape_.idx_block) throw std::runtime_error("max_ctx must be a multiple of 4");
-  const bool dflash = !opt_.draft_dir.empty() && shared::is_dflash_dir(opt_.draft_dir);
-  if (!opt_.draft_dir.empty() && !dflash) mtp_shape_ = open_mtp_shape(opt_.draft_dir, shape_, gguf_, binding.module);
+  const bool dflash = tx ? tx->source.df_on_ : !opt_.draft_dir.empty() && shared::is_dflash_dir(opt_.draft_dir);
+  if (tx) mtp_shape_ = tx->source.mtp_shape_;
+  else if (!opt_.draft_dir.empty() && !dflash) mtp_shape_ = open_mtp_shape(opt_.draft_dir, shape_, gguf_, binding.module);
   banks_ = qwen_family::bank_layout(shape_, mtp_shape_);
   host_layers_ = qwen_family::bind_experts(gguf_, *banks_);
   tmax_ = std::min(opt_.prompt_chunk, opt_.max_ctx / 64 * 64);
@@ -71,7 +73,11 @@ void Runtime::initialize(const std::string &path, const Binding &binding) {
         0, shape_.used, rows, binding.misses.used, binding.misses.embd, group_wg(rows), ExpertOutput::weighted_sum};
     for (const auto &layer : host_layers_) capacity.check(layer->bank, layer->product.spec(), tmax_);
   }
-  rt_ = std::make_unique<ze::Runtime>(1);
+  rt_ = std::make_unique<ze::Runtime>(1, [&](uint32_t visible) {
+    if (opt_.max_cards == kMaxCards && visible > kMaxCards) throw std::runtime_error(too_many_cards_error(visible));
+    if (!opt_.ranks.empty() && opt_.ranks.size() > visible) throw std::invalid_argument("missing GPU");
+    return std::min(opt_.max_cards, visible);
+  }, opt_.devices());
   if (opt_.max_cards > kMaxCards) throw std::runtime_error(too_many_cards_error(opt_.max_cards));
   if (opt_.max_cards == kMaxCards && rt_->ncards() > kMaxCards)
     throw std::runtime_error(too_many_cards_error(rt_->ncards()));
@@ -95,8 +101,22 @@ void Runtime::initialize(const std::string &path, const Binding &binding) {
   uint64_t head_draft = gguf_.tensor("output.weight").bytes;
   if (!opt_.draft_dir.empty()) head_draft += dflash ? (1536ull << 20) : (2048ull << 20);
   const bool any_no_p2p_pair = place_groups(*rt_, *lib_, shape_.layers, shape_.attn_layers(), head_draft, opt_);
+  if (tx) tx->track();
+  shared::bind_ranges(groups_, opt_.ranks, shape_.ff, 64, shape_.gdn_kh, shape_.vocab);
+  for (const auto &g : groups_) {
+    if (!g.ff_cut && !g.key_cut) continue;
+    for (uint32_t l = g.l0; l < g.l1; ++l) {
+      auto check = [&](const char *suffix, uint32_t cut) {
+        const auto &t = gguf_.tensor(blk(l, suffix));
+        if (cut % quant_block_values(t.type)) throw std::invalid_argument(t.name + ": cut splits a quantization block");
+      };
+      check("ffn_down_exps.weight", g.ff_cut);
+      check("ffn_down_shexp.weight", g.ff_cut);
+      if (!shape_.attn(l)) check("ssm_out.weight", g.key_cut * shape_.gdn_d);
+    }
+  }
   if (mtp_shape_) mtp_split_ = mtp_shape_->split(last_width());
-  if (const auto bad = check_split(shape_, gguf_.tensors(), page_classes_); !bad.empty())
+  if (const auto bad = check_split(shape_, gguf_.tensors(), page_classes_, groups_); !bad.empty())
     throw std::runtime_error(path + ": this file does not split over " + std::to_string(page_classes_) + " cards: " +
                              bad[0]);
   npp_ = (opt_.max_ctx / KV_PAGE_CELLS + page_classes_ - 1) / page_classes_ * page_classes_;
@@ -111,19 +131,21 @@ void Runtime::initialize(const std::string &path, const Binding &binding) {
   }
   // Sharing moves experts in and out of the cache, so it needs the swaps, and a cache the engine sizes.
   share_ = opt_.share_kv && opt_.adapt_swaps && opt_.experts_per_layer < 0;
-  if (share_) blk_ = rt_->vm_block(0);
+  blk_ = rt_->vm_block(0);
   pool_ = std::make_unique<Pool>(opt_.cpu_threads > 1 ? opt_.cpu_threads - 1 : 0, true);
   cpu_ = std::make_unique<CpuExperts>(*pool_);
-  info_.loader_threads = loader_threads();
+  info_.loader_threads = tx ? tx->source.info_.loader_threads : loader_threads();
   host_pool_ = std::make_unique<HostPool>();
-  ngram_ = std::make_unique<qwen_family::Ngram>(gguf_, 1u << 20, 128, opt_.ngram_in_ram, info_.loader_threads,
-                                   opt_.ngram_huge_bytes, host_pool_.get());
+  // The table, its cache and its own host pool stay in place even when the last original device goes.
+  ngram_ = tx ? tx->source.ngram_
+              : std::make_shared<qwen_family::Ngram>(gguf_, 1u << 20, 128, opt_.ngram_in_ram, info_.loader_threads,
+                                                     opt_.ngram_huge_bytes);
   kv_tiles_ = opt_.max_ctx ? (opt_.max_ctx + kKvTileTokens - 1) / kKvTileTokens : 0;
   info_.ngram_in_ram = ngram_->in_ram();
   info_.ngram_cache_rows = ngram_->cache_rows();
   info_.ngram_huge_bytes = ngram_->huge_bytes();
-  if (!info_.ngram_in_ram) info_.ngram_read_us = ngram_->read_latency_us();
-  for (uint32_t c = 0; c < ncards_; c++) info_.copy_bytes_per_s[c] = measure_copy(c);
+  if (!info_.ngram_in_ram) info_.ngram_read_us = tx ? tx->source.info_.ngram_read_us : ngram_->read_latency_us();
+  for (uint32_t c = 0; c < ncards_; c++) info_.copy_bytes_per_s[c] = tx ? tx->copy_rate(c) : measure_copy(c);
 
   plan_ = static_cast<StepPlan *>(rt_->alloc_host(sizeof(StepPlan)));
   std::memset(plan_, 0, sizeof(StepPlan));
@@ -187,7 +209,7 @@ void Runtime::initialize(const std::string &path, const Binding &binding) {
     if (ngroups() > 1)
       phandoff_host_ = static_cast<float *>(rt_->alloc_host((size_t)tmax_ * shape_.hc_dim() * 4));
   }
-  if (dflash) init_dflash(binding.feature);
+  if (dflash) init_dflash(binding.feature, tx);
   events_ = std::make_unique<ze::EventPool>(*rt_, handoff_ev(0) + ncards_ + dfc_.shape.layers);
   if (mtp_shape_) {
     mplan_ = static_cast<StepPlan *>(rt_->alloc_host(sizeof(StepPlan)));
@@ -206,7 +228,14 @@ void Runtime::initialize(const std::string &path, const Binding &binding) {
     mevents_ = std::make_unique<ze::EventPool>(*rt_, 2 * last_w);
   }
   use_.assign(banks_->experts(), 0.0f);
-  load_cards(true);
+  if (tx) {
+    const auto &t = tx->move.target;
+    if (t.pages != kv_pages_ || t.classes != page_classes_ || (t.banks && t.banks != shape_.layers))
+      throw std::invalid_argument("target dimensions do not match the Qwen configuration");
+    for (uint32_t p : std::span(t.page_map, t.old_pages))
+      if (p != ENGINE_NO_PAGE) kv_want_ = std::max(kv_want_, p + 1);
+  }
+  load_cards(true, tx);
   if (df_on_)
     drafter_ = std::make_unique<shared::DflashDrafter>(
         static_cast<DflashPasses &>(*this), opt_.slots, opt_.max_ctx, shape_.vocab, dfc_.targets,
@@ -218,12 +247,43 @@ void Runtime::initialize(const std::string &path, const Binding &binding) {
   info_.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
+void Runtime::record_passes() {
+  for (auto &card : cards_) {
+    record_steps(*card);
+    if (mtp_shape_ && card->last()) {
+      for (uint32_t W = 1; W <= STEP_MAX_ROWS; W *= 2) {
+        record_mtp(*card, W, 0, false);
+        for (uint32_t Wr = 1; Wr <= W; Wr *= 2) record_mtp(*card, W, Wr, false);
+        record_mtp(*card, W, W, true);
+      }
+    }
+    if (df_on_ && card->last())
+      for (uint32_t W = 1; W <= STEP_MAX_ROWS; W *= 2) {
+        record_df(*card, W, false);
+        for (uint32_t Wh = 1; Wh <= W; Wh *= 2) record_df(*card, W, true, Wh);
+      }
+  }
+  if (tmax_) {
+    for (auto &card : cards_) record_prompt_copy(*card);
+    // Every chunk size's lists now, so no request waits for one to be recorded. The engine reads a short prompt piece
+    // as decode windows, so a chunk of several runs is seldom under 256 rows; a smaller one's lists are recorded when
+    // first used.
+    for (uint32_t T = 64;; T = std::min(2 * T, tmax_)) {
+      for (auto &card : cards_) prompt_list(*card, T, 1);
+      if (T >= 256)
+        for (auto &card : cards_) prompt_list(*card, T, PROMPT_MAX_RUNS);
+      if (T == tmax_) break;
+    }
+  }
+}
+
 // Everything on the cards, from the file: the weights, each card's share of the cached experts, the state and the
 // buffers, the recorded lists, and a warm-up chunk. first: the constructor's load, which also chooses the cached
 // experts and fills the arena with the others; after a sleep, the cards cache the experts they cached when they slept.
-void Runtime::load_cards(bool first) {
+void Runtime::load_cards(bool first, Transition *tx) {
   const auto t0 = std::chrono::steady_clock::now();
-  reader_ = std::make_unique<DirectReader>(qwen_family::weight_files(gguf_, mtp_shape_), info_.loader_threads);
+  if (!tx) reader_ = std::make_unique<DirectReader>(qwen_family::weight_files(gguf_, mtp_shape_), info_.loader_threads);
+  disk_files_ = tx ? tx->source.disk_files_ : reader_->handles();
   struct Done {
     Runtime *m;
     ~Done() {
@@ -251,60 +311,45 @@ void Runtime::load_cards(bool first) {
   }
   ring_level_ = 0;
   std::fill(kvs_to_.begin(), kvs_to_.end(), 0);  // the ring starts empty
-  for (auto &card : cards_) load_card(*card);
+  // The dense graph has one lifetime. Share a virtual extent per rank rather than rounding
+  // every small norm and activation to a driver allocation. Cache banks remain independent.
+  rt_->begin_binding();
+  for (auto &card : cards_) load_card(*card, tx);
   if (tmax_)
-    for (auto &card : cards_) load_prompt(*card);
-  load_vision();
+    for (auto &card : cards_) load_prompt(*card, tx ? tx->source.vision_ : vision_);
+  if (tx)
+    for (auto &card : cards_) {
+      if (card->pc) tx->transfer.exchange(*card->up, card->pc->reg[1]);
+      else tx->transfer.exchange(*card->up, card->xp);
+    }
+  load_vision(tx);
   if (mtp_shape_)
     for (auto &card : cards_)
-      if (card->last()) load_mtp(*card);
+      if (card->last()) load_mtp(*card, tx);
   if (df_on_)
     for (auto &card : cards_)
-      if (card->last()) load_dflash(*card);
-  load_experts(first);
+      if (card->last()) load_dflash(*card, tx);
+  // Swap rounds rewrite the small routing maps independently of the weights.
+  // Keep those transfers on the direct USM copy path.
+  rt_->end_binding();
+  load_experts(first, tx);
   init_kv_host(first);
-  if (first && vision_.limit()) vision_.pack(*rt_, *host_pool_, opt_, slot_state_bytes());
-  if (first) token_embedding_ = qwen_family::token_embedding(gguf_, *host_pool_, *reader_);
+  if (first && vision_.limit()) vision_.pack(*rt_, *host_pool_, opt_, slot_state_bytes(), tx ? &tx->source.vision_ : nullptr);
+  if (tx) tx->embedding();
+  else if (first) token_embedding_ = qwen_family::token_embedding(gguf_, *host_pool_, *reader_);
   ring_sync();
   init_decode_events();
-  std::fprintf(stderr, "engine: read %.2f GB of weights with O_DIRECT in %.2f s%s\n", reader_->bytes_read() / 1e9,
+  if (!tx) std::fprintf(stderr, "engine: read %.2f GB of weights with O_DIRECT in %.2f s%s\n", reader_->bytes_read() / 1e9,
                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
                first ? ", the arena with them" : "");
   reader_.reset();
   if (first && opt_.anon_arena) {
     settle_arena();
-    info_.host_read_bytes_per_s = measure_host_read();
+    info_.host_read_bytes_per_s = tx ? tx->source.info_.host_read_bytes_per_s : measure_host_read();
   }
-  for (auto &card : cards_) {
-    record_steps(*card);
-    if (mtp_shape_ && card->last()) {
-      for (uint32_t W = 1; W <= STEP_MAX_ROWS; W *= 2) {
-        record_mtp(*card, W, 0, false);
-        for (uint32_t Wr = 1; Wr <= W; Wr *= 2) record_mtp(*card, W, Wr, false);
-        record_mtp(*card, W, W, true);
-      }
-    }
-    if (df_on_ && card->last())
-      for (uint32_t W = 1; W <= STEP_MAX_ROWS; W *= 2) {
-        record_df(*card, W, false);
-        for (uint32_t Wh = 1; Wh <= W; Wh *= 2) record_df(*card, W, true, Wh);
-      }
-  }
-  if (tmax_) {
-    for (auto &card : cards_) record_prompt_copy(*card);
-    vision_slots();
-    // Every chunk size's lists now, so no request waits for one to be recorded. The engine reads a short prompt piece
-    // as decode windows, so a chunk of several runs is seldom under 256 rows; a smaller one's lists are recorded when
-    // first used.
-    for (uint32_t T = 64;; T = std::min(2 * T, tmax_)) {
-      for (auto &card : cards_) prompt_list(*card, T, 1);
-      if (T >= 256)
-        for (auto &card : cards_) prompt_list(*card, T, PROMPT_MAX_RUNS);
-      if (T == tmax_) break;
-    }
-  }
+  record_passes();
   for (uint32_t s = 0; s < opt_.slots; s++) reset_slot(s);
-  if (tmax_) {
+  if (tmax_ && !tx) {
     // One chunk of the largest size, once, because a list's first run is much slower than the next ones. Varied
     // tokens, so the experts' tiles and the attention's sparse rows run as for a real prompt.
     std::vector<int32_t> warm(tmax_);
@@ -318,13 +363,31 @@ void Runtime::load_cards(bool first) {
   info_.arena_anon = opt_.anon_arena;
   info_.arena_huge_bytes = host_pool_->mapped_bytes(HostPoolTag::arena);
   info_.kv_huge_bytes = host_pool_->payload_bytes(HostPoolTag::kv);
-  info_.huge_pages_mapped_bytes = host_pool_->total_mapped_bytes();
+  info_.huge_pages_mapped_bytes = host_pool_->total_mapped_bytes() + info_.ngram_huge_bytes;
   info_.vocab = shape_.vocab;
-  for (uint32_t c = 0; c < ncards_; c++) info_.device_bytes[c] = rt_->device_bytes(c);
+  for (uint32_t c = 0; c < ncards_; c++) {
+    info_.device_bytes[c] = rt_->device_bytes(c);
+    const auto &r = *cards_[c];
+    uint64_t experts = 0, host = 0;
+    uint32_t cached = 0;
+    for (uint32_t l = r.l0; l < r.l1; ++l) {
+      const auto &hl = *host_layers_[l];
+      const auto bytes = (2 * hl.gate_bytes + hl.down_bytes) * r.ff / shape_.ff;
+      for (uint32_t e = 0; e < hl.bank.experts; ++e) {
+        if (hl.slot_of[e] >= 0) {
+          ++cached;
+          experts += bytes;
+        } else if (hl.arena[e]) host += bytes;
+      }
+    }
+    info_.placement[c] = {r.g, r.c, r.l0, r.l1, r.ff0, r.ff0 + r.ff, r.kh0, r.kh0 + r.nkh,
+                          r.c * r.nq, (r.c + 1) * r.nq, r.c * r.nkv, (r.c + 1) * r.nkv,
+                          r.vocab0, r.vocab0 + r.vocab_n, r.p2p, cached, experts, host};
+  }
   // The file's pages back to the host, but the token embedding's, which each step reads: everything else is on the
   // cards or in the arena now, and a swap reads its experts again. Otherwise the mapping holds most of the file in
   // the page cache (docs/measurements/MEASUREMENTS.md#2026-10-14-decode-stalls) on a host short of memory (MEASUREMENTS.md#the-test-machine).
-  for (const auto &[name, t] : gguf_.tensors())
+  if (!tx) for (const auto &[name, t] : gguf_.tensors())
     if (name != "token_embd.weight" || t.data != token_embedding_.data) gguf_.release(t);
   // Every page of the arena mapped for the CPU before the first step, after a sleep too. The load wrote them all,
   // but the CPU's mappings may be gone, and an expert's first miss would fault
@@ -399,15 +462,17 @@ void Runtime::Unmap::operator()(void *map) const noexcept {
 
 // Large pieces reduce allocation and read overhead (docs/measurements/MEASUREMENTS.md).
 // Anonymous allocations use reserved huge pages first, then aligned process memory (ADR-0035).
-uint8_t *Runtime::arena_piece(uint64_t need) {
+uint8_t *Runtime::arena_piece(uint64_t need, std::optional<bool> reserve) {
   if (arena_left_ < need) {
-    const bool reserved_piece = opt_.anon_arena && opt_.hugetlb_arena && anon_pieces_.size() < opt_.arena_huge_pieces;
+    const bool reserved_piece = reserve.value_or(
+        opt_.anon_arena && opt_.hugetlb_arena && anon_pieces_.size() < opt_.arena_huge_pieces);
     void *reserved = reserved_piece ? host_pool_->alloc_arena_piece(kArenaPiece, anon_pieces_.size()) : nullptr;
     if (reserved) {
       arena_at_ = static_cast<uint8_t *>(reserved);
       anon_pieces_.push_back({Mapping(nullptr, Unmap{0}), arena_at_, 0, false, true});
     } else if (opt_.anon_arena) {
       const uint64_t huge = 2ull << 20, bytes = kArenaPiece + huge;
+      rt_->charge_host(bytes);
       void *m = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
       if (m == MAP_FAILED) throw std::runtime_error("anon_arena: mmap of a piece failed");
       Mapping mapping(m, Unmap{bytes});

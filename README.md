@@ -17,7 +17,7 @@ OpenAI and Anthropic APIs.
 
 ## Highlights
 
-- Scales across one to eight Intel Arc Battlemage or Alchemist cards ([card groups](docs/OPTIONS.md#card-groups)).
+- Splits layers across one to eight Intel Arc Battlemage or Alchemist [cards of different sizes](docs/OPTIONS.md#card-groups). You can [release a card](docs/API.md#change-the-active-cards) while requests run.
 - Runs models larger than your cards' memory. The busiest parts stay on the cards while the rest wait in RAM or on a
   fast drive, and C0ven shifts them automatically as your work changes ([Choosing a model](docs/CHOOSING_A_MODEL.md)).
 - Predicts up to seven tokens ahead and checks them in one step, which makes replies much faster

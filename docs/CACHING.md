@@ -201,6 +201,10 @@ a time, so that a drop under load usually finds its checkpoint written already
 full, since their checkpoints are still in memory, and none is written when it would push out a checkpoint that is
 only on disk.
 
+A [live change](API.md#change-the-active-cards) converts the in-memory checkpoints along
+with their pages. A different card count or state layout selects a separate disk folder.
+Returning to the original layout reopens its folder. The size limit applies per folder.
+
 For a model whose last cell depends on the next token, such as Nano with its draft layer, the block name
 includes that next token. The last block of a checkpoint that ends exactly on a block boundary stays in its
 own tail file. See [ADR-0112](adr/0112-disk-block-successor.md).

@@ -17,6 +17,23 @@ void staging() {
   const shared::ExpertBank bank{5, 2, 3, 1, 4, 2, 4};
   const GgufTensor gate{"gate", QT_F16, {4, 2, 3}, 0, 1, 48}, up{"up", QT_F16, {4, 2, 3}, 0, 65, 48};
   const GgufTensor down{"down", QT_F32, {2, 4, 3}, 0, 129, 96};
+  {
+    // The cached IDs are sorted, but the profile gives the larger ID priority. Count magnitudes
+    // need not fit in the float table that carries the static rank from one placement to the next.
+    constexpr uint64_t big = 1ull << 60;
+    std::array<uint64_t, 3> profile{0, big, big + 1};
+    std::array<float, 3> rank{};
+    auto disk = [](uint64_t) -> uint8_t * { throw std::runtime_error("unexpected host piece"); };
+    for (uint32_t cached : {2, 1, 3, 2}) {
+      qwen_family::HostLayer layer(bank, gate, up, down);
+      layer.cache_layout(1);
+      qwen_family::place_experts(layer, {cached, 0, 0}, profile, disk, rank);
+      EXPECT(rank[2] > rank[1] && rank[1] > rank[0], "cold priority lost");
+      EXPECT(layer.slot_of[2] == int32_t(cached - 1) && (layer.slot_of[0] >= 0) == (cached == 3),
+             "wrong resident set after a change in capacity");
+      profile = {uint64_t(rank[0]), uint64_t(rank[1]), uint64_t(rank[2])};
+    }
+  }
   for (bool cold : {false, true}) {
     qwen_family::HostLayer layer(bank, gate, up, down);
     layer.cache_layout(1);
@@ -152,6 +169,46 @@ void cold_experts() {
   EXPECT(done[1] && !done[2], "staged a rare expert");
   layer.stage_routed(count, done, 0, reads(), emit);
   EXPECT(done[2], "missed a routed disk expert");
+
+  // The same expert arrives row-major in a disk batch and rank-major from the arena.
+  for (uint32_t cut : {1u, 3u}) {
+    qwen_family::HostLayer skew({5, 2, 3, 1, 4, 4, 4},
+                                {"gate", QT_F16, {4, 4, 3}, 0, 257, 96},
+                                {"up", QT_F16, {4, 4, 3}, 0, 385, 96},
+                                {"down", QT_F32, {4, 4, 3}, 0, 513, 192});
+    skew.cache_layout(2, cut);
+    qwen_family::place_experts(skew, {0, 0, 0}, {}, [](uint64_t) -> uint8_t * {
+      throw std::runtime_error("unexpected arena allocation");
+    });
+    const auto &cold = misses.gather(skew, single_miss).at(0).expert;
+    skew.product.validate(cold);
+    EXPECT(cold.row_major_down && cold.down_parts == 1, "cold job interpreted as a pair of equal ranks");
+    std::array<uint8_t, 128> packed;
+    std::memcpy(packed.data(), cold.gate, 32);
+    std::memcpy(packed.data() + 32, cold.up, 32);
+    skew.store_down(packed.data() + 64, cold.down);
+    // The path was unlinked above. Swap workers must keep reading the original handles.
+    DirectReader reader({path}, 4, store.reader().handles());
+    DiskBacking ring(reader, reader.pool().size(), skew.read_slot_bytes());
+    std::array<std::array<uint8_t, 128>, 12> pieces{};
+    reader.pool().run(pieces.size(), [&](size_t i) {
+      skew.store_piece(pieces[i].data(), ring.acquire(skew.spans(2)));
+    });
+    for (const auto &piece : pieces) EXPECT(piece == packed, "direct demotion changed the arena bytes");
+    const auto hot = skew.view(packed.data());
+    skew.product.validate(hot);
+    for (unsigned r = 0; r < 2; ++r) {
+      const auto &s = skew.slices[r];
+      std::vector<uint8_t> a(s.layout.slot_bytes), b(s.layout.slot_bytes);
+      skew.stage(a.data(), r, cold);
+      skew.stage(b.data(), r, hot);
+      EXPECT(a == b, "unequal staging depends on expert tier");
+      for (unsigned row = 0; row < 4; ++row)
+        EXPECT(std::memcmp(a.data() + s.layout.down_off + row * s.rows * 4,
+                           data.data() + 513 + 2 * 64 + row * 16 + s.first * 4, s.rows * 4) == 0,
+               "wrong columns in unequal cold batch");
+    }
+  }
 }
 
 }  // namespace

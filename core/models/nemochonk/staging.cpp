@@ -88,25 +88,27 @@ void Staging::record(ze::List &list, Experts &gpu, uint32_t rows, const uint16_t
 
 void Staging::upload(size_t batch, size_t pos, const DiskBacking::Lease *lease) {
   const auto &e = *batches[batch].experts[pos];
+  const auto parts = buffers[0]->parts;
   if (!lease) {
-    const auto bytes = Experts::slot_bytes / cards;
     for (uint32_t c = 0; c < cards; ++c)
-      buffers[c]->copy.copy(slot(c, batch) + pos * bytes, e.data + c * bytes, bytes);
+      buffers[c]->copy.copy(slot(c, batch) + pos * parts.bytes(c), e.data + parts.offset(c), parts.bytes(c));
     return;
   }
   const auto w = e.cpu_weights(lease);
   const uint8_t *planes[] = {w.gate, w.gate_scales, w.down, w.down_scales};
   for (uint32_t c = 0; c < cards; ++c) {
     auto &copy = buffers[c]->copy;
-    auto *dst = slot(c, batch) + pos * (Experts::slot_bytes / cards);
+    auto *dst = slot(c, batch) + pos * parts.bytes(c);
     for (size_t p = 0; p < e.spans.size(); ++p) {
-      const auto bytes = e.plane(*lease, p).size() / cards;
+      const auto full = e.plane(*lease, p).size();
+      const auto bytes = parts.part(full, c);
       if (cards == 2 && p >= 2) {
-        // Both W2 planes keep all latent rows, each with half its packed blocks.
+        // Both W2 planes keep all latent rows, each with its local packed blocks.
         const auto pitch = bytes / Router::latent;
-        copy.copy_rows(dst, pitch, planes[p] + c * pitch, 2 * pitch, pitch, Router::latent);
+        copy.copy_rows(dst, pitch, planes[p] + parts.start(full / Router::latent, c),
+                       full / Router::latent, pitch, Router::latent);
       } else {
-        copy.copy(dst, planes[p] + c * bytes, bytes);
+        copy.copy(dst, planes[p] + parts.start(full, c), bytes);
       }
       dst += bytes;
     }

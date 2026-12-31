@@ -50,16 +50,23 @@ struct HostLayer : ExpertMap {
   void refill(uint32_t in, int32_t slot, bool cold, std::vector<PieceMove> &moves);
   const uint64_t gate_bytes, down_bytes, gate_row_bytes;  // one expert in the file
   uint32_t down_parts = 1;                   // down in the arena as one region per card (write_down)
-  // An expert in the staging buffer of a card: its half of gate's rows, then of up's, then its region of down.
-  uint64_t stg_up_off = 0, stg_down_off = 0, stg_bytes = 0;
+  struct Slice {
+    uint32_t first = 0, rows = 0;
+    uint64_t down0 = 0, down = 0;  // byte range in the rank-major arena
+    ExpertCache layout;
+  };
+  std::array<Slice, 2> slices{};
+  void store_down(uint8_t *dst, const uint8_t *src) const;
+  void store_piece(uint8_t *dst, const DiskBacking::Lease &lease) const;
+  uint64_t read_slot_bytes() const;  // includes widening all three file spans to direct I/O boundaries
   std::array<DiskSpan, 3> matrices{};  // one expert's gate, up and down at ID zero
   std::array<DiskSpan, 3> spans(uint32_t expert) const;
   shared::ExpertTier tier(uint32_t expert) const;
   ExpertWeights view(const uint8_t *p) const;
   ExpertWeights view(const DiskBacking::Lease &lease) const;
   ExpertWeights miss(uint32_t expert) const;
-  // Bind the down split and staging offsets before placement. All ranks use the same slot layout.
-  ExpertCache cache_layout(uint32_t width);
+  // Bind both rank layouts before placement. Returns rank zero for single-layout callers.
+  ExpertCache cache_layout(uint32_t width, uint32_t cut = 0);
   void stage(uint8_t *dst, uint32_t rank, const ExpertWeights &expert) const;
   // After routing, read only the requested disk experts. Fill the rest of the stage from RAM meanwhile.
   void stage_routed(std::span<const uint32_t> count, std::span<const uint8_t> done, uint32_t cpu_rows,
@@ -94,14 +101,15 @@ class ExpertJobs {
 std::vector<std::unique_ptr<HostLayer>> bind_experts(const GgufModel &file, const shared::BankLayout &banks);
 std::unique_ptr<shared::ExpertResidency> disk_tier(const GgufModel &file, std::span<const uint32_t> host,
                                                   std::span<const std::unique_ptr<HostLayer>> layers, uint32_t cards,
-                                                  unsigned threads);
+                                                  unsigned threads, DirectReader::Handles files = {});
 
 struct ExpertPlacement {
   uint32_t cached, host_cap, positions;  // slots now, arena slots, staging slots at the cache floor
 };
 
+// When supplied, rank receives a compact score per expert before the cache is sorted by ID.
 void place_experts(HostLayer &layer, const ExpertPlacement &p, std::span<const uint64_t> profile,
-                   const std::function<uint8_t *(uint64_t)> &piece);
+                   const std::function<uint8_t *(uint64_t)> &piece, std::span<float> rank = {});
 
 struct ExpertRank {
   ExpertCache *cache;
@@ -117,7 +125,7 @@ struct ExpertLayer {
 std::vector<uint64_t> read_routing_profile(const std::string &path, const shared::BankLayout &banks,
                                            bool allow_superset = false);
 
-// Each layer's ranks share its experts equally. On wake the arena already contains the uncached weights.
+// All ranks of a layer cache the same expert IDs. On wake the arena already contains the uncached weights.
 void pack_experts(DirectReader &reader, Pool &pool, const GgufModel &file, const std::vector<ExpertLayer> &layers,
                   uint32_t width, bool first);
 

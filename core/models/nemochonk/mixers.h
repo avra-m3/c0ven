@@ -10,8 +10,11 @@
 #include "models/nemochonk/gdp.h"
 #include "models/shared/kv_share_vm.h"
 #include "models/shared/kv_stream.h"
+#include "models/shared/reshard.h"
 
 namespace engine::nemochonk {
+
+class PeerBuffers;
 
 class Pair;
 
@@ -23,6 +26,7 @@ class Mixers {
          uint32_t slots = 1, uint32_t pages = 0, bool share_kv = false, bool verify = false,
          uint32_t resident_cells = 0, uint32_t page_classes = 0);
   ~Mixers();
+  void peer_buffers(PeerBuffers &buffers);
 
   // The runtime owns pinned allocations. The model keeps these bindings through sleep.
   struct Backing {
@@ -39,6 +43,8 @@ class Mixers {
 
   // Clear GDP history and state. Page contents and mappings survive for prefix reuse.
   void reset(uint32_t slot = 0);
+  void migrate(shared::Transfer &copy, Mixers &source, std::span<const uint32_t> pages,
+               std::span<const uint32_t> positions);
   uint32_t kv_pages() const;
   uint32_t pages_per_slot() const;
   // Map n logical pages from first to physical IDs in the host array. On two cards parity must match.

@@ -19,26 +19,28 @@ constexpr size_t width = Router::latent, hidden = Experts::hidden, bytes = Exper
 constexpr size_t codes = width * hidden / 2, scales = width * hidden / 32, matrix = codes + scales;
 
 // W1 is all ones. The two halves of W2 contain 1 and 1/4 with alternating row signs.
-std::vector<uint8_t> packed(size_t parts) {
+std::vector<uint8_t> packed(size_t parts, uint32_t cut = 0) {
+  ExpertPartition layout(parts == 2, cut);
   std::vector<uint8_t> slot(bytes);
   for (size_t p = 0; p < parts; ++p) {
-    auto *w1 = slot.data() + p * (bytes / parts);
-    auto *w2 = w1 + matrix / parts;
-    std::fill_n(w1, codes / parts, 0x22);
-    std::fill_n(w1 + codes / parts, scales / parts, 127);
+    const auto local = layout.width(p);
+    auto *w1 = slot.data() + layout.offset(p);
+    auto *w2 = w1 + layout.bytes(p) / 2;
+    std::fill_n(w1, layout.part(codes, p), 0x22);
+    std::fill_n(w1 + layout.part(codes, p), layout.part(scales, p), 127);
     for (size_t row = 0; row < width; ++row)
-      for (size_t col = 0; col < hidden / parts; col += 32) {
-        const bool right = p * (hidden / parts) + col >= hidden / 2;
-        const auto i = row * (hidden / parts) + col;
+      for (size_t col = 0; col < local; col += 32) {
+        const bool right = layout.start(hidden, p) + col >= hidden / 2;
+        const auto i = row * (local) + col;
         std::fill_n(w2 + i / 2, 16, (right ? 0x11 : 0x22) | (row % 2 ? 0x88 : 0));
-        w2[codes / parts + i / 32] = right ? 126 : 127;
+        w2[layout.part(codes, p) + i / 32] = right ? 126 : 127;
       }
   }
   return slot;
 }
 
-void check(CpuExperts &cpu, DiskBacking &disk, bool split) {
-  auto data = packed(split ? 2 : 1);
+void check(CpuExperts &cpu, DiskBacking &disk, bool split, uint32_t cut = 0) {
+  auto data = packed(split ? 2 : 1, cut);
   const std::array<DiskSpan, 4> planes{{{0, 0, codes}, {0, codes, scales}, {0, matrix, codes},
                                         {0, matrix + codes, scales}}};
   const ResidentExpert layer[] = {{5, 0, Tier::host, data.data(), {}}, {5, 1, Tier::disk, nullptr, planes},
@@ -53,7 +55,7 @@ void check(CpuExperts &cpu, DiskBacking &disk, bool split) {
       const float v = job.row ? 0.f : 256.f * (hidden / 2) * 1.25f;
       expected[(job.row * Router::used + job.rank) * width + i] = i % 2 ? -v : v;
     }
-  Misses service(cpu, disk, split);
+  Misses service(cpu, disk, split, cut);
   service.submit(layer, {}, 2);
   const auto hits = service.execute(nullptr, nullptr).get();
   EXPECT(hits.disk.empty() && hits.cpu.empty(), "empty batch started work");
@@ -94,6 +96,7 @@ int main() {
     for (size_t slots : {1, 2}) {
       DiskBacking disk(reader, slots, bytes);
       for (bool split : {false, true}) check(cpu, disk, split);
+      for (uint32_t cut : {768, 1664, 2432, 3328}) check(cpu, disk, true, cut);
     }
   } catch (const std::runtime_error &e) {
     unlink(path);

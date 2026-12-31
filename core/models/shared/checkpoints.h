@@ -26,7 +26,7 @@ class CheckpointSlab {
 
   static void report(const HostPool *pool, LoadInfo &info) {
     info.checkpoint_huge_bytes = pool ? pool->payload_bytes(HostPoolTag::checkpoints) : 0;
-    info.huge_pages_mapped_bytes = pool ? pool->total_mapped_bytes() : 0;
+    info.huge_pages_mapped_bytes = (pool ? pool->total_mapped_bytes() : 0) + info.ngram_huge_bytes;
   }
 
   // Reserve the exact mapping before lower-priority allocations. It stays empty until allocate() carves it.

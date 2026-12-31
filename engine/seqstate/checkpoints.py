@@ -64,6 +64,12 @@ class CheckpointPool:
     def get(self, checkpoint_id: int) -> Checkpoint | None:
         return self._by_id.get(checkpoint_id)
 
+    def rebind(self, pool: PagePool, pages: list[tuple[Checkpoint, tuple[int, ...]]]) -> None:
+        """Publish precomputed physical page IDs. Keep the checkpoint objects and their users intact."""
+        self._pages = pool
+        for ck, ids in pages:
+            ck.pages = ids
+
     def longest_prefix(self, prompt: tuple[int, ...]) -> Checkpoint | None:
         """The ready checkpoint with the longest tokens that are a strict prefix of `prompt`."""
         best: Checkpoint | None = None

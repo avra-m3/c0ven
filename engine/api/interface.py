@@ -19,12 +19,15 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 import numpy as np
 import numpy.typing as npt
 
 import protocol
+
+if TYPE_CHECKING:
+    from engine.memory_plan import MemoryPlan, PlanOptions
 
 PAGE_CELLS = 4
 """Cells per KV page: one indexer block (DESIGN.md, section 4). Also in the layout header the core and kernels share."""
@@ -130,6 +133,27 @@ class Tensor:
 
 
 @dataclass(frozen=True, slots=True)
+class Rank:
+    """One GPU's placement. pci is a full domain:bus:device.function address, or empty for device order
+    at open. limit is the memory ceiling in bytes before reserve (zero: reported size). ff, keys and
+    vocab count local expert channels, recurrent key groups and output rows. Zero selects the equal split.
+    """
+
+    pci: str = ""
+    limit: int = 0
+    ff: int = 0
+    keys: int = 0
+    vocab: int = 0
+    group_id: int = 0
+    """One-based group number in layer order; zero selects automatic grouping."""
+    stage_peer: bool = False
+    """Whether this rank stages the other rank's expert channels for prompt misses. Derived from the model and cut."""
+    ff_alignment: int = 0
+    ff_min: int = 0
+    """Joint block/tile alignment and minimum local width of an explicit expert cut, in channels."""
+
+
+@dataclass(frozen=True, slots=True)
 class OpenConfig:
     """What `open` is given: the files, the tensor table and the memory plan, all decided in Python."""
 
@@ -192,6 +216,9 @@ class OpenConfig:
     disables confidence-based prefix selection for a lone writer. Shared rounds then pool timings across writer
     counts, price CPU expert misses per row and can skip drafting without two plain-step timings or a predicted
     2% speed gain."""
+    replan: Callable[[PlanOptions], MemoryPlan] | None = field(default=None, compare=False, repr=False)
+    """Size a new placement from the open model's metadata. Raise PlanError if it cannot fit.
+    Lives with the engine, not in the serialisable memory accounting sent between processes."""
     prepare: Callable[[OpenConfig], OpenConfig] | None = None
     """Optional one-time file adapter at native open. Return a config for the planned layout or raise
     OSError or ValueError. Planning and warm wake never run this hook."""
@@ -199,13 +226,17 @@ class OpenConfig:
     """Patch and token layout the model expects for images, including any row terminators."""
     experts_per_layer: int | None = None
     """Limit on target experts cached per layer, including zero. None lets the core use spare KV memory."""
+    page_classes: int = 0
+    """Physical KV page classes for explicit live placements. Zero uses the model default at open."""
+    ranks: tuple[Rank, ...] = ()
+    """Ordered GPU selection and tensor widths, one per active device. Empty keeps native defaults."""
     card_memory_bytes: int = 0
     """Limit each card to this many bytes before the core's reserve; 0: use its reported memory."""
 
 
 @dataclass(frozen=True, slots=True)
 class EngineFacts:
-    """What `open` reports."""
+    """What `open`, wake or a successful reshuffle reports."""
 
     cards: int
     slots: int
@@ -260,6 +291,10 @@ class EngineFacts:
     """The last prefix page must be writable even when full."""
     image_layout: protocol.ImageLayout | None = None
     """Patch and merge sizes of the opened encoder. None keeps OpenConfig's layout."""
+    placement: tuple[dict[str, object], ...] = ()
+    """Native rank ranges and memory in active device order. Empty if unavailable."""
+    migration: dict[str, object] | None = None
+    """Additional workspace and device peaks in bytes reported by the last live change only."""
 
 
 IMAGE_PATCH_BYTES = protocol.IMAGE_LAYOUT.patch_bytes

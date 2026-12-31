@@ -33,6 +33,7 @@
 #include "api/drafter.h"
 #include "api/lookup.h"
 #include "api/model.h"
+#include "models/shared/drain.h"
 #include "api/open_engine.h"
 #include "api/sampling.h"
 #include "api/swap_cadence.h"
@@ -234,6 +235,7 @@ struct engine_ctx {
   bool stop = false;
   bool asleep = false;
   bool audit_picks = false;  // ENGINE_AUDIT_PICKS=1 at open: log sampled candidate scores (diagnostic only)
+  bool release_unconfirmed = false;  // a later successful move cannot account for older handles
   uint64_t checkpoint_bytes = 0;
   uint8_t *bounce = nullptr;  // pinned: a group of pages on their way to or from a file (engine_save_pages)
   uint64_t bounce_bytes = 0;
@@ -1459,6 +1461,18 @@ struct engine_ctx {
 
 namespace engine {
 
+static std::vector<Rank> read_ranks(const engine_rank *ranks, uint32_t count) {
+  if (!ranks) return {};
+  if (!count || count > kMaxCards) throw std::invalid_argument("invalid number of ranks");
+  std::vector<Rank> result;
+  for (uint32_t i = 0; i < count; ++i) {
+    const auto &r = ranks[i];
+    if (!std::memchr(r.pci, 0, sizeof(r.pci))) throw std::invalid_argument("unterminated PCI address");
+    result.push_back({r.pci, r.limit, r.ff, r.keys, r.vocab, r.group_id});
+  }
+  return result;
+}
+
 engine_status open_engine(const engine_config *config, engine_info *info, engine_ctx **out, OpenModel opener,
                           TestClock clock) {
   static_assert(engine::kMaxCards == ENGINE_MAX_CARDS, "ENGINE_MAX_CARDS must match engine::kMaxCards");
@@ -1480,6 +1494,7 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
     if (config->cpu_threads) opt.cpu_threads = config->cpu_threads;
     if (config->reserve_bytes) opt.reserve_bytes = config->reserve_bytes;
     opt.card_memory_bytes = config->card_memory_bytes;
+    opt.ranks = read_ranks(config->ranks, config->max_cards);
     if (config->prompt_chunk || (config->flags & ENGINE_CONFIG_PROMPT_SET)) opt.prompt_chunk = config->prompt_chunk;
     if (config->routing_profile) opt.routing_profile = config->routing_profile;
     if ((config->host_expert_layers != 0) != (config->host_experts != nullptr) || config->host_expert_layers > 65536)
@@ -1517,6 +1532,7 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
     e->info.vocab = li.vocab;
     for (uint32_t c = 0; c < ENGINE_MAX_CARDS; c++) {
       e->info.device_bytes[c] = li.device_bytes[c];
+      e->info.placement[c] = li.placement[c];
       e->info.expert_budget[c] = li.expert_budget[c];
       e->info.copy_bytes_per_s[c] = li.copy_bytes_per_s[c];
     }
@@ -2096,6 +2112,152 @@ engine_status engine_read_slot_stats(engine_ctx *e, uint32_t slot, engine_slot_s
   return ENGINE_OK;
 }
 
+engine_status engine_reshard(engine_ctx *e, const engine_target *target, engine_info *info) {
+  if (!e || !target || !info) return ENGINE_BAD_ARGUMENT;
+  std::unique_lock<std::mutex> lk(e->mu);
+  const auto &t = *target;
+  if (e->sleeping()) return ENGINE_ERROR;
+  if (e->release_unconfirmed) {
+    e->error = "prior GPU cleanup unconfirmed; restart the engine before changing cards";
+    return ENGINE_ERROR;
+  }
+  try {
+    if (!t.ranks || !t.cards || t.cards > ENGINE_MAX_CARDS || !t.page_map || t.old_pages != e->info.kv_pages ||
+        !t.pages || t.pages > UINT32_MAX / KV_PAGE_CELLS || !t.classes || t.classes > 2 || t.pages % t.classes ||
+        t.banks > 65536 || bool(t.banks) != bool(t.gpu || t.host))
+      throw std::invalid_argument("invalid placement, page map or bank count");
+    auto ranks = engine::read_ranks(t.ranks, t.cards);
+    for (uint32_t i = 0; i < t.cards; ++i) {
+      if (ranks[i].pci.empty()) throw std::invalid_argument("a live placement requires PCI addresses");
+      for (uint32_t j = 0; j < i; ++j)
+        if (ranks[j].pci == ranks[i].pci) throw std::invalid_argument("duplicate GPU " + ranks[i].pci);
+    }
+    std::vector<bool> seen(t.pages);
+    for (uint32_t i = 0; i < t.old_pages; ++i) {
+      const auto p = t.page_map[i];
+      if (p == ENGINE_NO_PAGE) continue;
+      if (p >= t.pages || seen[p]) throw std::invalid_argument("invalid or duplicate destination page");
+      seen[p] = true;
+    }
+    e->drain(lk);
+    if (e->sleeping() || t.old_pages != e->info.kv_pages) return ENGINE_BUSY;
+    engine::shared::Drain drain(t.workspace);
+    engine::Migration move{t, std::move(ranks), {}, {}, {}, {}, drain};
+    std::vector<uint8_t *> retired;
+    for (auto &ck : e->checkpoints) {
+      retired.push_back(ck.data);
+      if (ck.busy) {
+        e->error = "a checkpoint transfer is running";
+        return ENGINE_BUSY;
+      }
+      move.checkpoints.push_back(ck.full ? ck.data : nullptr);
+    }
+    auto tables = e->table;
+    // A different page class count can add one padding entry. Reserve before the publication point.
+    for (auto &row : tables) row.reserve(e->info.pages_per_slot + 1);
+    std::vector<uint32_t> tops(e->slots.size());
+    for (uint32_t s = 0; s < e->slots.size(); ++s) {
+      const auto &slot = e->slots[s];
+      const uint32_t n = slot.used ? e->mapped[s] : 0;
+      move.positions.push_back(slot.used && !slot.reset_due ? slot.fed : UINT32_MAX);
+      for (uint32_t j = 0; j < n; ++j) {
+        const auto p = t.page_map[tables[s][j]];
+        if (p == ENGINE_NO_PAGE || p % t.classes != j % t.classes)
+          throw std::invalid_argument("missing or misaligned live KV page");
+        tables[s][j] = p;
+        tops[s] = std::max(tops[s], p + 1);
+      }
+      move.tables.emplace_back(tables[s].begin(), tables[s].begin() + n);
+    }
+
+    // Scratch can retire during replacement and the source readers retire at commit.
+    engine::ze::Retirement retirement;
+    std::unique_ptr<engine::Model> next;
+    try {
+      next = e->model->replace(move);
+    } catch (...) {
+      // Stay blocked if restoring the source throws or closing any temporary
+      // command list fails. A later move cannot prove those handles are gone.
+      e->release_unconfirmed = true;
+      drain.restore();
+      e->release_unconfirmed = retirement.failed();
+      if (e->release_unconfirmed) {
+        e->error = "placement failed; GPU cleanup unconfirmed; restart the engine before changing cards";
+        return ENGINE_ERROR;
+      }
+      throw;
+    }
+    if (t.stats) {
+      *t.stats = {};
+      for (uint32_t d = 0; d < t.cards; ++d) t.stats->device_bytes[d] = drain.device_peak(move.ranks[d].pci);
+      t.stats->host_bytes = drain.peak();
+      t.stats->pinned_bytes = drain.pinned();
+      t.stats->direct_bytes = drain.transfer.direct_bytes();
+      t.stats->bounced_bytes = drain.transfer.bounced_bytes();
+      t.stats->peer_bytes = drain.transfer.peer_bytes();
+    }
+    drain.commit();
+    auto old = std::move(e->model);
+    e->model = std::move(next);
+    e->info.pages_per_slot = e->model->pages_per_slot();
+    for (auto &row : tables) row.resize(e->info.pages_per_slot);
+    e->table.swap(tables);
+    e->top.swap(tops);
+    for (size_t i = 0; i < e->slots.size(); ++i)
+      e->mapped[i] = e->queued_mapped[i] = uint32_t(move.tables[i].size());
+    e->drafter = e->model->drafter();
+    e->checkpoint_bytes = e->model->slot_state_bytes();
+    for (size_t i = 0; i < e->checkpoints.size(); ++i) {
+      e->checkpoints[i].data = move.converted[i];
+      e->checkpoints[i].bytes = e->checkpoint_bytes;
+    }
+    // Publication is irreversible. A cleanup error cannot turn into a false rollback report.
+    bool clean = true;
+    try {
+      old->free_checkpoints(retired);
+      if (e->bounce) old->free_pinned(e->bounce);
+    } catch (const std::exception &ex) {
+      clean = false;
+      std::fprintf(stderr, "engine: retiring checkpoint buffers: %s\n", ex.what());
+    }
+    e->bounce = nullptr;
+    e->bounce_bytes = 0;
+    old.reset();
+    const auto &li = e->model->info();
+    e->info.cards = li.cards;
+    e->info.kv_pages = e->model->kv_pages();
+    e->info.page_classes = e->model->page_classes();
+    e->info.checkpoint_layout = e->model->checkpoint_layout();
+    e->info.experts_per_layer = li.experts_per_layer;
+    e->info.arena_bytes = li.arena_bytes;
+    e->info.fetch_rows = e->model->fetch_rows();
+    e->info.decode_weight = e->model->decode_weight();
+    e->info.load_seconds = li.seconds;
+    e->info.arena_huge_bytes = li.arena_huge_bytes;
+    e->info.kv_huge_bytes = li.kv_huge_bytes;
+    e->info.checkpoint_huge_bytes = li.checkpoint_huge_bytes;
+    e->info.huge_pages_mapped_bytes = li.huge_pages_mapped_bytes;
+    for (uint32_t d = 0; d < ENGINE_MAX_CARDS; ++d) {
+      e->info.device_bytes[d] = li.device_bytes[d];
+      e->info.placement[d] = li.placement[d];
+      e->info.expert_budget[d] = li.expert_budget[d];
+      e->info.copy_bytes_per_s[d] = li.copy_bytes_per_s[d];
+    }
+    e->stats.experts_cached = e->model->experts_cached();
+    e->stats.experts_floor = e->model->experts_floor();
+    *info = e->info;
+    e->release_unconfirmed = !clean || !retirement.confirmed();
+    info->release_confirmed = !e->release_unconfirmed;
+    return ENGINE_OK;
+  } catch (const std::invalid_argument &ex) {
+    e->error = ex.what();
+    return ENGINE_BAD_ARGUMENT;
+  } catch (const std::exception &ex) {
+    e->error = ex.what();
+    return ENGINE_ERROR;
+  }
+}
+
 engine_status engine_sleep(engine_ctx *e) {
   if (!e) return ENGINE_BAD_ARGUMENT;
   std::unique_lock<std::mutex> lk(e->mu);
@@ -2153,6 +2315,7 @@ engine_status engine_wake(engine_ctx *e, engine_info *info) {
     e->info.experts_per_layer = li.experts_per_layer;
     for (uint32_t c = 0; c < ENGINE_MAX_CARDS; c++) {
       e->info.device_bytes[c] = li.device_bytes[c];
+      e->info.placement[c] = li.placement[c];
       e->info.expert_budget[c] = li.expert_budget[c];
     }
     e->info.fetch_rows = e->model->fetch_rows();
@@ -2184,6 +2347,13 @@ void engine_close(engine_ctx *e) {
   }
   e->cv.notify_all();
   if (e->thread.joinable()) e->thread.join();
+  if (!e->asleep) {
+    try {
+      e->unpin_checkpoints();
+    } catch (const std::exception &ex) {
+      std::fprintf(stderr, "engine: closing checkpoint buffers: %s\n", ex.what());
+    }
+  }
   delete e;
 }
 
@@ -2210,6 +2380,8 @@ engine_status engine_cards(engine_card *cards, uint32_t cap, uint32_t *n) {
       o.host_flag_polling = c.host_flag_polling;
       o.pcie_bytes_per_s = c.pcie_bytes_per_s;
       o.vm_block_bytes = rt.vm_block(i);
+      for (uint32_t j = 0; j < found.size() && j < ENGINE_MAX_CARDS; ++j)
+        if (rt.peer_candidate(i, j)) o.peer_mask |= 1u << j;
     }
     return ENGINE_OK;
   } catch (const std::exception &ex) {
@@ -2231,7 +2403,25 @@ uint32_t engine_abi_layout(engine_abi_row *table, uint32_t cap) {
       ROW(engine_config, kv_huge_bytes), ROW(engine_config, checkpoint_huge_bytes),
       ROW(engine_config, huge_fallback_bytes), ROW(engine_config, card_memory_bytes),
       ROW(engine_config, host_experts), ROW(engine_config, host_expert_layers),
-      ROW(engine_config, arena_huge_pieces), SIZE(engine_config),
+      ROW(engine_config, arena_huge_pieces), ROW(engine_config, ranks), SIZE(engine_config),
+      ROW(engine_rank, pci), ROW(engine_rank, limit), ROW(engine_rank, ff), ROW(engine_rank, keys),
+      ROW(engine_rank, vocab), ROW(engine_rank, group_id), SIZE(engine_rank),
+      ROW(engine_target, ranks), ROW(engine_target, cards), ROW(engine_target, pages),
+      ROW(engine_target, classes), ROW(engine_target, resident), ROW(engine_target, page_map),
+      ROW(engine_target, old_pages), ROW(engine_target, banks), ROW(engine_target, gpu),
+      ROW(engine_target, host), ROW(engine_target, arena_huge_pieces), ROW(engine_target, workspace),
+      ROW(engine_target, kv_huge_bytes), ROW(engine_target, checkpoint_huge_bytes),
+      ROW(engine_target, huge_fallback_bytes), ROW(engine_target, stats), SIZE(engine_target),
+      ROW(engine_migration, device_bytes), ROW(engine_migration, host_bytes), ROW(engine_migration, pinned_bytes),
+      ROW(engine_migration, direct_bytes), ROW(engine_migration, bounced_bytes), ROW(engine_migration, peer_bytes),
+      SIZE(engine_migration),
+      ROW(engine_partition, group), ROW(engine_partition, rank), ROW(engine_partition, layers_first),
+      ROW(engine_partition, layers_end), ROW(engine_partition, ff_first), ROW(engine_partition, ff_end),
+      ROW(engine_partition, keys_first), ROW(engine_partition, keys_end), ROW(engine_partition, q_first),
+      ROW(engine_partition, q_end), ROW(engine_partition, kv_first), ROW(engine_partition, kv_end),
+      ROW(engine_partition, vocab_first), ROW(engine_partition, vocab_end), ROW(engine_partition, peer),
+      ROW(engine_partition, cached_experts), ROW(engine_partition, expert_bytes), ROW(engine_partition, host_expert_bytes),
+      SIZE(engine_partition),
       ROW(engine_info, api_version), ROW(engine_info, cards), ROW(engine_info, slots), ROW(engine_info, max_ctx),
       ROW(engine_info, experts_per_layer), ROW(engine_info, vocab), ROW(engine_info, device_bytes),
       ROW(engine_info, arena_bytes), ROW(engine_info, load_seconds), ROW(engine_info, prompt_chunk),
@@ -2244,7 +2434,8 @@ uint32_t engine_abi_layout(engine_abi_row *table, uint32_t cap) {
       ROW(engine_info, private_prefix_tail),
       ROW(engine_info, checkpoint_layout), ROW(engine_info, arena_huge_bytes), ROW(engine_info, kv_huge_bytes),
       ROW(engine_info, checkpoint_huge_bytes), ROW(engine_info, huge_pages_mapped_bytes),
-      ROW(engine_info, image_patch_bytes), ROW(engine_info, image_merge), SIZE(engine_info),
+      ROW(engine_info, image_patch_bytes), ROW(engine_info, image_merge), ROW(engine_info, placement),
+      ROW(engine_info, release_confirmed), SIZE(engine_info),
       ROW(engine_settings, temperature), ROW(engine_settings, top_k), ROW(engine_settings, top_p),
       ROW(engine_settings, max_tokens), ROW(engine_settings, seed), ROW(engine_settings, n_stop),
       ROW(engine_settings, stop), ROW(engine_settings, min_p), ROW(engine_settings, penalty_last_n),
@@ -2290,7 +2481,7 @@ uint32_t engine_abi_layout(engine_abi_row *table, uint32_t cap) {
       ROW(engine_card, name), ROW(engine_card, pci), ROW(engine_card, memory), ROW(engine_card, device_id),
       ROW(engine_card, ip_version), ROW(engine_card, xe_cores), ROW(engine_card, pcie_gen),
       ROW(engine_card, pcie_width), ROW(engine_card, host_flag_polling), ROW(engine_card, pcie_bytes_per_s),
-      ROW(engine_card, vm_block_bytes), SIZE(engine_card),
+      ROW(engine_card, vm_block_bytes), ROW(engine_card, peer_mask), SIZE(engine_card),
       ROW(engine_abi_row, name), ROW(engine_abi_row, offset), ROW(engine_abi_row, size), SIZE(engine_abi_row),
   };
 #undef ROW

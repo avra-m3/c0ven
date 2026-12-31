@@ -54,7 +54,8 @@ inline Act act_bytes(const VisionShape &s, uint32_t windows, uint32_t cards) {
 
 // Places the buffers in the two regions, first fit, the largest first; false when they do not fit.
 // at, when given, receives y, h, k, v, x, q, a, o and pix in that order.
-inline bool carve(const Act &s, uint8_t *const reg[2], const uint64_t reg_bytes[2], std::array<void **, 9> *at) {
+inline bool carve(const Act &s, uint8_t *const reg[2], const uint64_t reg_bytes[2], std::array<void **, 9> *at,
+                  uint64_t *second = nullptr) {
   struct Want {
     uint64_t bytes;
     void **at;
@@ -71,7 +72,17 @@ inline bool carve(const Act &s, uint8_t *const reg[2], const uint64_t reg_bytes[
     if (e.at) *e.at = reg[r] + used[r];
     used[r] += b;
   }
+  if (second) *second = used[1];
   return true;
+}
+
+// The first-fit order fills A independently of B's capacity. Size B for a window
+// count already advertised to clients, without growing it to hold both regions.
+inline uint64_t second_region(const Act &s, uint64_t first) {
+  const uint64_t sizes[] = {first, UINT64_MAX};
+  uint64_t used = 0;
+  carve(s, nullptr, sizes, nullptr, &used);
+  return used;
 }
 
 inline uint32_t image_windows(const VisionShape &s, uint32_t limit, uint32_t cards,

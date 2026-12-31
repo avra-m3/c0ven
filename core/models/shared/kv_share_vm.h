@@ -42,6 +42,7 @@ class KvShareVm {
   BankRows banks{0, 0};  // borrows the model's target offsets
   std::vector<KvRegionSpec> kv_specs;
   std::vector<uint64_t> slot_bytes;  // per layer
+  uint64_t second_slot = 0;  // nonzero for an unequal uniform second rank
   std::vector<CardRegions> cards;
   VmRemapper<BlockHandle> remapper;
 
@@ -55,13 +56,30 @@ class KvShareVm {
     return vm_region_blocks(cards.at(0).kv.at(x).fixed, blk, s.unit, s.div, std::min(pages, s.cap));
   }
 
+  uint64_t slot_for(size_t c, uint32_t l) const {
+    return (second_slot && c == 1) ? second_slot : slot_bytes.at(l);
+  }
+
+  size_t wider_card(uint32_t l) const {
+    return (second_slot && cards.size() > 1 && second_slot > slot_bytes.at(l)) ? 1 : 0;
+  }
+
   uint32_t cache_slots(uint32_t l, size_t blocks) const {
     if (!slot_bytes.at(l)) throw std::invalid_argument("empty cache slot");
-    return vm_cache_slots(cards.at(0).cache.at(l).fixed, blk, slot_bytes[l], banks.range(l).count, blocks);
+    const auto cap = banks.range(l).count;
+    const size_t w = wider_card(l);
+    return vm_cache_slots(cards.at(w).cache.at(l).fixed, blk, slot_for(w, l), cap, blocks);
   }
 
   uint32_t cache_slots_now(uint32_t l) const {
-    return cache_slots(l, cards.at(0).cache.at(l).blocks.size());
+    if (!slot_bytes.at(l)) throw std::invalid_argument("empty cache slot");
+    const auto cap = banks.range(l).count;
+    uint32_t n = UINT32_MAX;
+    for (size_t c = 0; c < cards.size(); ++c) {
+      const auto &cache = cards[c].cache.at(l);
+      n = std::min(n, vm_cache_slots(cache.fixed, blk, slot_for(c, l), cap, cache.blocks.size()));
+    }
+    return n == UINT32_MAX ? 0 : n;
   }
 
   uint32_t own_pages() const {
@@ -72,7 +90,12 @@ class KvShareVm {
     return own == UINT32_MAX ? 0 : own;
   }
 
-  size_t spare_blocks() const { return cards.empty() ? 0 : cards[0].spare.size(); }
+  size_t spare_blocks() const {
+    if (cards.empty()) return 0;
+    size_t s = cards[0].spare.size();
+    for (size_t c = 1; c < cards.size(); ++c) s = std::min(s, cards[c].spare.size());
+    return s;
+  }
 
   size_t total_blocks(size_t c) const {
     size_t total = cards.at(c).spare.size();
@@ -124,7 +147,7 @@ class KvShareVm {
     if (slot_of.size() != layers || slot_bytes.size() != layers || cards.at(0).cache.size() != layers)
       throw std::invalid_argument("incomplete cache eviction table");
     std::vector<LayerSlots> state(layers);
-    for (uint32_t l = 0; l < layers; ++l) state[l] = {0, cards[0].cache[l].blocks.size(), slot_of[l], {}};
+    for (uint32_t l = 0; l < layers; ++l) state[l] = {0, cards[wider_card(l)].cache[l].blocks.size(), slot_of[l], {}};
     std::vector<size_t> want_blocks = {need - spare};
     auto sfn = [this](uint32_t l, size_t b) { return cache_slots(l, b); };
     const auto choices = plan_cache_eviction(banks, want_blocks, use, state, sfn);
@@ -141,9 +164,16 @@ class KvShareVm {
 
   void commit_evict_unmap(const std::vector<LayerEvict> &evicts, uint32_t target_pages) {
     for (const auto &ev : evicts) {
-      for (auto &card : cards) {
-        const size_t target = card.cache[ev.layer].blocks.size() - ev.take_blocks;
-        vm_resize_region(card.cache[ev.layer], card.spare, blk, target, remapper, "KvShareVm::evict");
+      const size_t w = wider_card(ev.layer);
+      const size_t new_w = cards[w].cache[ev.layer].blocks.size() - ev.take_blocks;
+      const uint32_t new_slots = cache_slots(ev.layer, new_w);
+      for (size_t c = 0; c < cards.size(); ++c) {
+        const size_t target =
+            (c == w)
+                ? new_w
+                : std::min(cards[c].cache[ev.layer].blocks.size(),
+                           vm_cache_blocks_for(cards[c].cache[ev.layer].fixed, blk, slot_for(c, ev.layer), new_slots));
+        vm_resize_region(cards[c].cache[ev.layer], cards[c].spare, blk, target, remapper, "KvShareVm::evict");
       }
     }
     grow_kv(target_pages);
@@ -159,7 +189,7 @@ class KvShareVm {
       throw std::invalid_argument("incomplete cache refill table");
     std::vector<LayerSlots> state(layers);
     for (uint32_t l = 0; l < layers; ++l)
-      state[l] = {0, cards[0].cache[l].blocks.size(), slot_of[l], uncached[l]};
+      state[l] = {0, cards[wider_card(l)].cache[l].blocks.size(), slot_of[l], uncached[l]};
     std::vector<size_t> spare = {spare_blocks()};
     auto sfn = [this](uint32_t l, size_t b) { return cache_slots(l, b); };
     return plan_cache_refills(banks, spare, use, state, sfn, max_refills);
@@ -169,17 +199,20 @@ class KvShareVm {
     if (slot < 0) return false;
     if (uint32_t(slot) >= banks.range(l).count || !blk || !slot_bytes.at(l))
       throw std::invalid_argument("invalid cache slot");
-    const auto fixed = cards.at(0).cache.at(l).fixed;
-    const size_t target = vm_region_blocks(fixed, blk, slot_bytes[l], 1, uint32_t(slot) + 1);
-    for (const auto &card : cards) {
-      const auto &cache = card.cache.at(l);
-      if (cache.fixed != fixed || target > cache.blocks.size() + card.spare.size())
+    const auto fixed0 = cards.at(0).cache.at(l).fixed;
+    std::vector<size_t> targets(cards.size(), 0);
+    for (size_t c = 0; c < cards.size(); ++c) {
+      const auto &cache = cards[c].cache.at(l);
+      if (!second_slot && cache.fixed != fixed0)
+        throw std::logic_error("cache slot does not fit on every rank");
+      targets[c] = vm_cache_blocks_for(cache.fixed, blk, slot_for(c, l), uint32_t(slot) + 1);
+      if (targets[c] > cache.blocks.size() + cards[c].spare.size())
         throw std::logic_error("cache slot does not fit on every rank");
     }
     bool moved = false;
-    for (auto &card : cards) {
-      if (card.cache[l].blocks.size() < target)
-        moved |= vm_resize_region(card.cache[l], card.spare, blk, target, remapper, "KvShareVm::map_cache");
+    for (size_t c = 0; c < cards.size(); ++c) {
+      if (cards[c].cache[l].blocks.size() < targets[c])
+        moved |= vm_resize_region(cards[c].cache[l], cards[c].spare, blk, targets[c], remapper, "KvShareVm::map_cache");
     }
     return moved;
   }

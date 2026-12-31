@@ -11,15 +11,17 @@ using namespace detail;
 // The low-rank and inject products occupy one row, padded to a multiple of 16 floats.
 static uint32_t lri_w(const Shape &s) { return (s.hc_lr + s.hc + 15) / 16 * 16; }
 
-void Runtime::load_prompt(Card &card) {
+void Runtime::load_prompt(Card &card, const Vision &contract) {
   const auto &layout = prompt_layout_;
   const bool reuse = df_on_ && layout.reuse_ple;
   const uint16_t zero16 = 0;
-  card.pc = std::make_unique<PromptCard>();
+  if (!card.pc) card.pc = std::make_unique<PromptCard>();
   PromptCard &P = *card.pc;
   const uint64_t T = tmax_;
   auto dev = [&](uint64_t bytes) {
-    return static_cast<uint8_t *>(rt_->alloc_device(card.dev, std::max<uint64_t>(bytes, 256)));
+    auto *p = static_cast<uint8_t *>(rt_->alloc_usm(card.dev, std::max<uint64_t>(bytes, 256)));
+    P.workspace.push_back(p);
+    return p;
   };
   auto f32 = [&](uint64_t n) { return reinterpret_cast<float *>(dev(n * 4)); };
   auto u16 = [&](uint64_t n) { return reinterpret_cast<uint16_t *>(dev(n * 2)); };
@@ -39,7 +41,8 @@ void Runtime::load_prompt(Card &card) {
   // Region A: the mix (n, nb, a), the experts (xg, hg, yg), or the PLE module (pk, N).
   {
     uint64_t mix = align256(T * shape_.hc_dim() * 2) * 2;
-    uint64_t moe = align256(T * shape_.used * shape_.embd * 2) * 2 + align256(T * shape_.used * card.ff * 2);
+    const auto ff = std::max(card.ff, shape_.ff - card.ff);
+    uint64_t moe = align256(T * shape_.used * shape_.embd * 2) * 2 + align256(T * shape_.used * ff * 2);
     uint64_t ple = align256(T * shape_.hc_dim() * 4) * 2;
     P.reg_bytes[0] = std::max({mix, moe, ple});
     uint8_t *r = P.reg[0] = ncards_ == 1
@@ -97,6 +100,10 @@ void Runtime::load_prompt(Card &card) {
     P.reg_bytes[1] = std::max(P.reg_bytes[1], align256(T * std::max(kv, d.embd) * 4));
     if (!reuse) P.df_taps = u16(T * d.feat_dim());
   }
+  // Requests already rendered or queued used the capacity advertised at open.
+  // Reuse the new prompt buffers; only a shortfall on a vision rank needs space.
+  if (!card.g && contract.limit())
+    P.reg_bytes[1] = std::max(P.reg_bytes[1], contract.second_region_bytes(card.C, P.reg_bytes[0]));
   P.reg[1] = dev(P.reg_bytes[1]);
   region(P.reg[1]);
   if (layout.chunked_gdn) {
@@ -155,8 +162,8 @@ void Runtime::load_prompt(Card &card) {
   }
   P.w16 = u16(w16);
   const uint32_t zero = 0;
-  if ((opt_.profile_routing || opt_.adapt_swaps) && card.c == 0) {
-    P.prof = u32(banks_->experts());
+  if (!P.prof && (opt_.profile_routing || opt_.adapt_swaps) && card.c == 0) {
+    P.prof = static_cast<uint32_t *>(rt_->alloc_device(card.dev, banks_->experts() * sizeof(uint32_t)));
     card.up->fill(P.prof, &zero, 4, size_t(banks_->experts()) * 4);
   }
   card.up->fill(P.cnt, &zero, 4, shape_.experts * 4);

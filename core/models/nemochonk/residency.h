@@ -11,6 +11,7 @@
 #include "cpu/arena.h"
 #include "cpu/experts.h"
 #include "load/direct.h"
+#include "models/nemochonk/experts.h"
 #include "models/nemochonk/weights.h"
 #include "models/shared/expert_movement.h"
 #include "models/shared/kv_vm.h"
@@ -34,7 +35,7 @@ inline std::string layer_prefix(uint32_t layer) {
 
 struct LayerPlan {
   uint32_t layer, gpu, host, disk;
-  // GPU slots first, then arena and disk. Empty means ascending IDs for load-only tests.
+  // In descending priority, including the GPU prefix. Empty means ascending IDs for load-only tests.
   std::vector<uint32_t> order = {};
   bool owned = true;
 };
@@ -63,8 +64,8 @@ struct ResidentExpert {
   std::span<const uint8_t> plane(const DiskBacking::Lease &lease, size_t index) const;
   // Borrow the original planes until compute_many returns. Keep the arena or this expert's lease alive.
   ExpertWeights cpu_weights(const DiskBacking::Lease *lease = nullptr) const;
-  // Borrow one card's half (hidden/2) of a pre-split two-card host expert.
-  ExpertWeights cpu_weights_half(uint32_t card) const;
+  // Borrow one card's contiguous part of a pre-split two-card host expert.
+  ExpertWeights cpu_weights_half(uint32_t card, ExpertPartition parts = ExpertPartition(true)) const;
 };
 
 std::array<DiskSpan, 4> expert_spans(const Weights &weights, uint32_t layer, uint32_t id);
@@ -76,6 +77,8 @@ struct ExpertArena {
   cpu::Arena pieces;
 };
 
+struct Rebind;
+
 class Residency {
  public:
   // rt and any bank offsets must outlive this object. Other inputs are borrowed during loading. For two cards,
@@ -83,8 +86,11 @@ class Residency {
   // hugetlb_arena permits reserved pages up to the plan's whole arena pieces.
   Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerPlan> &plan,
             std::span<const SplitTensor> split = {}, bool hugetlb_arena = false, bool share_kv = false,
-            std::shared_ptr<ExpertArena> shared_arena = {}, shared::BankRows rows = {0, 0});
+            std::shared_ptr<ExpertArena> shared_arena = {}, shared::BankRows rows = {0, 0}, uint32_t cut = 0,
+            DirectReader::Handles files = {}, bool deferred = false);
 
+  void bind(ze::Runtime &rt, Rebind *tx);
+  const Weights &metadata() const { return metadata_; }
   const shared::BankRows banks;
   shared::SwapTables swap_tables() const;
   shared::BankRange checkpoint_row(uint32_t layer) const {
@@ -98,6 +104,7 @@ class Residency {
   std::vector<ResidentExpert> draft_experts;  // optional, GPU slot == expert ID at every depth
   std::map<std::string, uint8_t *> trunk, trunk1;
   uint32_t dense_width;
+  const ExpertPartition parts;
   bool split_host = false;  // two-card host experts are pre-split [card0 | card1] for contiguous DMA
   DiskBacking &backing() { return storage_.backing(); }
   const DiskBacking &backing() const { return storage_.backing(); }
@@ -115,6 +122,7 @@ class Residency {
   bool vm_backed() const { return share_kv_; }
   uint64_t vm_block() const { return vm_blk_; }
   // Initial floor-only VmRegions (one per MoE layer) when share_kv is enabled.
+  auto &vm_cache_regions(uint32_t card) { return vm_cache_floor_.at(card); }
   const std::vector<shared::VmRegion<ze_physical_mem_handle_t>> &vm_cache_regions(uint32_t card) const;
 
  private:
@@ -122,14 +130,14 @@ class Residency {
   struct TrunkLayout {
     uint64_t bytes = 0, stride = 0;
   };
-  void load_device(ze::Runtime &rt, bool first);
+  void load_device(ze::Runtime &rt, bool first, Rebind *tx = nullptr);
   bool asleep_ = false;
   bool share_kv_ = false;
   uint64_t vm_blk_ = 0;
   std::array<std::vector<shared::VmRegion<ze_physical_mem_handle_t>>, 2> vm_cache_floor_;
   uint32_t cards_ = 1;
   uint64_t trunk_allocated_ = 0, gpu_bytes_ = 0, payload_bytes_ = 0;
-  std::unordered_map<std::string, Weight> weight_tensors_;
+  Weights metadata_;
   std::map<std::string, TrunkLayout> trunk_parts_;
   std::array<uint64_t, 4> expert_strides_{};
   std::vector<LayerPlan> layer_plans_;

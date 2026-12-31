@@ -63,10 +63,47 @@ void refill_across_blocks() {
         "a vacant mapped slot needs no spare blocks");
   check(!vm.map_cache_for_slot(next[0].layer, next[0].slot), "reusing a mapped slot moves no blocks");
 }
+
+void unequal_ranks_map_only_needed_blocks() {
+  for (bool reverse : {false, true}) {
+    engine::shared::KvShareVm<uint64_t> vm;
+    vm.blk = 2ull << 20;
+    vm.banks = {1, 8};
+    const uint64_t wide_slot = 2ull << 20, narrow_slot = 1ull << 20;
+    vm.slot_bytes = {reverse ? narrow_slot : wide_slot};
+    vm.second_slot = reverse ? wide_slot : narrow_slot;
+    vm.kv_specs = {{1ull << 20, 1, 16}};
+    vm.cards.resize(2);
+    uint64_t h = 1;
+    for (size_t c = 0; c < 2; ++c) {
+      vm.cards[c].kv.push_back({reinterpret_cast<uint8_t *>(0x10000000ull + c * 0x1000000ull), 2 * vm.blk, {}});
+      vm.cards[c].cache.push_back({reinterpret_cast<uint8_t *>(0x20000000ull + c * 0x1000000ull), 0, {}});
+      for (int i = 0; i < 4; ++i) vm.cards[c].spare.push_back(h++);
+    }
+    const size_t w = reverse ? 1 : 0, n = 1 - w;
+    check(vm.map_cache_for_slot(0, 3), "mapped four slots on unequal pair");
+    check(vm.cards[w].cache[0].blocks.size() == 4, "wider rank maps 4 blocks");
+    check(vm.cards[n].cache[0].blocks.size() == 2, "narrower rank maps only 2 blocks");
+    check(vm.cards[n].spare.size() == 2 && vm.spare_blocks() == 0, "narrower rank keeps unused blocks in spare");
+    check(vm.cache_slots_now(0) == 4, "common slot capacity matches 4 slots");
+
+    std::vector<int32_t> s0 = {0, 1, 2, 3, -1, -1, -1, -1};
+    std::vector<std::span<const int32_t>> slots = {s0};
+    std::vector<float> use = {4, 3, 2, 1, 0, 0, 0, 0};
+    const auto evicts = vm.plan_evict_for_kv(6, use, slots);
+    check(!evicts.empty(), "eviction frees blocks on wider rank");
+    vm.commit_evict_unmap(evicts, 6);
+    check(vm.own_pages() == 6, "KV grew after unequal eviction");
+    check(vm.total_blocks(0) == 4 && vm.total_blocks(1) == 4, "block conservation on unequal pair");
+    check(vm.cards[n].cache[0].blocks.size() <= vm.cards[w].cache[0].blocks.size(),
+          "narrower rank never maps more blocks than wider rank");
+  }
+}
 }  // namespace
 
 int main() {
   refill_across_blocks();
+  unequal_ranks_map_only_needed_blocks();
   using engine::shared::KvShareVm;
   using engine::shared::VmRegion;
   constexpr uint64_t kBlk = 2ull << 20;  // 2 MiB

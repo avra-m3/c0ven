@@ -6,6 +6,10 @@
 
 #include "models/shared/dflash_drafter.h"
 
+namespace engine::shared {
+class Drain;
+}  // namespace engine::shared
+
 namespace engine::ze {
 class Runtime;
 class Library;
@@ -14,13 +18,17 @@ class List;
 
 namespace engine::nemochonk {
 
+class PeerBuffers;
+
 class Residency;
 
 class Dflash final : public shared::DflashPasses {
  public:
   Dflash(ze::Runtime &rt, ze::Library &lib, const Residency &weights, const Options &options,
-         std::string_view pattern, uint32_t embd, uint32_t vocab);
+         std::string_view pattern, uint32_t embd, uint32_t vocab, Dflash *old = nullptr,
+         shared::Drain *drain = nullptr);
   ~Dflash() override;
+  void peer_buffers(PeerBuffers &buffers);
   std::span<const uint32_t> taps() const;
   uint32_t window() const;
   std::vector<TraceRow> trace(uint32_t card) const;

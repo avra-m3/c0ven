@@ -18,9 +18,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import itertools
+import json
 import logging
 import os
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 
@@ -74,8 +75,10 @@ class EngineClient:
         """From a sleep's start to a wake's READY: no request starts the engine."""
         self._waking = False
         self._sleeping = False
+        self._placing = False
+        self._committed: protocol.Reshard | None = None
         self._control: asyncio.Queue[protocol.Event] = asyncio.Queue()
-        """The lines about the engine, not a request: INFO, READY, ASLEEP, and ERR - or the child's exit."""
+        """The lines about the engine, not a request: INFO, READY, ASLEEP, PLACEMENT, and ERR - or the child's exit."""
         self._stats: asyncio.Queue[protocol.StatsReport] = asyncio.Queue()
         self._stats_lock = asyncio.Lock()
         """One STATS question at a time, so each answer is its own."""
@@ -132,6 +135,9 @@ class EngineClient:
         return "ready" if self.alive else "stopped"
 
     async def start(self) -> None:
+        # A placement owns the lifecycle lock, but its child is ready for GEN and STOP.
+        if self._placing and self.alive:
+            return
         async with self._lock:
             if self.alive or self._asleep:
                 return
@@ -190,6 +196,36 @@ class EngineClient:
             finally:
                 self._sleeping = False
 
+    async def reshard(self, target: protocol.Reshard, report: Callable[[protocol.Placement], None]) -> None:
+        """Wait for a terminal placement reply. Forward each phase to report; never restart the engine."""
+        async with self._lock:
+            if not self.alive or self.asleep:
+                raise EngineUnavailable("the engine is not awake")
+            self._placing = True
+            try:
+                self._drain_control()
+                await self._send(target.encode())
+                while True:
+                    event = await self._control.get()
+                    if isinstance(event, protocol.Error):
+                        raise EngineUnavailable(event.message)
+                    if not isinstance(event, protocol.Placement):
+                        continue
+                    if event.phase == "committed":
+                        self._committed = target
+                        layout = event.data["current"]
+                        self.state.info.update(
+                            placement=json.dumps(layout, separators=(",", ":")),
+                            cards=str(len(target.devices)),
+                            pages=str(event.data["pages"]),
+                            experts_cached=str(event.data["experts_cached"]),
+                        )
+                    report(event)
+                    if event.phase != "draining":
+                        return
+            finally:
+                self._placing = False
+
     async def _sleep_child(self, drain_ms: int) -> float:
         self._drain_control()
         exit_after = self.mode is SleepMode.EXIT
@@ -228,8 +264,11 @@ class EngineClient:
 
     async def _spawn(self) -> None:
         log.info("starting the engine: %s", " ".join(self.argv))
+        # A released card may now belong to another service. A child replacement,
+        # including a wake in exit mode, must not revert to the original GPU list.
+        env = {**os.environ, protocol.RESTART_GPUS: self._committed.encode()} if self._committed else None
         process = await asyncio.create_subprocess_exec(
-            *self.argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, limit=LINE_LIMIT
+            *self.argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, limit=LINE_LIMIT, env=env
         )
         assert process.stdout is not None
         state = self.state
@@ -269,8 +308,13 @@ class EngineClient:
                 except protocol.ProtocolError:
                     log.exception("bad line from the engine")
                     continue
+                # Tokens, progress and request errors do not need to inspect the control protocol.
                 rid = getattr(event, "rid", None)
-                if isinstance(event, protocol.Error) and rid is None:
+                if rid is not None:
+                    if (q := self._queues.get(rid)) is not None:
+                        q.put_nowait(event)
+                    continue
+                if isinstance(event, protocol.Error):
                     log.error("the engine failed: %s", event.message)
                     self._control.put_nowait(event)
                     try:
@@ -283,10 +327,8 @@ class EngineClient:
                     break
                 if isinstance(event, protocol.StatsReport):
                     self._stats.put_nowait(event)
-                elif isinstance(event, (protocol.Info, protocol.Ready, protocol.Asleep)):
+                else:
                     self._control.put_nowait(event)
-                elif isinstance(rid, int) and (q := self._queues.get(rid)) is not None:
-                    q.put_nowait(event)
         finally:
             code = await process.wait()
             log.log(logging.WARNING if code else logging.INFO, "the engine exited with %s", code)
@@ -382,7 +424,8 @@ class EngineClient:
             return
         if self._stopping:
             await asyncio.gather(*self._stopping)
-        await self._quit()
+        async with self._lock:
+            await self._quit()
 
     async def _quit(self) -> None:
         process = self._process

@@ -156,6 +156,20 @@ class MockEngine:
         self._config = config
         return self._facts(config)
 
+    def reshard(
+        self, config: OpenConfig, mapping: tuple[int, ...], gpu: tuple[int, ...], workspace: int
+    ) -> EngineFacts:
+        """Move each live page once, including shared prefix pages, and preserve the event queue."""
+        _ = self.config
+        self._drain()
+        pages = {mapping[p]: data for p, data in self._pages.items() if mapping[p] >= 0}
+        tables = [{i: mapping[p] for i, p in s.table.items() if mapping[p] >= 0} for s in self._slots.values()]
+        for slot, table in zip(self._slots.values(), tables, strict=True):
+            slot.table = table
+        self._pages = pages
+        self._config = config
+        return self._facts(config)
+
     def sleep(self) -> None:
         _ = self.config
         if self._slots:
@@ -174,7 +188,8 @@ class MockEngine:
 
     def _facts(self, config: OpenConfig) -> EngineFacts:
         return EngineFacts(
-            cards=0,
+            cards=len(config.ranks),
+            page_classes=config.page_classes or min(2, len(config.ranks)),
             slots=config.slots,
             max_context=config.max_context,
             pages=config.pages,

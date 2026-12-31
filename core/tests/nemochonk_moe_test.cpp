@@ -411,7 +411,7 @@ ze_result_t ZE_APICALL zeEventHostSignal(ze_event_handle_t e) {
 }
 
 namespace engine::ze {
-Runtime::Runtime(uint32_t n, std::function<uint32_t(uint32_t)>) : cards_(n), device_bytes_(n) {
+Runtime::Runtime(uint32_t n, std::function<uint32_t(uint32_t)>, const std::vector<std::string> &) : cards_(n), device_bytes_(n) {
   for (unsigned c = 0; c < n; ++c) cards_[c].host_flag_polling = poll_mask & (1u << c);
 }
 Runtime::~Runtime() {
@@ -433,6 +433,7 @@ void *Runtime::vm_reserve(uint32_t, size_t) { return alloc_host(2 * Experts::slo
 ze_physical_mem_handle_t Runtime::vm_create(uint32_t, size_t) { return reinterpret_cast<ze_physical_mem_handle_t>(1); }
 void Runtime::vm_map(void *, size_t, ze_physical_mem_handle_t) {}
 void Runtime::vm_unmap(void *, size_t) {}
+void *Runtime::alloc_usm(uint32_t c, size_t bytes, size_t align) { return alloc_device(c, bytes, align); }
 void *Runtime::alloc_device(uint32_t c, size_t bytes, size_t) {
   device_bytes_[c] += bytes;
   return alloc_host(bytes);

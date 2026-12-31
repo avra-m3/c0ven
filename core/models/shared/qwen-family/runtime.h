@@ -222,7 +222,10 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   };
 
   Runtime(const std::string &path, const Options &opt);
-  void initialize(const std::string &path, const Binding &binding);
+  struct Transition;
+  Runtime(Runtime &source, Migration &move);
+  void initialize(Runtime &source, Migration &move, const Binding &binding);
+  void initialize(const std::string &path, const Binding &binding, Transition *tx = nullptr);
   template <class Job, bool Tiled>
   std::vector<std::vector<Candidate>> step_rows(const StepIn *rows, uint32_t n, bool window, StepInput input);
 
@@ -244,6 +247,12 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
     std::optional<uint32_t> module_width;  // absent: choose the module for each batch
   };
   void record_mtp_list(Card &card, uint32_t width, uint32_t rest, bool chain, MtpHidden hidden);
+  struct PromptRecordLayout {
+    const char *attn_module, *gdn_module, *gdn_chunk_module;
+    uint32_t gdn_prompt_cols, gdn_prompt_gr, df_feat_tile;
+    bool hc_combine_per_stream, merge_scores, allow_down_bands, df_attention_input;
+  };
+  void record_prompt_list(ze::List &list, Card &card, uint32_t width, uint32_t runs, const PromptRecordLayout &layout);
 
   struct Mat {
     uint32_t type = 0, rows = 0, K = 0, bpr = 0;
@@ -263,18 +272,20 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   };
   void record_prompt_attention(const PromptGemm &gemm, const Layer &layer, PromptCard *peer, PromptAttention &attn);
   enum Idle { idleA, idleB };
-  void load_prompt(Card &card);
+  void load_exchanges(Card &card);
+  void load_prompt(Card &card, const Vision &contract);
+  void record_passes();
 
   void wait_commit();  // until the last commit has run
   // rope_[slot] for a step whose first row of slot is at cell; check: refuse a cell of an image.
   void set_rope(uint32_t slot, uint32_t cell, bool check);
-  void load_cards(bool first);  // everything on the cards; first: also the arena, at the constructor
-  void load_card(Card &card);
+  void load_cards(bool first, Transition *tx = nullptr);  // everything on the cards; first: also the arena, at the constructor
+  void load_card(Card &card, Transition *tx);
   // A tensor's bytes for the load, read with O_DIRECT (load/direct.h), never through the mapping; held until
   // unstage().
   const GgufTensor &src(const std::string &name) { return staged_.read(gguf_.tensor(name), *reader_); }
   void unstage() { staged_.clear(); }
-  void load_experts(bool first);
+  void load_experts(bool first, Transition *tx);
   void init_decode_events();
   template <class Job>
   void run_decode(uint32_t key, bool kvs, const StepIn *rows, uint32_t n, StepInput input);
@@ -283,7 +294,8 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   std::vector<std::vector<Candidate>> mtp_target_rows(RowSource source, const StepIn *rows, uint32_t n,
                                                       const std::vector<uint32_t> &keep, const uint32_t *from) override;
   MtpScores mtp_drafts(const StepIn *rows, uint32_t n, const uint32_t *src_rows) override;
-  void load_mtp(Card &card);
+  void load_mtp_weights(Card &card);
+  void load_mtp(Card &card, Transition *tx);
   std::vector<std::vector<Candidate>> run_mtp(const StepIn *rows, uint32_t n, uint32_t nkeep, bool chain,
                                               uint64_t src_rows);
   std::vector<std::vector<Candidate>> catchup(const StepIn *rows, uint32_t n, const std::vector<uint32_t> &keep,
@@ -291,12 +303,11 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   DfCandidates df_pass_rows(TargetRows view, std::span<const ConfirmedRun> runs,
                             std::span<const DfBlock> blocks) override;
   DfCandidates df_submit(const DfBlock *blocks, uint32_t nblocks);
-  void init_dflash(shared::DfFeature feature);  // DFlash 2's host buffers, when Options::draft_dir holds its files
-  void load_dflash(Card &card);
+  void init_dflash(shared::DfFeature feature, Transition *tx);  // DFlash 2's host buffers, when Options::draft_dir holds its files
+  void load_dflash(Card &card, Transition *tx);
   void record_df(Card &card, uint32_t width, bool block, uint32_t head_width = 0);
   // Upload the encoder's device weights and bind the prompt regions at load and wake.
-  void load_vision();
-  void vision_slots();
+  void load_vision(Transition *tx);
   // Each image block of the slot's prompt that meets cells pos0 .. pos0 + n - 1 into pembed_, from row row0
   // (vision.cpp).
   void place_images(uint32_t slot, uint32_t pos0, uint32_t n, uint32_t row0);
@@ -355,13 +366,13 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   void ring_sync();
   void own_levels();
   uint32_t cache_slots(uint32_t l, size_t blocks) const;
-  void share_cards(bool first, const std::vector<uint64_t> &budget, const std::vector<uint64_t> &stg_bytes,
-                   std::vector<uint32_t> &count);
+  void share_cards(bool first, const std::vector<uint64_t> &budget,
+                   std::vector<uint32_t> &count, Transition *tx);
   void map_cache(Card &card, uint32_t l, size_t blocks);
   void grow_kv(uint32_t pages, uint32_t ring);
   void shrink_kv(uint32_t pages, uint32_t ring);
   void plan_evict(uint32_t pages, uint32_t ring, bool beside);
-  void fill_evict(Pool &pool);
+  void fill_evict();
   void apply_evict(std::chrono::steady_clock::time_point t0, bool beside);
   // The blocks' maps and unmaps that map_cache, grow_kv and shrink_kv queued: made now, or on a thread beside the
   // next steps when no list reads the memory they touch. finish_remap waits for that thread; reap_remap only if
@@ -373,10 +384,11 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   void plan_refills(uint32_t max);
   void install_copies();
   void log_share(const char *why, std::chrono::steady_clock::time_point t0 = {});
-  void fill_piece(uint32_t l, uint32_t e, uint8_t *piece);  // expert e's matrices from the file, as the arena holds them
-  void release_expert(uint32_t l, uint32_t e);               // its pages of the file back to the host
+  DirectReader &swap_reader();
+  DiskBacking *demotions(size_t victims);
+  void fill_piece(uint32_t l, uint32_t e, uint8_t *piece, DiskBacking *staging = nullptr);
   uint8_t *spare_piece(uint64_t need);
-  uint8_t *arena_piece(uint64_t need);
+  uint8_t *arena_piece(uint64_t need, std::optional<bool> reserve = {});
   void init_kv_host(bool first);
   void flush_dec_kv(uint32_t dev, uint32_t l, const StepIn *rows, uint32_t n);
   double measure_host_read();
@@ -391,10 +403,14 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   const Card &group_card(uint32_t g, uint32_t c) const { return *cards_[groups_[g].devs[c]]; }
   Card &home(uint32_t l) { return group_card(layer_group_[l], 0); }
   const Card &home(uint32_t l) const { return group_card(layer_group_[l], 0); }
+  const Card &wider_card(uint32_t l) const;
+  size_t group_spare(uint32_t g) const;
   const Region &kv_home(uint32_t x) const;
 
   Options opt_;
-  GgufModel gguf_;
+  std::shared_ptr<GgufModel> files_;
+  GgufModel &gguf_;
+  DirectReader::Handles disk_files_;
   ImageShape image_shape_;
   std::optional<shared::BankLayout> banks_;
   Shape shape_;  // the file's sizes; those still fixed at build time equal it once the constructor has checked them
@@ -403,15 +419,16 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   PromptLayout prompt_layout_{};
   std::unique_ptr<HostPool> host_pool_;
   GgufTensor token_embedding_;
+  std::shared_ptr<uint8_t[]> embedding_storage_;
   std::unique_ptr<ze::Runtime> rt_;
   std::unique_ptr<ze::Library> lib_;
   std::unique_ptr<ze::EventPool> events_;
   std::unique_ptr<Pool> pool_;
   std::unique_ptr<CpuExperts> cpu_;
-  std::unique_ptr<qwen_family::Ngram> ngram_;
+  std::shared_ptr<qwen_family::Ngram> ngram_;
   std::vector<std::unique_ptr<Card>> cards_;
   std::vector<std::unique_ptr<HostLayer>> host_layers_;
-  std::unique_ptr<shared::ExpertResidency> cold_;
+  std::shared_ptr<shared::ExpertResidency> cold_;
   float *handoff_host_ = nullptr;   // [ngroups - 1][STEP_MAX_ROWS][hc_dim()] decode handoff fallback
   float *phandoff_host_ = nullptr;  // [tmax_][hc_dim()] prompt handoff fallback
   uint16_t *df_feat_host_ = nullptr;  // [STEP_MAX_ROWS][feat_dim] decode DFlash 2 target features across groups
@@ -500,12 +517,13 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   float *top_val_ = nullptr;
   uint32_t *top_n_ = nullptr;
   uint32_t *icand_ = nullptr;  // [attention layer][card][row][Shape::idx_cand()]: the indexer's candidates
-  std::vector<float> use_;  // [layer][expert] decayed routing counts, with Options::adapt_swaps
+  std::vector<float> use_;  // [layer][expert] decayed routing counts, or fixed profile priority without swaps
   std::vector<SwapPlan> swap_next_;  // chosen by the last round, applied by the next
   std::map<uint64_t, std::vector<uint8_t *>> spares_;  // spare arena pieces by size
   shared::ExpertMovement movement_;
   std::vector<SwapMove> moves_;  // the last round's, until settle_moves
-  std::unique_ptr<Pool> swap_pool_;
+  std::unique_ptr<DirectReader> swap_reader_;
+  std::unique_ptr<DiskBacking> demotion_backing_;
   // Sharing (kv_share.cpp). Each card holds the same regions and block counts: Card::kv, 4 a + k for attention
   // layer a's K, V, raw keys and pooled keys, and Card::cache per layer.
   bool share_ = false;

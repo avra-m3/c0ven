@@ -1,6 +1,7 @@
 # ADR-0118: Qwen layers belong to groups of one or two cards
 
 **Status:** draft. Extends [ADR-0023](0023-two-cards-tensor-split.md) item 1 to several groups.
+Superseded in part by [ADR-0140](0140-live-card-placement.md).
 **Revisit when:** a layer needs more than two cards.
 
 ## Context

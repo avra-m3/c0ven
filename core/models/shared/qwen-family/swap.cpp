@@ -161,9 +161,12 @@ uint32_t Runtime::apply_round() {
     for (uint32_t l = 0; l < shape_.layers; l++) {
       if (top[l] < 0) continue;
       const uint32_t g = layer_group_[l];
-      size_t b = home(l).cache[l].blocks.size();
-      while (cache_slots(l, b) <= (uint32_t)top[l]) b++;
-      for (uint32_t c = 0; c < group_width(g); c++) map_cache(group_card(g, c), l, b);
+      for (uint32_t c = 0; c < group_width(g); c++) {
+        Card &card = group_card(g, c);
+        const size_t want =
+            shared::vm_cache_blocks_for(card.cache[l].fixed, blk_, card.layers[l].slot_bytes, uint32_t(top[l]) + 1);
+        if (card.cache[l].blocks.size() < want) map_cache(card, l, want);
+      }
     }
     if (!vm_remap_.empty()) run_vm(false);
     std::vector<bool> changed(shape_.layers, false);
@@ -239,7 +242,6 @@ void Runtime::start_round(std::vector<float> use, uint32_t max_swaps) {
     swap_buf_ = static_cast<uint8_t *>(rt_->alloc_host(bytes));
     swap_buf_bytes_ = bytes;
   }
-  if (!swap_pool_) swap_pool_ = std::make_unique<Pool>(3);
   // A round that changes the staging records the prompt path's next copy list too: from the anonymous arena a
   // list costs a bind per copy to record and an unbind to free (docs/measurements/MEASUREMENTS.md#2026-10-17-swaps-keep-the-copies).
   // Swaps leave the staging's pieces where they are.
@@ -271,11 +273,14 @@ void Runtime::start_round(std::vector<float> use, uint32_t max_swaps) {
     for (uint32_t v = 0; !cold_ && v < evict_next_.size(); v++)
       for (uint32_t k = 0; k < evict_next_[v].victims.size(); k++) victims.push_back({v, k});
     const uint64_t nw = swap_next_.size() * (max_w + 1);
-    swap_pool_->run(nw + victims.size(), [&](uint64_t i) {
+    const bool replacing = std::any_of(swap_next_.begin(), swap_next_.end(),
+                                       [](const SwapPlan &w) { return !w.host_only && w.out != kNoExpert; });
+    auto *staging = demotions(victims.size() + (replacing ? swap_next_.size() : 0));
+    swap_reader().pool().run(nw + victims.size(), [&](uint64_t i) {
       if (i >= nw) {
         const Evict &ev = evict_next_[victims[i - nw].first];
         const uint32_t k = victims[i - nw].second;
-        fill_piece(ev.l, ev.victims[k], host_layers_[ev.l]->pieces[ev.first + k]);
+        fill_piece(ev.l, ev.victims[k], host_layers_[ev.l]->pieces[ev.first + k], staging);
         return;
       }
       const size_t idx = i / (max_w + 1);
@@ -284,7 +289,7 @@ void Runtime::start_round(std::vector<float> use, uint32_t max_swaps) {
       const auto &hl = *host_layers_[w.l];
       const uint32_t k = (uint32_t)(i % (max_w + 1));
       if (k == max_w) {
-        if (!cold_ && w.out != kNoExpert) fill_piece(w.l, w.out, w.piece);
+        if (!cold_ && w.out != kNoExpert) fill_piece(w.l, w.out, w.piece, staging);
         return;
       }
       const uint32_t g = layer_group_[w.l];
@@ -293,25 +298,18 @@ void Runtime::start_round(std::vector<float> use, uint32_t max_swaps) {
       // has them, and down as one region per rank in the group (write_down).
       const GgufTensor &gt = gguf_.tensor(blk(w.l, "ffn_gate_exps.weight")),
                        &dt = gguf_.tensor(blk(w.l, "ffn_down_exps.weight"));
-      const uint64_t ed = hl.down_bytes;
       Card &card = group_card(g, k);
       Layer &L = card.layers[w.l];
       const ExpertWeights x = hl.arena[w.in] ? hl.weights[w.in] : hl.view(w.piece);
-      const uint32_t f0 = card.c * card.ff, dqk = quant_block_values(dt.type);
-      const uint64_t gbpr = shape_.embd / quant_block_values(gt.type), part = ed / x.down_parts;
+      const uint32_t f0 = card.ff0, dqk = quant_block_values(dt.type);
+      const uint64_t gbpr = shape_.embd / quant_block_values(gt.type);
+      const auto &slice = hl.slices[k];
       uint8_t *buf = swap_buf_ + (idx * max_w + k) * slot_max;
       to_runs(gt.type, {{x.gate, gt.row_bytes(), f0, card.ff, 0, gbpr}}, buf);
       to_runs(gt.type, {{x.up, gt.row_bytes(), f0, card.ff, 0, gbpr}}, buf + L.up_off);
-      to_runs(dt.type, {{x.down + card.c * part, dt.row_bytes() / x.down_parts, 0, shape_.embd, 0, card.ff / dqk}},
+      to_runs(dt.type, {{x.down + slice.down0, slice.down / shape_.embd, 0, shape_.embd, 0, card.ff / dqk}},
               buf + L.down_off);
     });
-    // The file's pages the round read, back to the host: a long session's swaps would otherwise refill the page
-    // cache that load gave back, and a host that reclaims it moves the engine's buffers
-    // (docs/measurements/MEASUREMENTS.md#2026-10-17-decode-stalls-eviction).
-    for (const SwapPlan &w : swap_next_)
-      if (w.out != kNoExpert) release_expert(w.l, w.out);
-    for (const Evict &ev : evict_next_)
-      for (uint32_t e : ev.victims) release_expert(ev.l, e);
     if (restage) {
       const Staging st = staging_after();
       for (auto &card : cards_)
@@ -321,42 +319,41 @@ void Runtime::start_round(std::vector<float> use, uint32_t max_swaps) {
   retired_.clear();
 }
 
-void Runtime::fill_piece(uint32_t l, uint32_t e, uint8_t *piece) {
-  if (!piece) return;  // immutable checkpoint: a demotion to disk needs no copy
-  if (cold_) {
-    const HostLayer &hl = *host_layers_[l];
-    const auto lease = cold_->promote(hl.spans(e));
-    std::memcpy(piece, lease.part(0).data(), hl.gate_bytes);
-    std::memcpy(piece + hl.gate_bytes, lease.part(1).data(), hl.gate_bytes);
-    write_down(piece + 2 * hl.gate_bytes, lease.part(2).data(), shape_.embd,
-               hl.down_bytes / shape_.embd, hl.down_parts);
-    return;
+// Use the original file handles and loader-sized workers for direct reads and conversion.
+DirectReader &Runtime::swap_reader() {
+  if (!swap_reader_) {
+    const uint32_t threads = std::clamp<uint32_t>(info_.loader_threads ? info_.loader_threads : 4u, 4u, 8u);
+    swap_reader_ = std::make_unique<DirectReader>(gguf_.files(), threads, disk_files_);
   }
-  const GgufTensor &g = gguf_.tensor(blk(l, "ffn_gate_exps.weight")), &u = gguf_.tensor(blk(l, "ffn_up_exps.weight")),
-                   &d = gguf_.tensor(blk(l, "ffn_down_exps.weight"));
-  const uint64_t eg = host_layers_[l]->gate_bytes, ed = host_layers_[l]->down_bytes;
-  std::memcpy(piece, g.data + e * eg, eg);
-  std::memcpy(piece + eg, u.data + e * eg, eg);
-  write_down(piece + 2 * eg, d.data + e * ed, shape_.embd, d.row_bytes(), host_layers_[l]->down_parts);
+  return *swap_reader_;
 }
 
-void Runtime::release_expert(uint32_t l, uint32_t e) {
-  if (cold_) return;
-  const GgufTensor &g = gguf_.tensor(blk(l, "ffn_gate_exps.weight")), &u = gguf_.tensor(blk(l, "ffn_up_exps.weight")),
-                   &d = gguf_.tensor(blk(l, "ffn_down_exps.weight"));
-  const uint64_t eg = host_layers_[l]->gate_bytes, ed = host_layers_[l]->down_bytes;
-  gguf_.release(g, e * eg, eg);
-  gguf_.release(u, e * eg, eg);
-  gguf_.release(d, e * ed, ed);
+// Faulting victims through the file mapping lets a long session refill the host page cache.
+// Reuse one aligned staging buffer per swap worker across rounds instead of faulting fresh pages.
+DiskBacking *Runtime::demotions(size_t victims) {
+  if (!victims || cold_) return nullptr;
+  if (!demotion_backing_) {
+    uint64_t bytes = 0;
+    for (const auto &layer : host_layers_) bytes = std::max(bytes, layer->read_slot_bytes());
+    auto &reader = swap_reader();
+    demotion_backing_ = std::make_unique<DiskBacking>(reader, reader.pool().size(), bytes);
+  }
+  return demotion_backing_.get();
 }
 
-// The last round's moves done: each outgoing expert read from the arena piece its incoming one left, and the pieces
-// the swap thread filled spare again. After joining the swap thread, which takes spare pieces.
+void Runtime::fill_piece(uint32_t l, uint32_t e, uint8_t *piece, DiskBacking *staging) {
+  if (!piece) return;  // a demotion to disk needs no copy
+  const HostLayer &hl = *host_layers_[l];
+  if (!cold_ && !staging) throw std::logic_error("missing staging for expert read");
+  hl.store_piece(piece, cold_ ? cold_->promote(hl.spans(e)) : staging->acquire(hl.spans(e)));
+}
+
+// Only after joining the swap thread can we return the pieces it filled to the spare list.
 void Runtime::settle_moves() {
   movement_.join_move();
   for (const SwapMove &m : moves_) {
     HostLayer &hl = *host_layers_[m.l];
-    hl.weights[m.e] = {m.to, m.to + hl.gate_bytes, m.to + 2 * hl.gate_bytes, hl.down_parts};
+    hl.weights[m.e] = hl.view(m.to);
     spares_[cold_ ? 0 : align256(2 * hl.gate_bytes + hl.down_bytes)].push_back(m.from);
   }
   moves_.clear();

@@ -325,6 +325,24 @@ class Scheduler:
 
     # The tick.
 
+    def placed(self, facts: EngineFacts) -> None:
+        """Publish a committed placement without resetting requests, admissions or plan serials."""
+        old, self.facts = self.facts, facts
+        self.cost = CostModel.initial()
+        self.cost.short_rows = short_rows(facts.fetch_rows)
+        self.whole_rows = whole_rows(facts.fetch_rows)
+        self.decode_weight = facts.decode_weight
+        self.owed_ms = 0.0
+        if self.disk is not None and (old.cards, old.checkpoint_layout) != (facts.cards, facts.checkpoint_layout):
+            for ck in self.state.checkpoints:
+                ck.on_disk = False
+            try:
+                self.disk = self.disk.for_layout(facts)
+            except OSError:
+                log.exception("cannot open checkpoint namespace for the new placement; disabling disk checkpoints")
+                self.disk = None
+                self.state.spill = None
+
     def tick(self, timeout_s: float) -> list[protocol.Event]:
         out: list[protocol.Event] = []
         self._admit(out)

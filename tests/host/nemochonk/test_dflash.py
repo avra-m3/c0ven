@@ -86,6 +86,9 @@ def test_selector(directory: Path) -> None:
     selected = dflash_memory(directory, 2)
     assert selected.weights == plain.weights + 2 * 256 * 3072
     assert selected.host == 4 * 256 * (262144 + 16)
+    assert selected.codebooks == 4 * 256 * 262144
+    assert selected.resize is not None
+    assert selected.resize(1).codebooks == selected.codebooks
     config["dflash_config"]["selector_rank"] = 128
     path.write_text(json.dumps(config))
     with pytest.raises(ValueError, match="candidate_selector"):

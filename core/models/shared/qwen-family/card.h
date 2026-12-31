@@ -154,7 +154,8 @@ struct Runtime::Card {
   bool last() const { return last_; }
   bool holds(uint32_t l) const { return l >= l0 && l < l1; }
   uint32_t nkh = 0, nvh = 0, nch = 0, nq = 0, nkv = 0, ff = 0;
-  uint32_t vocab0 = 0, vocab_n = 0;
+  uint32_t ff0 = 0, kh0 = 0, vocab0 = 0, vocab_n = 0;
+  uint32_t stage_rank = 0;  // host slice for uncached prompt products
   std::vector<Layer> layers;
   float *out_norm = nullptr;
   uint16_t *out_down = nullptr, *out_up = nullptr;
@@ -202,6 +203,7 @@ struct Runtime::Card {
 
 // The prompt path's buffers on one card (prompt.cpp). Rows are tokens, up to the largest chunk.
 struct Runtime::PromptCard {
+  std::vector<void *> workspace;  // temporary device buffers; the routing counters and maps survive a rebind
   float *R = nullptr, *inj[2] = {}, *lr = nullptr, *ab = nullptr, *gb = nullptr;
   uint16_t *lrb = nullptr, *x16 = nullptr, *xb = nullptr, *o16 = nullptr;
   // The hyper-connection mix, the experts and the PLE module use one region in turn.

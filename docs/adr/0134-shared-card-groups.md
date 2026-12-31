@@ -3,6 +3,7 @@
 **Status:** draft. Extends [ADR-0118](0118-qwen-card-groups.md) to Nano.
 Supersedes fixed expert placement and the two-card requirement in
 [ADR-0104](0104-nemochonk-loads-from-safetensors.md) items 4 and 6.
+Superseded in part by [ADR-0140](0140-live-card-placement.md).
 **Revisit when:** a layer requires more than two ranks.
 
 ## Decision

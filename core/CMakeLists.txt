@@ -29,12 +29,16 @@ add_library(engine_core STATIC
   models/shared/expert_residency.cpp
   models/shared/mtp_drafter.cpp
   models/shared/groups.cpp
+  models/shared/reshard.cpp
+  models/shared/drain.cpp
   models/shared/kv_stream.cpp
   models/shared/qwen-family/dflash.cpp
   models/shared/qwen-family/expert_load.cpp
+  models/shared/qwen-family/expert_reshard.cpp
   models/shared/qwen-family/images.cpp
   models/shared/qwen-family/kv_share.cpp
   models/shared/qwen-family/kv_stream.cpp
+  models/shared/qwen-family/migration.cpp
   models/shared/qwen-family/mtp.cpp
   models/shared/qwen-family/mtp_shape.cpp
   models/shared/qwen-family/mtp_weights.cpp

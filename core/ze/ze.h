@@ -73,11 +73,31 @@ uint8_t readback_mapped_byte(const void *p, bool writeback);
 
 class Library;
 
+// Scoped to the retiring graph's destruction on the control thread. A published
+// placement is not proof that the driver let go of the old context.
+class Retirement {
+ public:
+  Retirement() noexcept;
+  ~Retirement();
+  Retirement(const Retirement &) = delete;
+  Retirement &operator=(const Retirement &) = delete;
+  // A rejected change can fail before a context exists. Only a committed
+  // change must also prove the old context was closed.
+  bool failed() const { return failed_ || queue_stuck(); }
+  bool confirmed() const { return closed_ && !failed(); }
+  static void note(ze_result_t status, bool context = false) noexcept;
+
+ private:
+  Retirement *previous_;
+  bool failed_ = false, closed_ = false;
+};
+
 class Runtime {
  public:
   // Takes the first driver with GPUs. Before context creation, select may narrow the visible GPU count to
-  // the first N cards. Throws if N exceeds the visible count or falls below min_cards.
-  explicit Runtime(uint32_t min_cards = 1, std::function<uint32_t(uint32_t)> select = {});
+  // the first N cards after filtering and ordering by pci (empty: all). Throws if N exceeds the visible count or falls below min_cards.
+  explicit Runtime(uint32_t min_cards = 1, std::function<uint32_t(uint32_t)> select = {},
+                   const std::vector<std::string> &pci = {});
   // A group has local rank numbers and owns its allocations. The parent owns the shared context and outlives it.
   Runtime(Runtime &parent, const uint32_t *devices, uint32_t count);
   ~Runtime();
@@ -88,8 +108,29 @@ class Runtime {
   const std::vector<Card> &cards() const { return cards_; }
   uint32_t ncards() const { return (uint32_t)cards_.size(); }
 
+  // Model-lifetime suballocations share a contiguous virtual range. Only pages covering actual
+  // payload are backed. Calls outside the binding scope retain ordinary, individually freeable USM.
+  struct Budget {
+    virtual void device(Runtime &rt, uint32_t card, size_t bytes) = 0;
+    virtual void pin(size_t bytes) = 0;
+   protected:
+    ~Budget() = default;
+  };
+  void budget(Budget *b) { budget_ = b; }
+  void charge_host(size_t bytes) { if (budget_) budget_->pin(bytes); }
+  void begin_binding();
+  void end_binding() { packing_ = false; }
+  struct Binding {
+    uint8_t *base = nullptr;
+    size_t limit = 0, used = 0, backed = 0, page = 0;
+  };
+  Binding binding(uint32_t card) const { return binding_.empty() ? Binding{} : binding_.at(card); }
+
   // Device memory on one card; host memory in the context, which every card and the CPU read.
   void *alloc_device(uint32_t card, size_t bytes, size_t align = 256);
+  // One USM allocation even inside a binding. A remote kernel must see the whole buffer
+  // through the peer import of the allocation containing its pointer.
+  void *alloc_usm(uint32_t card, size_t bytes, size_t align = 256);
   void *alloc_host(size_t bytes, size_t align = 4096);
   // Device allocation with a CPU alias at cpu. Throws if export or mapping fails.
   // Touch pages after the first device copy. Before signalling, fence and read back through a
@@ -109,12 +150,21 @@ class Runtime {
   }
   // Frees every device allocation on the card; host memory stays (a sleep: ADR-0032).
   void free_card(uint32_t card);
+  size_t usm_bytes(uint32_t card, void *p) const {
+    const auto [owner, bytes] = allocs_.at(p);
+    if (owner != static_cast<int>(card)) throw std::logic_error("peer buffer is not local device USM");
+    return bytes;
+  }
+  size_t allocation_size(const void *p) const { return allocs_.at(const_cast<void *>(p)).second; }
   uint64_t device_bytes(uint32_t card) const { return device_bytes_.at(card); }
   uint64_t host_bytes() const { return host_bytes_; }
   // Whether cards a and b transfer device memory directly both ways: checks zeDeviceCanAccessPeer and
   // zeDeviceGetP2PProperties, verifies a kernel's 64-byte stores into the other card's memory each way before a
   // small copy each way on a regular list (constructing a local Library when lib is null). Sets *why on false.
   bool peer_access(uint32_t a, uint32_t b, Library *lib = nullptr, std::string *why = nullptr);
+  // Inventory hint only. Unlike peer_access this never submits work or grants permission to copy.
+  bool peer_candidate(uint32_t a, uint32_t b) const;
+  bool verified_peer(uint32_t card, ze_device_handle_t other) const;
 
   // Virtual memory (docs/measurements/LEVEL_ZERO.md, row 32): a reserved range of addresses whose blocks are mapped to device
   // memory and unmapped again, while the range stays where it is. vm_block is the granularity of both for large
@@ -122,23 +172,50 @@ class Runtime {
   // unmaps and frees the card's ranges and blocks too.
   uint64_t vm_block(uint32_t card);
   void *vm_reserve(uint32_t card, size_t bytes);
+  // Byte offset in a single reservation. Its base need not have the same alignment as a process address.
+  size_t vm_offset(void *p, size_t bytes) const {
+    auto it = ranges_.upper_bound(p);
+    if (it == ranges_.begin()) throw std::logic_error("unreserved virtual address");
+    --it;
+    const auto offset = reinterpret_cast<uintptr_t>(p) - reinterpret_cast<uintptr_t>(it->first);
+    const auto size = it->second.second;
+    if (offset > size || bytes > size - offset) throw std::logic_error("range exceeds device reservation");
+    return offset;
+  }
   ze_physical_mem_handle_t vm_create(uint32_t card, size_t bytes);
+  // Map a block at an unoccupied address. A rejected mapping leaves the prior bindings unchanged.
   void vm_map(void *va, size_t bytes, ze_physical_mem_handle_t block);
   void vm_unmap(void *va, size_t bytes);
+  struct Extent {
+    uint8_t *va;
+    uint32_t dev;
+    size_t bytes;
+    ze_physical_mem_handle_t handle;
+  };
+  std::vector<Extent> extents(void *va, size_t bytes) const;
+  void retire(const Extent &part);
+  void restore(Extent &part);
 
  private:
+  void record_usm(void *p, int card, size_t bytes);
   void unmap_cpu(void *p);
+  void *carve(uint32_t card, size_t bytes, size_t align);
+  Budget *budget_ = nullptr;
+  bool packing_ = false;
+  std::vector<Binding> binding_;
 
+  // The bidirectional kernel and copy probe succeeded for these pairs of local device indices.
+  std::atomic<uint64_t> verified_{0};
   bool borrowed_ = false;
   ze_driver_handle_t driver_ = nullptr;
   ze_context_handle_t ctx_ = nullptr;
   std::vector<Card> cards_;
   std::vector<uint64_t> device_bytes_;
   uint64_t host_bytes_ = 0;
-  std::map<void *, std::pair<int, size_t>> allocs_;  // card (-1: host), bytes
+  std::map<void *, std::pair<int, size_t>> allocs_;  // card (-1: host; -2-card: carved), bytes
   std::map<void *, std::pair<int, size_t>> ranges_;  // reserved: card, bytes
   std::map<ze_physical_mem_handle_t, std::pair<int, size_t>> blocks_;  // card, bytes
-  std::map<void *, size_t> mapped_;  // mapped address, bytes
+  std::map<void *, ze_physical_mem_handle_t> mapped_;  // virtual base -> backing block
   std::map<void *, std::pair<void *, size_t>> cpu_maps_;  // allocation: its CPU mapping, bytes
 };
 
@@ -176,6 +253,7 @@ class EventPool {
   uint32_t size() const { return (uint32_t)events_.size(); }
 
  private:
+  void release() noexcept;
   ze_event_pool_handle_t pool_ = nullptr;
   std::vector<ze_event_handle_t> events_;
 };
@@ -243,6 +321,13 @@ class List {
               std::initializer_list<ze_event_handle_t> wait = {});
   void copy(void *dst, const void *src, size_t bytes, ze_event_handle_t signal = nullptr,
             std::initializer_list<ze_event_handle_t> wait = {});
+  Runtime &runtime() const { return rt_; }
+  bool same_device(const List &other) const {
+    return rt_.cards()[card_].device == other.rt_.cards()[other.card_].device;
+  }
+  bool can_send(const List &other) const;
+  // Only on one physical device. Peer writes use a probed pair in a single context.
+  bool copy_from(List &source, void *dst, const void *src, size_t bytes);
   // rows copies of width bytes in one command: row r from src + r * src_pitch to dst + r * dst_pitch.
   void copy_rows(void *dst, size_t dst_pitch, const void *src, size_t src_pitch, size_t width, size_t rows);
   void fill(void *dst, const void *pattern, size_t pattern_size, size_t bytes);
@@ -271,6 +356,7 @@ class List {
 
  private:
   friend class Runtime;
+  void add_part(ze_event_handle_t wait);
   struct Part {
     ze_command_list_handle_t list = nullptr;
     ze_fence_handle_t fence = nullptr;

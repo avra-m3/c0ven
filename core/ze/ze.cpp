@@ -17,10 +17,12 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <type_traits>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
@@ -31,6 +33,27 @@ namespace engine::ze {
 // never finishes, so the destructors below make none: the process is to end, and the kernel takes back what the cards
 // hold.
 static std::atomic<bool> stuck{false};
+static thread_local Retirement *retirement = nullptr;
+
+Retirement::Retirement() noexcept : previous_(std::exchange(retirement, this)) {}
+Retirement::~Retirement() { retirement = previous_; }
+
+void Retirement::note(ze_result_t status, bool context) noexcept {
+  if (status == ZE_RESULT_SUCCESS && !context) return;
+  if (!retirement) return;
+  retirement->failed_ |= status != ZE_RESULT_SUCCESS;
+  retirement->closed_ |= context && status == ZE_RESULT_SUCCESS;
+}
+
+// Until ownership reaches a completed object, another driver call or a host allocation can fail.
+// The destructor of the object being constructed would not run in that case.
+template <class Handle, class Destroy>
+static auto pending(Handle handle, Destroy destroy) {
+  auto close = [destroy](Handle h) noexcept {
+    if (!stuck) Retirement::note(destroy(h));
+  };
+  return std::unique_ptr<std::remove_pointer_t<Handle>, decltype(close)>(handle, close);
+}
 
 static std::string hex_result(ze_result_t r) {
   char buf[32];
@@ -122,7 +145,7 @@ ze_result_t init() {
   return zeInit(0);
 }
 
-Runtime::Runtime(uint32_t min_cards, std::function<uint32_t(uint32_t)> select) {
+Runtime::Runtime(uint32_t min_cards, std::function<uint32_t(uint32_t)> select, const std::vector<std::string> &pci) {
   ZE_CHECK(init());
   uint32_t nd = 0;
   ZE_CHECK(zeDriverGet(&nd, nullptr));
@@ -195,6 +218,17 @@ Runtime::Runtime(uint32_t min_cards, std::function<uint32_t(uint32_t)> select) {
       break;
     }
   }
+  if (!pci.empty()) {
+    std::vector<Card> selected;
+    for (const auto &id : pci) {
+      auto matches = [&](const Card &card) { return card.pci == id; };
+      if (id.empty() || std::count_if(cards_.begin(), cards_.end(), matches) != 1 ||
+          std::any_of(selected.begin(), selected.end(), matches))
+        throw std::invalid_argument("unknown, ambiguous or duplicate GPU: " + id);
+      selected.push_back(*std::find_if(cards_.begin(), cards_.end(), matches));
+    }
+    cards_ = std::move(selected);
+  }
   if (select) {
     const auto count = select(ncards());
     if (count > ncards()) throw std::invalid_argument("selected more cards than available");
@@ -205,8 +239,8 @@ Runtime::Runtime(uint32_t min_cards, std::function<uint32_t(uint32_t)> select) {
   std::vector<ze_device_handle_t> devs;
   for (auto &c : cards_) devs.push_back(c.device);
   ze_context_desc_t cd = {ZE_STRUCTURE_TYPE_CONTEXT_DESC};
-  ZE_CHECK(zeContextCreateEx(driver_, &cd, (uint32_t)devs.size(), devs.data(), &ctx_));
   device_bytes_.assign(cards_.size(), 0);
+  ZE_CHECK(zeContextCreateEx(driver_, &cd, (uint32_t)devs.size(), devs.data(), &ctx_));
 }
 
 Runtime::Runtime(Runtime &parent, const uint32_t *devices, uint32_t count)
@@ -217,11 +251,12 @@ Runtime::Runtime(Runtime &parent, const uint32_t *devices, uint32_t count)
 Runtime::~Runtime() {
   if (stuck) return;
   for (auto &[p, m] : cpu_maps_) munmap(m.first, m.second);
-  for (auto &[va, bytes] : mapped_) zeVirtualMemUnmap(ctx_, va, bytes);
-  for (auto &[b, info] : blocks_) zePhysicalMemDestroy(ctx_, b);
-  for (auto &[va, info] : ranges_) zeVirtualMemFree(ctx_, va, info.second);
-  for (auto &[p, info] : allocs_) zeMemFree(ctx_, p);
-  if (ctx_ && !borrowed_) zeContextDestroy(ctx_);
+  for (auto &[va, handle] : mapped_) Retirement::note(zeVirtualMemUnmap(ctx_, va, blocks_.at(handle).second));
+  for (auto &[b, info] : blocks_) Retirement::note(zePhysicalMemDestroy(ctx_, b));
+  for (auto &[va, info] : ranges_) Retirement::note(zeVirtualMemFree(ctx_, va, info.second));
+  for (auto &[p, info] : allocs_)
+    if (info.first >= -1) Retirement::note(zeMemFree(ctx_, p));
+  if (ctx_ && !borrowed_) Retirement::note(zeContextDestroy(ctx_), true);
 }
 
 uint64_t Runtime::vm_block(uint32_t card) {
@@ -233,11 +268,13 @@ uint64_t Runtime::vm_block(uint32_t card) {
 void *Runtime::vm_reserve(uint32_t card, size_t bytes) {
   void *va = nullptr;
   ZE_CHECK(zeVirtualMemReserve(ctx_, nullptr, bytes, &va));
+  auto range = pending(va, [this, bytes](void *p) { return zeVirtualMemFree(ctx_, p, bytes); });
   ranges_[va] = {(int)card, bytes};
-  return va;
+  return range.release();
 }
 
 ze_physical_mem_handle_t Runtime::vm_create(uint32_t card, size_t bytes) {
+  if (budget_) budget_->device(*this, card, bytes);
   ze_physical_mem_desc_t d = {ZE_STRUCTURE_TYPE_PHYSICAL_MEM_DESC};
   d.size = bytes;
   ze_physical_mem_handle_t b = nullptr;
@@ -246,22 +283,36 @@ ze_physical_mem_handle_t Runtime::vm_create(uint32_t card, size_t bytes) {
     throw std::runtime_error("zePhysicalMemCreate of " + std::to_string(bytes) + " B on card " + std::to_string(card) +
                              " failed (" + std::to_string((unsigned)r) + "); " +
                              std::to_string(device_bytes_[card]) + " B allocated before it");
+  auto block = pending(b, [this](ze_physical_mem_handle_t h) { return zePhysicalMemDestroy(ctx_, h); });
   blocks_[b] = {(int)card, bytes};
   device_bytes_[card] += bytes;
-  return b;
+  return block.release();
 }
 
 void Runtime::vm_map(void *va, size_t bytes, ze_physical_mem_handle_t block) {
-  ZE_CHECK(zeVirtualMemMap(ctx_, va, bytes, block, 0, ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE));
-  mapped_[va] = bytes;
+  // Reserve the bookkeeping node before changing the live address space.
+  const auto [entry, added] = mapped_.try_emplace(va, block);
+  if (!added) [[unlikely]] throw std::logic_error("virtual address is already mapped");
+  const auto status = zeVirtualMemMap(ctx_, va, bytes, block, 0, ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE);
+  if (status != ZE_RESULT_SUCCESS) [[unlikely]] {
+    mapped_.erase(entry);
+    check(status, "zeVirtualMemMap");
+  }
 }
 
 void Runtime::vm_unmap(void *va, size_t bytes) {
-  ZE_CHECK(zeVirtualMemUnmap(ctx_, va, bytes));
+  const auto status = zeVirtualMemUnmap(ctx_, va, bytes);
+  if (status != ZE_RESULT_SUCCESS) [[unlikely]] check(status, "zeVirtualMemUnmap");
   mapped_.erase(va);
 }
 
 void *Runtime::alloc_device(uint32_t card, size_t bytes, size_t align) {
+  if (packing_ && bytes && align && align <= 65536) return carve(card, bytes, align);
+  return alloc_usm(card, bytes, align);
+}
+
+void *Runtime::alloc_usm(uint32_t card, size_t bytes, size_t align) {
+  if (budget_) budget_->device(*this, card, bytes);
   ze_device_mem_alloc_desc_t d = {ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC};
   ze_relaxed_allocation_limits_exp_desc_t relaxed = {ZE_STRUCTURE_TYPE_RELAXED_ALLOCATION_LIMITS_EXP_DESC};
   relaxed.flags = ZE_RELAXED_ALLOCATION_LIMITS_EXP_FLAG_MAX_SIZE;
@@ -272,8 +323,7 @@ void *Runtime::alloc_device(uint32_t card, size_t bytes, size_t align) {
     throw std::runtime_error("zeMemAllocDevice of " + std::to_string(bytes) + " B on card " + std::to_string(card) +
                              " failed (" + std::to_string((unsigned)r) + "); " +
                              std::to_string(device_bytes_[card]) + " B allocated before it");
-  allocs_[p] = {(int)card, bytes};
-  device_bytes_[card] += bytes;
+  record_usm(p, (int)card, bytes);
   return p;
 }
 
@@ -287,6 +337,7 @@ void *Runtime::alloc_device_mapped(uint32_t card, size_t bytes, uint8_t *&cpu, s
   ze_relaxed_allocation_limits_exp_desc_t relaxed = {ZE_STRUCTURE_TYPE_RELAXED_ALLOCATION_LIMITS_EXP_DESC};
   relaxed.flags = ZE_RELAXED_ALLOCATION_LIMITS_EXP_FLAG_MAX_SIZE;
   if (bytes > cards_.at(card).max_alloc) ex.pNext = &relaxed;
+  if (budget_) budget_->device(*this, card, bytes);
   ze_device_mem_alloc_desc_t d = {ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC};
   d.pNext = &ex;
   void *p = nullptr;
@@ -294,8 +345,7 @@ void *Runtime::alloc_device_mapped(uint32_t card, size_t bytes, uint8_t *&cpu, s
       r != ZE_RESULT_SUCCESS)
     throw fail("zeMemAllocDevice with a dma-buf export failed (" + std::to_string((unsigned)r) + "); " +
                std::to_string(device_bytes_[card]) + " B allocated before it");
-  allocs_[p] = {(int)card, bytes};
-  device_bytes_[card] += bytes;
+  record_usm(p, (int)card, bytes);
   ze_external_memory_export_fd_t fd = {ZE_STRUCTURE_TYPE_EXTERNAL_MEMORY_EXPORT_FD, nullptr,
                                        ZE_EXTERNAL_MEMORY_TYPE_FLAG_DMA_BUF, -1};
   ze_memory_allocation_properties_t props = {ZE_STRUCTURE_TYPE_MEMORY_ALLOCATION_PROPERTIES, &fd};
@@ -312,8 +362,14 @@ void *Runtime::alloc_device_mapped(uint32_t card, size_t bytes, uint8_t *&cpu, s
     free(p);
     throw fail(std::string("mmap of its dma-buf failed: ") + std::strerror(e));
   }
+  try {
+    cpu_maps_[p] = {m, bytes};
+  } catch (...) {
+    munmap(m, bytes);
+    free(p);
+    throw;
+  }
   cpu = static_cast<uint8_t *>(m);
-  cpu_maps_[p] = {m, bytes};
   return p;
 }
 
@@ -325,6 +381,7 @@ void Runtime::unmap_cpu(void *p) {
 }
 
 void *Runtime::alloc_host(size_t bytes, size_t align) {
+  if (budget_) budget_->pin(bytes);
   ze_host_mem_alloc_desc_t d = {ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC};
   void *p = nullptr;
   ze_result_t r = zeMemAllocHost(ctx_, &d, bytes ? bytes : 1, align, &p);
@@ -332,24 +389,48 @@ void *Runtime::alloc_host(size_t bytes, size_t align) {
     throw std::runtime_error("zeMemAllocHost of " + std::to_string(bytes) + " B failed (" +
                              std::to_string((unsigned)r) + "); " + std::to_string(host_bytes_) +
                              " B allocated before it");
-  allocs_[p] = {-1, bytes};
-  host_bytes_ += bytes;
+  record_usm(p, -1, bytes);
   return p;
+}
+
+void Runtime::record_usm(void *p, int card, size_t bytes) {
+  auto allocation = pending(p, [this](void *ptr) { return zeMemFree(ctx_, ptr); });
+  allocs_[p] = {card, bytes};
+  if (card < 0)
+    host_bytes_ += bytes;
+  else
+    device_bytes_[card] += bytes;
+  allocation.release();
 }
 
 void Runtime::free(void *p) {
   auto it = allocs_.find(p);
-  if (it == allocs_.end()) throw std::runtime_error("free of memory the runtime did not allocate");
+  if (it == allocs_.end()) {
+    Retirement::note(ZE_RESULT_ERROR_INVALID_ARGUMENT);
+    throw std::runtime_error("free of memory the runtime did not allocate");
+  }
+  if (it->second.first < -1) {
+    allocs_.erase(it);  // a view; the backing is released as a unit at sleep or close
+    return;
+  }
   unmap_cpu(p);
   if (it->second.first < 0)
     host_bytes_ -= it->second.second;
   else
     device_bytes_[it->second.first] -= it->second.second;
   allocs_.erase(it);
-  ZE_CHECK(zeMemFree(ctx_, p));
+  // Distinguish a failed release (which a destructor may catch) from an
+  // ordinary failed operation whose target was successfully discarded.
+  const auto status = zeMemFree(ctx_, p);
+  if (status != ZE_RESULT_SUCCESS) {
+    Retirement::note(status);
+    check(status, "zeMemFree");
+  }
 }
 
 void Runtime::free_card(uint32_t card) {
+  packing_ = false;
+  if (!binding_.empty()) binding_.at(card) = {};
   for (auto r = ranges_.begin(); r != ranges_.end();) {
     if (r->second.first != (int)card) {
       ++r;
@@ -357,7 +438,7 @@ void Runtime::free_card(uint32_t card) {
     }
     const auto hi = (uint8_t *)r->first + r->second.second;
     for (auto m = mapped_.lower_bound(r->first); m != mapped_.end() && (uint8_t *)m->first < hi;) {
-      ZE_CHECK(zeVirtualMemUnmap(ctx_, m->first, m->second));
+      ZE_CHECK(zeVirtualMemUnmap(ctx_, m->first, blocks_.at(m->second).second));
       m = mapped_.erase(m);
     }
     ZE_CHECK(zeVirtualMemFree(ctx_, r->first, r->second.second));
@@ -373,6 +454,10 @@ void Runtime::free_card(uint32_t card) {
     b = blocks_.erase(b);
   }
   for (auto it = allocs_.begin(); it != allocs_.end();) {
+    if (it->second.first == -2 - (int)card) {
+      it = allocs_.erase(it);
+      continue;
+    }
     if (it->second.first != (int)card) {
       ++it;
       continue;
@@ -395,15 +480,15 @@ Module::Module(Runtime &rt, uint32_t card, const std::string &path, const std::s
   if (spirv_options) md.pBuildFlags = spirv_options->c_str();
   ze_module_build_log_handle_t log = nullptr;
   ze_result_t r = zeModuleCreate(rt.context(), rt.cards().at(card).device, &md, &mod_, &log);
+  auto build_log = pending(log, zeModuleBuildLogDestroy);
   if (r != ZE_RESULT_SUCCESS) {
+    if (!log) check(r, "zeModuleCreate");
     size_t n = 0;
     zeModuleBuildLogGetString(log, &n, nullptr);
     std::string s(n, '\0');
     zeModuleBuildLogGetString(log, &n, s.data());
-    zeModuleBuildLogDestroy(log);
     throw std::runtime_error("zeModuleCreate(" + path + ") failed: " + s);
   }
-  if (log) zeModuleBuildLogDestroy(log);
 }
 
 std::map<std::string, std::string> parse_families_manifest(const std::string &text) {
@@ -521,8 +606,8 @@ ze_kernel_handle_t Library::get(uint32_t card, const std::string &module, const 
 
 Module::~Module() {
   if (stuck) return;
-  for (auto &[n, k] : kernels_) zeKernelDestroy(k);
-  if (mod_) zeModuleDestroy(mod_);
+  for (auto &[n, k] : kernels_) Retirement::note(zeKernelDestroy(k));
+  if (mod_) Retirement::note(zeModuleDestroy(mod_));
 }
 
 ze_kernel_handle_t Module::kernel(const std::string &name) {
@@ -533,8 +618,9 @@ ze_kernel_handle_t Module::kernel(const std::string &name) {
   ze_kernel_handle_t k = nullptr;
   ze_result_t r = zeKernelCreate(mod_, &kd, &k);
   if (r != ZE_RESULT_SUCCESS) throw std::runtime_error("zeKernelCreate(" + name + ") failed");
+  auto kernel = pending(k, zeKernelDestroy);
   kernels_[name] = k;
-  return k;
+  return kernel.release();
 }
 
 EventPool::EventPool(Runtime &rt, uint32_t count, bool timestamps) {
@@ -543,21 +629,30 @@ EventPool::EventPool(Runtime &rt, uint32_t count, bool timestamps) {
   pd.count = count;
   std::vector<ze_device_handle_t> devs;
   for (auto &c : rt.cards()) devs.push_back(c.device);
+  events_.reserve(count);
   ZE_CHECK(zeEventPoolCreate(rt.context(), &pd, (uint32_t)devs.size(), devs.data(), &pool_));
-  events_.resize(count);
-  for (uint32_t i = 0; i < count; i++) {
-    ze_event_desc_t ed = {ZE_STRUCTURE_TYPE_EVENT_DESC};
-    ed.index = i;
-    ed.signal = ZE_EVENT_SCOPE_FLAG_HOST;
-    ed.wait = ZE_EVENT_SCOPE_FLAG_HOST;
-    ZE_CHECK(zeEventCreate(pool_, &ed, &events_[i]));
+  try {
+    for (uint32_t i = 0; i < count; i++) {
+      ze_event_desc_t ed = {ZE_STRUCTURE_TYPE_EVENT_DESC};
+      ed.index = i;
+      ed.signal = ZE_EVENT_SCOPE_FLAG_HOST;
+      ed.wait = ZE_EVENT_SCOPE_FLAG_HOST;
+      ze_event_handle_t event = nullptr;
+      ZE_CHECK(zeEventCreate(pool_, &ed, &event));
+      events_.push_back(event);
+    }
+  } catch (...) {
+    release();
+    throw;
   }
 }
 
-EventPool::~EventPool() {
+EventPool::~EventPool() { release(); }
+
+void EventPool::release() noexcept {
   if (stuck) return;
-  for (auto e : events_) zeEventDestroy(e);
-  if (pool_) zeEventPoolDestroy(pool_);
+  for (auto e : events_) Retirement::note(zeEventDestroy(e));
+  if (pool_) Retirement::note(zeEventPoolDestroy(pool_));
 }
 
 Queue::Queue(Runtime &rt, uint32_t card, bool copy_engine, bool in_order)
@@ -572,7 +667,7 @@ Queue::Queue(Runtime &rt, uint32_t card, bool copy_engine, bool in_order)
 }
 
 Queue::~Queue() {
-  if (!stuck && queue_) zeCommandQueueDestroy(queue_);
+  if (!stuck && queue_) Retirement::note(zeCommandQueueDestroy(queue_));
 }
 
 List::List(Runtime &rt, uint32_t card, Kind kind, bool copy_engine, bool in_order)
@@ -587,13 +682,9 @@ List::List(Runtime &rt, uint32_t card, Kind kind, bool copy_engine, bool in_orde
     ZE_CHECK(zeCommandListCreateImmediate(rt.context(), c.device, &qd, &list_));
   } else {
     ZE_CHECK(zeCommandQueueCreate(rt.context(), c.device, &qd, &queue_));
-    ze_command_list_desc_t ld = {ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC};
-    ld.commandQueueGroupOrdinal = ordinal_;
-    ld.flags = in_order ? ZE_COMMAND_LIST_FLAG_IN_ORDER : 0;
-    ZE_CHECK(zeCommandListCreate(rt.context(), c.device, &ld, &list_));
-    ze_fence_desc_t fd = {ZE_STRUCTURE_TYPE_FENCE_DESC};
-    ZE_CHECK(zeFenceCreate(queue_, &fd, &fence_));
-    parts_.push_back({list_, fence_, false});
+    auto queue = pending(queue_, zeCommandQueueDestroy);
+    add_part(nullptr);
+    queue.release();
   }
 }
 
@@ -605,14 +696,24 @@ List::List(Runtime &rt, Queue &queue)
       in_order_(queue.in_order()),
       owns_queue_(false),
       queue_(queue.handle()) {
-  const Card &c = rt.cards().at(card_);
+  add_part(nullptr);
+}
+
+void List::add_part(ze_event_handle_t wait) {
   ze_command_list_desc_t ld = {ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC};
   ld.commandQueueGroupOrdinal = ordinal_;
   ld.flags = in_order_ ? ZE_COMMAND_LIST_FLAG_IN_ORDER : 0;
-  ZE_CHECK(zeCommandListCreate(rt.context(), c.device, &ld, &list_));
+  ze_command_list_handle_t list = nullptr;
+  ZE_CHECK(zeCommandListCreate(rt_.context(), rt_.cards().at(card_).device, &ld, &list));
+  auto new_list = pending(list, zeCommandListDestroy);
+  if (wait) ZE_CHECK(zeCommandListAppendBarrier(list, nullptr, 1, &wait));
   ze_fence_desc_t fd = {ZE_STRUCTURE_TYPE_FENCE_DESC};
-  ZE_CHECK(zeFenceCreate(queue_, &fd, &fence_));
-  parts_.push_back({list_, fence_, false});
+  ze_fence_handle_t fence = nullptr;
+  ZE_CHECK(zeFenceCreate(queue_, &fd, &fence));
+  auto new_fence = pending(fence, zeFenceDestroy);
+  parts_.push_back({list, fence, false});
+  list_ = new_list.release();
+  fence_ = new_fence.release();
 }
 
 #if defined(ENGINE_CHECK_LISTS) || !defined(NDEBUG)
@@ -637,16 +738,16 @@ List::OneUser::~OneUser() {
 List::~List() {
   if (stuck) return;
   if (kind_ == immediate) {
-    if (list_) zeCommandListDestroy(list_);
+    if (list_) Retirement::note(zeCommandListDestroy(list_));
   } else {
     for (Part &p : parts_) {
-      if (p.fence) zeFenceDestroy(p.fence);
-      if (p.list) zeCommandListDestroy(p.list);
+      if (p.fence) Retirement::note(zeFenceDestroy(p.fence));
+      if (p.list) Retirement::note(zeCommandListDestroy(p.list));
     }
-    for (ze_event_handle_t e : split_events_) zeEventDestroy(e);
-    for (ze_event_pool_handle_t pool : split_pools_) zeEventPoolDestroy(pool);
+    for (ze_event_handle_t e : split_events_) Retirement::note(zeEventDestroy(e));
+    for (ze_event_pool_handle_t pool : split_pools_) Retirement::note(zeEventPoolDestroy(pool));
   }
-  if (owns_queue_ && queue_) zeCommandQueueDestroy(queue_);
+  if (owns_queue_ && queue_) Retirement::note(zeCommandQueueDestroy(queue_));
 }
 
 static thread_local ListProfile *profile = nullptr;
@@ -723,6 +824,24 @@ void List::copy(void *dst, const void *src, size_t bytes, ze_event_handle_t sign
   if (!in_order_) barrier();
 }
 
+bool List::can_send(const List &other) const {
+  return rt_.context() == other.rt_.context() &&
+         rt_.verified_peer(card_, other.rt_.cards()[other.card_].device);
+}
+
+bool List::copy_from(List &source, void *dst, const void *src, size_t bytes) {
+  if (!same_device(source)) return false;
+  {
+    ONE_USER;
+    auto status = zeCommandListAppendMemoryCopyFromContext(list_, dst, source.rt_.context(), src, bytes, nullptr,
+                                                           0, nullptr);
+    if (status == ZE_RESULT_ERROR_UNSUPPORTED_FEATURE || status == ZE_RESULT_ERROR_INVALID_ARGUMENT) return false;
+    ZE_CHECK(status);
+  }
+  synchronize();
+  return true;
+}
+
 void List::copy_rows(void *dst, size_t dst_pitch, const void *src, size_t src_pitch, size_t width, size_t rows) {
   ONE_USER;
   const ze_copy_region_t region = {0, 0, 0, (uint32_t)width, (uint32_t)rows, 1};
@@ -776,7 +895,9 @@ void List::split() {
     ze_event_pool_handle_t pool = nullptr;
     ze_device_handle_t dev = rt_.cards().at(card_).device;
     ZE_CHECK(zeEventPoolCreate(rt_.context(), &pd, 1, &dev, &pool));
+    auto new_pool = pending(pool, zeEventPoolDestroy);
     split_pools_.push_back(pool);
+    new_pool.release();
   }
   ze_event_desc_t ed = {ZE_STRUCTURE_TYPE_EVENT_DESC};
   ed.index = idx;
@@ -784,17 +905,12 @@ void List::split() {
   ed.wait = ZE_EVENT_SCOPE_FLAG_HOST;
   ze_event_handle_t ev = nullptr;
   ZE_CHECK(zeEventCreate(split_pools_.back(), &ed, &ev));
+  auto event = pending(ev, zeEventDestroy);
   split_events_.push_back(ev);
+  event.release();
   ZE_CHECK(zeCommandListAppendBarrier(list_, ev, 0, nullptr));
   ZE_CHECK(zeCommandListClose(list_));
-  ze_command_list_desc_t ld = {ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC};
-  ld.commandQueueGroupOrdinal = ordinal_;
-  ld.flags = in_order_ ? ZE_COMMAND_LIST_FLAG_IN_ORDER : 0;
-  ZE_CHECK(zeCommandListCreate(rt_.context(), rt_.cards().at(card_).device, &ld, &list_));
-  ZE_CHECK(zeCommandListAppendBarrier(list_, nullptr, 1, &ev));
-  ze_fence_desc_t fd = {ZE_STRUCTURE_TYPE_FENCE_DESC};
-  ZE_CHECK(zeFenceCreate(queue_, &fd, &fence_));
-  parts_.push_back({list_, fence_, false});
+  add_part(ev);
   together_ = false;
 }
 
@@ -819,6 +935,25 @@ void List::execute_part(uint32_t part) {
   ZE_CHECK(zeCommandQueueExecuteCommandLists(queue_, 1, &p.list, p.fence));
   p.submitted = true;
   if (part == 0) submitted_ = true;
+}
+
+bool Runtime::peer_candidate(uint32_t a, uint32_t b) const {
+  if (a == b) return false;
+  auto advertised = [](auto x, auto y) {
+    ze_bool_t can = false;
+    ze_device_p2p_properties_t p = {ZE_STRUCTURE_TYPE_DEVICE_P2P_PROPERTIES};
+    return zeDeviceCanAccessPeer(x, y, &can) == ZE_RESULT_SUCCESS && can &&
+           zeDeviceGetP2PProperties(x, y, &p) == ZE_RESULT_SUCCESS && (p.flags & ZE_DEVICE_P2P_PROPERTY_FLAG_ACCESS);
+  };
+  const auto x = cards_.at(a).device, y = cards_.at(b).device;
+  return advertised(x, y) && advertised(y, x);
+}
+
+bool Runtime::verified_peer(uint32_t card, ze_device_handle_t other) const {
+  const auto mask = verified_.load(std::memory_order_relaxed);
+  for (uint32_t i = 0; card < 8 && i < ncards() && i < 8; ++i)
+    if (cards_[i].device == other) return (mask >> (8 * card + i)) & 1;
+  return false;
 }
 
 bool Runtime::peer_access(uint32_t a, uint32_t b, Library *lib, std::string *why) {
@@ -862,8 +997,8 @@ bool Runtime::peer_access(uint32_t a, uint32_t b, Library *lib, std::string *why
   } guard{this};
   auto *hsrc = static_cast<uint8_t *>(guard.p[0] = alloc_host(kBytes));
   auto *hdst = static_cast<uint8_t *>(guard.p[1] = alloc_host(kBytes));
-  void *pa = guard.p[2] = alloc_device(a, kBytes);
-  void *pb = guard.p[3] = alloc_device(b, kBytes);
+  void *pa = guard.p[2] = alloc_usm(a, kBytes);
+  void *pb = guard.p[3] = alloc_usm(b, kBytes);
   for (size_t i = 0; i < kBytes; i++) hsrc[i] = static_cast<uint8_t>(i * 131u + 0x5au);
   const uint8_t sentinel = 0x33;
   auto run_list = [&](List &peer, const std::string &tag) -> bool {
@@ -927,6 +1062,8 @@ bool Runtime::peer_access(uint32_t a, uint32_t b, Library *lib, std::string *why
   const bool ok = kernel_write(0) && kernel_write(1) && peer_copy(0) && peer_copy(1);
   // Both verdicts let load continue. Propagate device loss before either can be cached.
   for (void *&p : guard.p) free(std::exchange(p, nullptr));
+  if (ok && a < 8 && b < 8)
+    verified_.fetch_or((1ull << (8 * a + b)) | (1ull << (8 * b + a)), std::memory_order_relaxed);
   return ok;
 }
 
@@ -1002,6 +1139,64 @@ void List::reset_list() {
     submitted_ = false;
     together_ = false;
   }
+}
+
+void Runtime::begin_binding() {
+  binding_.resize(ncards());
+  packing_ = true;
+}
+
+void *Runtime::carve(uint32_t card, size_t bytes, size_t align) {
+  auto &b = binding_.at(card);
+  if (!b.base) {
+    b.page = vm_block(card);
+    if (!b.page) throw std::runtime_error("no device page size");
+    b.limit = cards_[card].memory / b.page * b.page;
+    b.base = static_cast<uint8_t *>(vm_reserve(card, b.limit));
+  }
+  const size_t offset = (b.used + align - 1) / align * align;
+  if (offset >= b.limit || bytes > b.limit - offset)
+    throw std::runtime_error("binding exceeds device address space on " + cards_[card].pci);
+  const size_t end = offset + bytes;
+  if (end > b.backed) {
+    const size_t n = (end - b.backed + b.page - 1) / b.page * b.page;
+    vm_map(b.base + b.backed, n, vm_create(card, n));
+    b.backed += n;
+  }
+  b.used = end;
+  auto *p = b.base + offset;
+  allocs_[p] = {-2 - int(card), bytes};
+  return p;
+}
+
+std::vector<Runtime::Extent> Runtime::extents(void *va, size_t bytes) const {
+  std::vector<Extent> out;
+  auto *pos = static_cast<uint8_t *>(va);
+  while (bytes) {
+    const auto handle = mapped_.at(pos);
+    const auto [dev, n] = blocks_.at(handle);
+    if (!n || n > bytes) throw std::logic_error("partial physical block");
+    out.push_back({pos, uint32_t(dev), n, handle});
+    pos += n;
+    bytes -= n;
+  }
+  return out;
+}
+
+void Runtime::retire(const Extent &part) {
+  if (part.va) vm_unmap(part.va, part.bytes);
+  const auto status = zePhysicalMemDestroy(ctx_, part.handle);
+  if (status != ZE_RESULT_SUCCESS) {
+    if (part.va) vm_map(part.va, part.bytes, part.handle);
+    ZE_CHECK(status);
+  }
+  blocks_.erase(part.handle);
+  device_bytes_.at(part.dev) -= part.bytes;
+}
+
+void Runtime::restore(Extent &part) {
+  part.handle = vm_create(part.dev, part.bytes);
+  if (part.va) vm_map(part.va, part.bytes, part.handle);
 }
 
 }  // namespace engine::ze

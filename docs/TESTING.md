@@ -43,12 +43,30 @@ The tests that exist ([DEVELOPING.md](DEVELOPING.md#tests) describes each):
 
 | Level | Tests | Missing |
 | --- | --- | --- |
-| 1 | `tests/host/`, `gguf_test`, `direct_test`, `mrope_test`, `yarn_test`, `experts_test`, `quant_test`, `cpu_experts_test`, `row_cache_test`, `step_fits_test`, `nemochonk_test`, `nemochonk_head_test` | ring buffers, the free list |
+| 1 | `tests/host/`, `gguf_test`, `direct_test`, `mrope_test`, `yarn_test`, `experts_test`, `quant_test`, `cpu_experts_test`, `row_cache_test`, `step_fits_test`, `nemochonk_test`, `nemochonk_head_test`, `engine_thread_test`, `reshard_test`, `drain_test` | ring buffers, the free list |
 | 2 | `ze_smoke_test`, `topk_test`, `gemm_test`'s DPAS layout check | some builtins |
 | 3 | `matvec_test`, `moe_test`, `step_rows_test`, `gemm_test`, `qgemm_test`, `swiglu_limit_test`, `attn_test`, `kv16_test`, `vision_test`, `pixtral_gpu_test`, `nemochonk_kernels_test` | |
 | 4 | `encoder_test` | a text layer |
 | 5 | `kl_test`, `api_test`, the tokenizer check in `tests/end_to_end/`, [Nano checks](#nano-checks) | free-running |
 | 6 | `batch_test`, `pack_test`, `hugetlb_kv_ckpt_test`, `qwen4exp_hugetlb_kv_ckpt_test`, `api_test`'s drafting and swap cases | two runs, worker counts |
+
+### Live placement
+
+`tests/host/test_reshard.py` exercises the control protocol and page references without a device.
+`drain_test` checks the transfer paths with two device orders and overwrites retired buffers
+to test recovery under RAM and device memory pressure.
+For a native round trip, set `ENGINE_RESHARD_MODEL` to a supported model path and `ENGINE_GPUS` to
+two PCI addresses. Run `pytest tests/end_to_end/test_live_placement.py` with both cards reserved.
+The model must fit on either card alone, with host spill and enough free huge pages for the arena.
+The test takes each card out and puts it back with two slots and three requests. It checks the final
+event counts and the process lifetime. To exercise different budgets, set
+[`ENGINE_GPU_LIMITS`](OPTIONS.md). Set `ENGINE_NO_P2P=1` to exercise host staging between cards.
+
+Set `ENGINE_RESHARD_MIXED_MODEL` to run the capacity test in the same file. Choose two unequal
+budgets that leave experts in RAM with equal cuts and let the larger rank hold more with unequal
+cuts. Both configurations must fit without disk spill. The test compares useful expert bytes at
+load, checks the corresponding drop in RAM, reverses the pair twice and decodes in each order.
+It does not require the model to fit on a single card.
 
 ### Nano checks
 

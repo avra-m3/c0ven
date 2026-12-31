@@ -34,6 +34,24 @@ def test_both_loaders_accept_unpacked_projections(name: str):
     assert split_of(tensor) is flash_next_split(tensor) is SplitKind.ROWS
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        "blk.-1.ssm_a",
+        "blk.0.ffn_up_exps.weight.extra",
+        "blk.1.output.weight",
+        "blk..ssm_out.weight",
+        "blk.0x2.indexer.k_proj.weight",
+        "other.2.ple_norm_key.weight",
+        "attn_k.weight",
+    ],
+)
+def test_unknown_tensor_is_not_placed_by_suffix_alone(name: str):
+    for split in (split_of, flash_next_split):
+        with pytest.raises(KeyError, match="no split rule"):
+            split(name)
+
+
 def write_nextn_file(path: Path, total: int, nextn: int) -> None:
     writer = gguf.GGUFWriter(path, "qwen4exp")
     writer.add_embedding_length(2048)

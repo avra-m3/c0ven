@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 
 import pytest
@@ -21,6 +22,99 @@ async def run(client: EngineClient, prompt: tuple[int, ...], max_new: int) -> li
 
 def tokens(events: list[protocol.Event]) -> list[int]:
     return [t for e in events if isinstance(e, protocol.Tokens) for t in e.ids]
+
+
+# The target cannot be sized until another request has arrived, decoded and been cancelled.
+WAIT_FOR_CANCEL = """
+import sys, threading
+import protocol
+from engine import process
+done = threading.Event()
+cancel = process.Scheduler.cancel
+def stop(self, rid):
+    result = cancel(self, rid)
+    done.set()
+    return result
+class Held(process.placement.Controller):
+    def prepare(self, request):
+        if not done.wait(8):
+            return protocol.Placement("failed", {"error": "planning blocked a new request or its STOP"})
+        return super().prepare(request)
+
+process.Scheduler.cancel = stop
+process.placement.Controller = Held
+sys.exit(process.main())
+"""
+
+
+def test_requests_and_cancellation_pass_a_pending_plan(monkeypatch: pytest.MonkeyPatch):
+    a, b = "0000:01:00.0", "0000:02:00.0"
+    monkeypatch.setenv("ENGINE_GPUS", f"{a},{b}")
+
+    async def main() -> None:
+        client = EngineClient([sys.executable, "-c", WAIT_FOR_CANCEL, *ARGV[3:], "--realtime"])
+        await client.start()
+        replies: list[protocol.Placement] = []
+        pending = asyncio.create_task(client.reshard(protocol.Reshard((b,)), replies.append))
+        try:
+            await asyncio.sleep(0)  # RESHARD precedes GEN in the pipe.
+            stream = client.generate((1, 2, 3), 3000, SETTINGS)
+            async for event in stream:
+                if isinstance(event, protocol.Tokens):
+                    break
+            await stream.aclose()
+            await asyncio.wait_for(pending, 15)
+            assert [r.phase for r in replies] == ["draining", "committed"], replies
+            assert tokens(await run(client, (1, 2, 3), 4))
+            assert client.state.starts == 1
+        finally:
+            await client.close()
+
+    asyncio.run(main())
+
+
+def test_interleaved_request_and_control_replies():
+    # Hold all replies until the request, stats and change have reached the same child.
+    child = """
+import sys
+print("READY 4096 2", flush=True)
+lines = [sys.stdin.readline().split() for _ in range(3)]
+rid = next(line[1] for line in lines if line[0] == "GEN")
+print(f"PP {rid} 2 3 0.125")
+print('PLACEMENT draining {}')
+print(f"T {rid} 7,8")
+print("STATS count=1")
+print(f"ERR {rid} request failed")
+print('PLACEMENT failed {"error":"cannot fit"}', flush=True)
+assert sys.stdin.readline().strip() == "QUIT"
+"""
+
+    async def main() -> None:
+        client = EngineClient([sys.executable, "-c", child])
+        await client.start()
+        replies: list[protocol.Placement] = []
+        try:
+            async with asyncio.timeout(10):
+                events, stats, _ = await asyncio.gather(
+                    run(client, (1, 2, 3), 8),
+                    client.stats(),
+                    client.reshard(protocol.Reshard(("0000:01:00.0",)), replies.append),
+                )
+            assert events == [
+                protocol.Progress(1, 2, 3, 0.125),
+                protocol.Tokens(1, (7, 8)),
+                protocol.Error(1, "request failed"),
+            ]
+            assert replies == [
+                protocol.Placement("draining", {}),
+                protocol.Placement("failed", {"error": "cannot fit"}),
+            ]
+            assert stats == {"count": "1"}
+            assert client.alive
+        finally:
+            await client.close()
+
+    asyncio.run(main())
 
 
 def test_generate_two_at_once():
@@ -180,6 +274,53 @@ def test_a_sleep_cancels_what_runs_past_the_drain():
         assert isinstance(done, protocol.Done)
         assert done.finish is protocol.Finish.CANCEL
         await client.close()
+
+    asyncio.run(main())
+
+
+def test_replacement_child_keeps_the_last_committed_devices_and_caps(monkeypatch: pytest.MonkeyPatch):
+    a, b = "0000:01:00.0", "0000:02:00.0"
+    gib = 1 << 30
+    monkeypatch.setenv("ENGINE_GPUS", f"{a},{b}")
+    monkeypatch.setenv("ENGINE_GROUPS", "1,1")
+    monkeypatch.setenv("ENGINE_GPU_LIMITS", f"{b}=21")
+
+    async def main() -> None:
+        client = EngineClient([*ARGV, "--no-draft", "--no-vision"], mode=SleepMode.EXIT)
+
+        def active() -> list[tuple[str, int]]:
+            return [(r["pci"], r["limit"]) for r in json.loads(client.info["placement"])]
+
+        async def change(target: protocol.Reshard) -> str:
+            reports: list[protocol.Placement] = []
+            await client.reshard(target, reports.append)
+            return reports[-1].phase
+
+        try:
+            await client.start()
+            assert len(active()) == 2
+            cap = 16 * gib + 123
+            assert await change(protocol.Reshard((b,), (cap,))) == "committed"
+            assert await change(protocol.Reshard((a,), (1,))) == "failed"
+            await client.sleep(0)
+            with monkeypatch.context() as missing:
+                missing.delenv("ENGINE_GPUS")  # No PCI inventory for the mock child.
+                with pytest.raises(EngineUnavailable, match="PCI inventory"):
+                    await client.wake()
+                assert client.asleep
+            await client.wake()
+            assert client.state.starts == 2
+            assert active() == [(b, cap)]
+            # The requested limit was temporary. The startup ceiling and group count are unchanged.
+            assert await change(protocol.Reshard((b,))) == "committed"
+            assert active() == [(b, 21 * gib)]
+            await client.close()
+            assert tokens(await run(client, (1, 2, 3), 4))
+            assert active() == [(b, 21 * gib)]
+            assert await change(protocol.Reshard((b, a))) == "committed"
+            assert [pci for pci, _ in active()] == [b, a]
+        finally:
+            await client.close()
 
     asyncio.run(main())
 

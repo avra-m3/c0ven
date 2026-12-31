@@ -38,7 +38,7 @@ struct Misses::Pending {
   MissStats run(const Misses &service, const uint16_t *input, float *output) {
     auto &cpu = service.cpu_;
     std::vector<float> x, halves;
-    std::vector<CpuExperts::Job> jobs;
+    std::vector<CpuExperts::Job> jobs, second_jobs;
     std::vector<size_t> scatter, half_scatter;
     std::vector<uint32_t> token(rows, UINT32_MAX);
     auto compute = [&](std::span<const uint32_t> ids, std::span<const DiskBacking::Lease> leases) {
@@ -46,13 +46,14 @@ struct Misses::Pending {
       const bool split = service.split_host_ && leases.empty();
       x.clear();
       jobs.clear();
+      second_jobs.clear();
       scatter.clear();
       half_scatter.clear();
       for (size_t i = 0; i < ids.size(); ++i) {
         const auto id = ids[i];
-        const auto first = split ? layer[id].cpu_weights_half(0)
+        const auto first = split ? layer[id].cpu_weights_half(0, service.parts_)
                                  : layer[id].cpu_weights(leases.empty() ? nullptr : &leases[i]);
-        const auto second = split ? layer[id].cpu_weights_half(1) : ExpertWeights{};
+        const auto second = split ? layer[id].cpu_weights_half(1, service.parts_) : ExpertWeights{};
         for (const auto &job : by_id[id]) {
           // Quantize a row once per batch, even when several of its ranks missed.
           auto &t = token[job.row];
@@ -66,9 +67,9 @@ struct Misses::Pending {
           jobs.push_back({first, t, 1});
           if (split) {
             const size_t base = 2 * scatter.size();
-            jobs.push_back({second, t, 1});
+            (service.other_ ? second_jobs : jobs).push_back({second, t, 1});
             half_scatter.push_back(base);
-            half_scatter.push_back(base + 1);
+            if (!service.other_) half_scatter.push_back(base + 1);
           }
           scatter.push_back(size_t(job.row) * ranks + job.rank);
         }
@@ -77,6 +78,9 @@ struct Misses::Pending {
         halves.resize(2 * scatter.size() * width);
         cpu.compute_many(service.half_, jobs, uint32_t(x.size() / width), x.data(), width, halves.data(), width,
                          half_scatter);
+        if (service.other_)
+          cpu.compute_many(*service.other_, second_jobs, uint32_t(x.size() / width), x.data(), width,
+                           halves.data() + width, width, half_scatter, /*reuse_x=*/true);
         for (size_t i = 0; i < scatter.size(); ++i) {
           const float *a = halves.data() + (2 * i) * width;
           const float *b = a + width;
@@ -106,10 +110,13 @@ struct Misses::Pending {
   }
 };
 
-Misses::Misses(CpuExperts &cpu, DiskBacking &backing, bool split_host)
-    : cpu_(cpu), backing_(backing),
+Misses::Misses(CpuExperts &cpu, DiskBacking &backing, bool split_host, uint32_t cut)
+    : cpu_(cpu), backing_(backing), parts_(split_host, cut),
       whole_(ExpertProduct::relu2(width, Experts::hidden, ExpertOutput::rank_scatter)),
-      half_(ExpertProduct::relu2(width, Experts::hidden / 2, ExpertOutput::rank_scatter)), split_host_(split_host) {}
+      half_(ExpertProduct::relu2(width, parts_.width(0), ExpertOutput::rank_scatter)), split_host_(split_host) {
+  if (split_host && parts_.width(0) != parts_.width(1))
+    other_ = std::make_unique<CpuProduct>(ExpertProduct::relu2(width, parts_.width(1), ExpertOutput::rank_scatter));
+}
 Misses::~Misses() = default;
 
 void Misses::submit(std::span<const ResidentExpert> layer, std::span<const MissJob> jobs, uint32_t rows) {

@@ -21,7 +21,7 @@ from engine.memory_plan import (
 from engine.models.nemochonk.draft import DflashMemory
 from engine.models.nemochonk.split import bytes_per_card
 from engine.models.nemochonk.tensors import TensorTable, bank_layout
-from engine.models.shared.groups import page_classes_of, plan_groups
+from engine.models.shared.groups import page_classes_of, plan_groups, rank_widths
 
 MAX_CONTEXT = 1_048_576
 """Longest context supported by the text engine, in tokens."""
@@ -117,8 +117,22 @@ def _expert_sizes(table: TensorTable, layers: set[int]) -> tuple[int, int]:
     return payloads.pop(), max(padded for _, padded in sizes.values())
 
 
+def compact_sizes(table: TensorTable) -> tuple[TensorTable, tuple[int, int]]:
+    """Keep dense dimensions and two byte counts in place of the target expert descriptors."""
+    sizes = _expert_sizes(table, set(bank_layout(table).legacy_layers()))
+    return replace(table, tensors=tuple(t for t in table.tensors if not t.role.startswith("text.mxfp4."))), sizes
+
+
 def model_memory(
-    table: TensorTable, cards: int, *, dflash: DflashMemory | None = None, card_vram: tuple[int, ...] = ()
+    table: TensorTable,
+    cards: int,
+    *,
+    dflash: DflashMemory | None = None,
+    card_vram: tuple[int, ...] = (),
+    expert_sizes: tuple[int, int] | None = None,
+    devices: tuple[tuple[int, ...], ...] = (),
+    equal: bool = False,
+    ff_cuts: tuple[int, ...] = (),
 ) -> ModelMemory:
     """Return per-rank bytes for a checked Nano table on 1..8 cards.
 
@@ -131,7 +145,7 @@ def model_memory(
     mtp = any(t.loaded and t.name.startswith("mtp_") for t in table.tensors)
     banks = bank_layout(table, mtp=mtp)
     layers = set(banks.legacy_layers())
-    expert_bytes, aligned = _expert_sizes(table, layers)
+    expert_bytes, aligned = expert_sizes or _expert_sizes(table, layers)
     routes = p["moe"]["num_experts_per_tok"]
     context = min(MAX_CONTEXT, p["max_position_embeddings"]) // PAGE_CELLS * PAGE_CELLS
     if not context:
@@ -151,7 +165,7 @@ def model_memory(
 
     def sizes(draft: bool) -> ModelMemory:
         head = p["vocab_size"] * dim * 2 + (2 * GIB if draft else 0)
-        groups = plan_groups(cards, card_vram, len(layers), head)
+        groups = plan_groups(cards, card_vram, len(layers), head, devices=devices)
         weights, drafter, working = [0] * cards, [0] * cards, [0] * cards
         states, kv, keys = [0] * cards, [0] * cards, [0] * cards
         slots: list[int] = []
@@ -189,6 +203,36 @@ def model_memory(
                 keys[d] = attention * p["dsa"]["head_dim"] * 2 // w
         cells = tuple(k + i for k, i in zip(kv, keys, strict=True))
         packets = sum(g.l1 - g.l0 for g in groups if g.w == 2)
+        ranks = rank_widths(
+            groups,
+            () if equal else card_vram,
+            [weights[g.devs[0]] + drafter[g.devs[0]] + working[g.devs[0]] for g in groups],
+            banks.target[0].hidden,
+            [128] * len(groups),
+            min_hidden=768,
+            ff_cuts=ff_cuts,
+        )
+        if ranks:
+            # NextN uses the same local MXFP4 width as the target. Activations in the
+            # shared expert scratch have at most 512 prompt rows, one entry per route.
+            for group in groups:
+                hidden = banks.target[group.l0].hidden
+                for d in group.devs:
+                    if not ranks[d].ff:
+                        continue
+                    delta = ranks[d].ff - hidden // 2
+                    working[d] += max(0, delta) * 512 * routes * 6
+                    if draft and mtp and group == groups[-1]:
+                        drafter[d] += delta * (expert_bytes // hidden) * banks.draft[0].experts
+        rank_slots = (
+            tuple(
+                tuple(expert_bytes * (ranks[d].ff or bank.hidden // g.w) // bank.hidden for d in g.devs)
+                for g in groups
+                for bank in banks.target[g.l0 : g.l1]
+            )
+            if ranks
+            else ()
+        )
         return ModelMemory(
             cards=cards,
             max_slots=MAX_STEP_SLOTS,
@@ -205,6 +249,7 @@ def model_memory(
             state_per_card=max(states),
             draft_kv_per_card=dflash.ring if draft and dflash else 0,
             draft_host=dflash.host if draft and dflash else 0,
+            draft_codebooks=dflash.codebooks if draft and dflash else 0,
             draft_working_of=dflash.working if draft and dflash else None,
             resident_cells=32768,
             kv_cell_host=sum(cells),
@@ -219,15 +264,17 @@ def model_memory(
             arena_piece_payload=ARENA_PIECE // expert_bytes * expert_bytes,
             ssd_staging_ring=len(groups) * (routes + 1) * aligned + packets * _PACKET,
             prompt_host_ring=len(groups) * routes * aligned,
-            prompt_staging_per_card=routes * max(slots),
+            prompt_staging_per_card=routes * (max(map(max, rank_slots)) if ranks else max(slots)),
             page_classes=page_classes_of(groups),
             groups=tuple(g.devs for g in groups),
             group_layers=tuple((g.l0, g.l1) for g in groups),
-            cache_slot_bytes=tuple(slots),
+            cache_slot_bytes=() if ranks else tuple(slots),
+            ranks=ranks,
+            rank_slot_bytes=rank_slots,
             packed_cache=True,
             card_weights=tuple(weights) if len(groups) > 1 else (),
-            card_draft=tuple(drafter) if len(groups) > 1 else (),
-            card_working=tuple(working) if len(groups) > 1 else (),
+            card_draft=tuple(drafter) if len(groups) > 1 or ranks else (),
+            card_working=tuple(working) if len(groups) > 1 or ranks else (),
             card_state=tuple(states),
             card_kv_cell=cells,
         )

@@ -61,16 +61,20 @@ foreach(type Q5_K Q6_K)
                                    -I${CMAKE_SOURCE_DIR}/kernels/quant)
 endforeach()
 
-# Wide prompt gate/up groups for the types whose codebooks are shared by ten sub-groups on Xe2.
-foreach(type IQ2_S IQ3_XXS IQ3_S)
-  string(TOLOWER ${type} lower)
-  engine_add_kernel_module(qgemm_${lower}_wide FAMILIES xe2 SOURCE kernels/quant/qgemm.cl
-                           OPTIONS -DQTYPE=QT_${type} -DQG_WIDTH=160 -cl-intel-256-GRF-per-thread
+# Each work-group shares its gate/up codebook on Xe2. The cut must contain whole groups.
+function(qgemm_wide suffix width)
+  foreach(type IQ2_S IQ3_XXS IQ3_S)
+    string(TOLOWER ${type} lower)
+    engine_add_kernel_module(qgemm_${lower}_${suffix} FAMILIES xe2 SOURCE kernels/quant/qgemm.cl
+                             OPTIONS -DQTYPE=QT_${type} -DQG_WIDTH=${width} -cl-intel-256-GRF-per-thread
+                                     -I${CMAKE_SOURCE_DIR}/kernels/quant)
+  endforeach()
+  engine_add_kernel_module(qgemm_iq2_s_file_${suffix} FAMILIES xe2 SOURCE kernels/quant/qgemm.cl
+                           OPTIONS -DQTYPE=QT_IQ2_S -DQG_WIDTH=${width} -DLAYOUT_FILE -cl-intel-256-GRF-per-thread
                                    -I${CMAKE_SOURCE_DIR}/kernels/quant)
-endforeach()
-engine_add_kernel_module(qgemm_iq2_s_file_wide FAMILIES xe2 SOURCE kernels/quant/qgemm.cl
-                         OPTIONS -DQTYPE=QT_IQ2_S -DQG_WIDTH=160 -DLAYOUT_FILE -cl-intel-256-GRF-per-thread
-                                 -I${CMAKE_SOURCE_DIR}/kernels/quant)
+endfunction()
+qgemm_wide(wide 160)
+qgemm_wide(wide128 128)
 
 # The decode step's expert products for the experts' types, one module per type and largest group: moe_<type>_g<a>.
 # Gate/up modules with groups larger than 1 spill under 128 GRFs on Xe-HPG, so request 256 GRFs there only.

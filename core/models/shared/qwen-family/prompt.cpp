@@ -13,8 +13,11 @@
 #include <thread>
 
 #include "cpu/multirow.h"
+#include "models/shared/dflash_record.h"
 #include "models/shared/qwen-family/card.h"
+#include "models/shared/qwen-family/expert_budget.h"
 #include "models/shared/qwen-family/prompt_events.h"
+#include "models/shared/qwen-family/prompt_products.h"
 
 namespace engine::qwen_family {
 
@@ -38,34 +41,41 @@ void Runtime::record_prompt_copy(Card &card) {
   const HostLayer *warm_hl = nullptr;
   for (uint32_t l = card.l0; l < card.l1; l++) {
     const HostLayer &hl = *host_layers_[l];
-    P.stage_slot = std::max<uint64_t>(P.stage_slot, hl.pieces.size() * hl.stg_bytes);
+    P.stage_slot = std::max<uint64_t>(P.stage_slot, hl.pieces.size() * hl.slices[card.stage_rank].layout.slot_bytes);
     if (!warm_hl && !hl.pieces.empty()) warm_hl = &hl;
   }
+  const auto vision = card.vc ? vision_.stage_slot() : 0;
+  const auto stage_bytes = staging_bytes(P.stage_slot, vision);
   if (P.stage_slot)
-    P.stage = static_cast<uint8_t *>(rt_->alloc_device_mapped(card.dev, 2 * P.stage_slot + QUANT_FILE_PAD, P.stage_cpu));
-  P.stage_map.assign(shape_.layers, nullptr);
-  for (uint32_t l = card.l0; l < card.l1; l++)
-    P.stage_map[l] = upload<int32_t>(card, host_layers_[l]->stage_of.data(), shape_.experts * 4);
+    P.stage = static_cast<uint8_t *>(rt_->alloc_device_mapped(card.dev, stage_bytes, P.stage_cpu));
+  else if (vision)
+    P.stage = static_cast<uint8_t *>(rt_->alloc_usm(card.dev, stage_bytes));
+  if (card.vc) vision_.bind_slots(*card.vc, P.stage, std::max(P.stage_slot, vision));
+  if (P.stage_map.empty()) {
+    P.stage_map.assign(shape_.layers, nullptr);
+    for (uint32_t l = card.l0; l < card.l1; l++)
+      P.stage_map[l] = upload<int32_t>(card, host_layers_[l]->stage_of.data(), shape_.experts * 4);
+  }
   if (cold_ && P.stage_slot) {
     // Disk slots have no permanent host address. Wait for routing, even for a full chunk.
-    P.routed = static_cast<uint32_t *>(rt_->alloc_host(size_t(banks_->experts()) * 4));
-    if (!P.stage_cpu) {
+    if (!P.routed) P.routed = static_cast<uint32_t *>(rt_->alloc_host(size_t(banks_->experts()) * 4));
+    if (!P.stage_cpu && !P.stage_upload) {
       uint64_t bytes = 0;
-      for (uint32_t l = card.l0; l < card.l1; ++l) bytes = std::max(bytes, host_layers_[l]->stg_bytes);
+      for (uint32_t l = card.l0; l < card.l1; ++l) bytes = std::max(bytes, host_layers_[l]->slices[card.stage_rank].layout.slot_bytes);
       P.stage_upload = static_cast<uint8_t *>(rt_->alloc_host(bytes));
     }
     return;
   }
   if (P.stage_slot && (copy_2d_arena_ || !P.stage_cpu)) P.copy = prompt_copies(card, staging_now(), copy_count_);
   if (P.stage_cpu && warm_hl) {
-    P.routed = static_cast<uint32_t *>(rt_->alloc_host(size_t(banks_->experts()) * 4));
+    if (!P.routed) P.routed = static_cast<uint32_t *>(rt_->alloc_host(size_t(banks_->experts()) * 4));
     // Written once here, so the first chunk's reads of the counts take no page faults (fetch_experts counts them).
     std::memset(P.routed, 0, size_t(banks_->experts()) * 4);
     // The staging buffer written once by the runtime, through an immediate list: pages touched through the mapping
     // before the runtime's first copy into them fault again after it (ADR-0065), so that copy comes first.
     ze::List warm(*rt_, card.dev, ze::List::immediate, true);
     const HostLayer &hl = *warm_hl;
-    const uint64_t piece = hl.stg_up_off;
+    const uint64_t piece = hl.slices[card.stage_rank].layout.up_off;
     for (uint64_t off = 0; off < 2 * P.stage_slot; off += piece)
       warm.copy(P.stage + off, hl.pieces[0], std::min(piece, 2 * P.stage_slot - off));
     warm.synchronize();
@@ -126,14 +136,15 @@ void Runtime::fetch_experts(uint32_t dev, const std::vector<std::vector<uint32_t
   auto *backing = cold_ ? &cold_->backing() : nullptr;
   const auto slots = backing ? backing->stream_slots(ncards_, std::tuple_size_v<decltype(HostLayer::matrices)>) : 0;
   auto one = [&](const HostLayer &hl, uint8_t *slot, uint32_t e, const ExpertWeights &weights) {
-    const auto offset = (slot - P.stage) + uint64_t(hl.stage_of[e]) * hl.stg_bytes;
+    const auto bytes = hl.slices[card.stage_rank].layout.slot_bytes;
+    const auto offset = (slot - P.stage) + uint64_t(hl.stage_of[e]) * bytes;
     uint8_t *to = P.stage_cpu ? P.stage_cpu + offset : P.stage_upload;
-    hl.stage(to, c, weights);
+    hl.stage(to, card.stage_rank, weights);
     if (copy) {
-      copy->copy(P.stage + offset, to, hl.stg_bytes);
+      copy->copy(P.stage + offset, to, bytes);
       copy->synchronize();
     } else if (wb) {
-      ze::flush_cpu_writes(to, hl.stg_bytes);
+      ze::flush_cpu_writes(to, bytes);
     }
   };
   // Bounded as ze::List::synchronize is: a list whose engine was reset never signals.
@@ -244,7 +255,7 @@ Runtime::Staging Runtime::staging_now() const {
       // until its move into this one is settled (settle_moves).
       const HostLayer &hl = *host_layers_[l];
       uint8_t *p = hl.arena[e];
-      st[l].push_back({p, p + hl.gate_bytes, p + 2 * hl.gate_bytes, hl.down_parts});
+      st[l].push_back(hl.view(p));
     }
   return st;
 }
@@ -256,15 +267,15 @@ std::unique_ptr<ze::List> Runtime::prompt_copies(Card &card, const Staging &st, 
   PromptCard &P = *card.pc;
   auto list = std::make_unique<ze::List>(*rt_, card.dev, ze::List::regular, true);
   ze::List &L = *list;
-  const uint64_t f0 = (uint64_t)card.c * card.ff;
   copies = 0;
   for (uint32_t l = card.l0; l < card.l1; l++) {
     const HostLayer &hl = *host_layers_[l];
     const std::vector<ExpertWeights> &sw = st[l];
     if (l >= card.l0 + 2) L.wait({(*pevents_)[pev(kFree, l - 2, card.c)]});
     uint8_t *slot = P.stage + ((l - card.l0) % 2) * P.stage_slot;
-    const uint64_t half = card.ff * hl.gate_row_bytes, dpart = hl.down_bytes / hl.down_parts;
-    const uint64_t d0 = hl.down_parts > 1 ? card.c * dpart : 0;
+    const auto &slice = hl.slices[card.stage_rank];
+    const uint64_t f0 = slice.first, half = slice.rows * hl.gate_row_bytes;
+    const uint64_t dpart = slice.down, d0 = slice.down0;
     // Experts adjacent in the arena (load lays them out so) take one region copy a matrix: each copy has a fixed
     // cost, higher from the anonymous arena (docs/measurements/MEASUREMENTS.md#2026-10-17-anon-arena-default). A run ends at a
     // piece's end or where a swap put an expert in a spare piece.
@@ -272,10 +283,10 @@ std::unique_ptr<ze::List> Runtime::prompt_copies(Card &card, const Staging &st, 
     if (!rt_->cards()[card.dev].copy_2d_arena) {
       for (size_t i = 0; i < sw.size(); i++) {
         const ExpertWeights &w = sw[i];
-        uint8_t *dst = slot + i * hl.stg_bytes;
+        uint8_t *dst = slot + i * slice.layout.slot_bytes;
         L.copy(dst, w.gate + f0 * hl.gate_row_bytes, half);
-        L.copy(dst + hl.stg_up_off, w.up + f0 * hl.gate_row_bytes, half);
-        L.copy(dst + hl.stg_down_off, w.down + d0, dpart);
+        L.copy(dst + slice.layout.up_off, w.up + f0 * hl.gate_row_bytes, half);
+        L.copy(dst + slice.layout.down_off, w.down + d0, dpart);
         copies += 3;
       }
     } else {
@@ -285,10 +296,10 @@ std::unique_ptr<ze::List> Runtime::prompt_copies(Card &card, const Staging &st, 
           const ExpertWeights &x = sw[i + n];
           if (x.gate != w.gate + n * stride || x.up != w.up + n * stride || x.down != w.down + n * stride) break;
         }
-        uint8_t *dst = slot + i * hl.stg_bytes;
-        L.copy_rows(dst, hl.stg_bytes, w.gate + f0 * hl.gate_row_bytes, stride, half, n);
-        L.copy_rows(dst + hl.stg_up_off, hl.stg_bytes, w.up + f0 * hl.gate_row_bytes, stride, half, n);
-        L.copy_rows(dst + hl.stg_down_off, hl.stg_bytes, w.down + d0, stride, dpart, n);
+        uint8_t *dst = slot + i * slice.layout.slot_bytes;
+        L.copy_rows(dst, slice.layout.slot_bytes, w.gate + f0 * hl.gate_row_bytes, stride, half, n);
+        L.copy_rows(dst + slice.layout.up_off, slice.layout.slot_bytes, w.up + f0 * hl.gate_row_bytes, stride, half, n);
+        L.copy_rows(dst + slice.layout.down_off, slice.layout.slot_bytes, w.down + d0, stride, dpart, n);
         copies += 3;
       }
     }
@@ -490,8 +501,9 @@ std::vector<std::vector<Candidate>> Runtime::prompt_runs(const PromptRun *runs, 
   if (any_fetch) {
     order.resize(shape_.layers);
     for (uint32_t l = 0; l < shape_.layers; l++) {
-      const float *u = &use_[banks_->offsets()[l]];
       order[l] = host_layers_[l]->uncached;
+      if (!opt_.adapt_swaps) continue;  // fixed staging slots are already in ID order
+      const float *u = &use_[banks_->offsets()[l]];
       std::sort(order[l].begin(), order[l].end(),
                 [&](uint32_t a, uint32_t b) { return u[a] != u[b] ? u[a] > u[b] : a < b; });
     }
@@ -716,6 +728,266 @@ std::vector<TraceRow> Runtime::step_trace(uint32_t c) const {
   auto it = card.trace.find(last_width_);
   if (it == card.trace.end()) return {};
   return trace_rows(*card.lists.at(last_width_), it->second, rt_->cards()[c]);
+}
+
+void Runtime::record_prompt_list(ze::List &L, Card &card, uint32_t T, uint32_t runs,
+                                 const PromptRecordLayout &layout) {
+  PromptCard &P = *card.pc;
+  const uint32_t c = card.c, C = card.C, dev = card.dev;
+  const bool gp2p = card.p2p;
+  auto q4 = [&](const char *name) { return kernel(dev, prompt_module_, name); };
+  const PromptPlan *pp = pplan_;
+  auto *runs_p = pplan_ + 1;
+  const uint32_t zero = 0;
+  const uint32_t mt = kernel_layout::route_tiles(T, shape_.used, shape_.experts);
+  const PromptGemm gemm{*this, card, L, T};
+  // Both cards add FP16 partials in card order, via peer stores or a pinned buffer (ADR-0080).
+  // Reuse slot e % 2 only after the peer sends e + 1: by then it has read exchange e.
+  PromptCard *peer = C > 1 && gp2p ? group_card(card.g, 1 - c).pc.get() : nullptr;
+  // From layer 1's PLE module on, a chunk of kHcSplitRows or more splits the hyper-connections' rows between the
+  // cards when peer access is available: card c keeps R for rows r0 .. r1 - 1 (prows_[c] of them) and sends the other
+  // card its rows of the mixed x (event kMix). Without peer access, both cards compute every row (ADR-0080).
+  const bool split = C > 1 && gp2p && T >= kHcSplitRows;
+  const bool allow_bands = layout.allow_down_bands && C == 2 && runs == 1 && T >= 1024 && T <= 4352 && !lib_->spirv(dev);
+  const bool fetch = P.stage_slot && T <= fetch_rows() && (cold_ || P.stage_cpu);
+  const uint32_t cpu_rows = ncards_ == 1 && fetch && T <= kFetchRows && P.xg_host ? kCpuRows : 0;
+  const uint32_t half = T / 2;
+  uint32_t r0 = 0, r1 = T;
+  const uint32_t *nown = &pplan_->n;
+  bool split_active = false;
+  auto pex_slot = [&](uint32_t e, uint32_t who) -> uint16_t * {
+    return pex_ + ((size_t)(e % 2) * page_classes_ + who) * tmax_ * shape_.embd;
+  };
+  auto exchange = [&](uint32_t l, uint32_t which, const float *inj, const float *next_norm) {
+    const uint16_t *p0 = P.part, *p1 = nullptr;
+    if (C > 1) {
+      const uint32_t e = 2 * l + which;
+      const uint16_t *mine = gp2p ? P.recv[e % 2] : pex_slot(e, 1 - c);
+      L.wait({(*pevents_)[pev(kEx, e, 1 - c)]});
+      p0 = c == 0 ? P.part : mine;
+      p1 = c == 0 ? mine : P.part;
+    }
+    if (next_norm)
+      L.launch(q4("p_hc_combine_norm"), {p0, p1, inj, next_norm, pp, P.R, P.rr, P.nb, r0, r1},
+               layout.hc_combine_per_stream ? shape_.hc : 1u, r1 - r0, 1, 256);
+    else
+      L.launch(q4("p_hc_combine"), {p0, p1, inj, pp, P.R, r0, r1}, shape_.embd / 64, r1 - r0, 1, 64);
+  };
+  if (card.g == 0) {
+    L.launch(q4("p_hc_init"), {pembed_, pp, P.R}, shape_.hc_dim() / 64, T, 1, 64);
+  } else {
+    if (split && card.l0 > 1) {
+      r0 = c * half;
+      r1 = r0 + half;
+      nown = prows_ + c;
+      split_active = true;
+    }
+    prompt_handoff(L, *pevents_, {card.g - 1, c, T, r0, r1, kHcSplitRows, shape_.hc_dim(), false,
+                                  P.R, phandoff_host_, {}});
+    if (card.last() && df_on_) {
+      const size_t rows = std::min<uint64_t>(T, uint64_t(runs) * dfc_.shape.sliding_window);
+      auto *dst = layout.df_attention_input ? P.ub : P.df_taps;
+      L.copy(dst, pdf_feat_host_, rows * dfc_.shape.feat_dim() * 2);
+    }
+  }
+  PromptAttention attn{
+      .module = layout.attn_module,
+      .runs = runs,
+      .new_kv_groups = layout.merge_scores ? (2 * card.nkv * shape_.att_key / 32 + 63) / 64 : 1u,
+      .merge_scores = layout.merge_scores,
+  };
+  for (uint32_t l = card.l0; l < card.l1; l++) {
+    Layer &Ly = card.layers[l];
+    auto &hl = *host_layers_[l];
+    if (l == 1) {  // the PLE module
+      L.wait({(*pevents_)[pev(kNgram, 0, 0)]});
+      // The rows as bf16, from host memory in one copy: a kernel reading them there is slow.
+      L.copy(P.ub, pngram16_, (size_t)T * shape_.embd * 2);
+      gemm(idleB, {card.ple_k, shape_.hc_dim(), shape_.embd}, P.ub, P.pk);
+      gemm(idleB, {card.ple_v, shape_.embd, shape_.embd}, P.ub, P.pv);
+      L.launch(q4("p_ple_gate"), {P.pk, P.R, card.ple_gk, card.ple_gq, pp, P.gates}, shape_.hc, T, 1, 256);
+      L.launch(q4("p_ple_norm"), {P.pv, P.gates, card.ple_gc, pp, P.N}, shape_.hc, T, 1, 256);
+      L.launch(q4("p_ple_conv"), {P.N, P.pv, P.gates, card.ple_conv, card.ple_hist, card.ple_stride, runs_p, P.R},
+               shape_.hc_dim() / 64, T, 1, 64);
+      L.launch(q4("p_ple_save"), {P.N, card.ple_hist, card.ple_stride, runs_p}, shape_.hc_dim() / 64, 1, runs, 64);
+      if (split) {
+        r0 = c * half;
+        r1 = r0 + half;
+        nown = prows_ + c;
+        split_active = true;
+      }
+    }
+    gemm.mix(Ly, 0, l >= 2 && l > card.l0, 2 * l, r0, r1, nown, peer);
+    if (layout.df_attention_input) {
+      // Both ranks have the mixed rows. Only the first writes earlier taps into host memory.
+      for (uint32_t k = 0; df_on_ && k < dfc_.shape.layers; k++) {
+        if (l != dfc_.targets[k] || (!card.last() && c)) continue;
+        auto *dst = card.last() ? P.ub : pdf_feat_host_;
+        L.launch(kernel(dev, df_module_, "p_df_feat"), {P.xb, runs_p, k, dfprompt_ + 1, dst, dfc_.shape.feat_dim()},
+                 shape_.embd / layout.df_feat_tile, std::min<uint32_t>(T, dfc_.shape.sliding_window), runs, 64);
+      }
+    }
+    auto peer_part = [&](uint32_t which) -> uint16_t * {
+      if (C <= 1) return nullptr;
+      const uint32_t e = 2 * l + which;
+      return gp2p ? peer->recv[e % 2] : pex_slot(e, c);
+    };
+    auto sent = [&](uint32_t which) { return C > 1 ? (*pevents_)[pev(kEx, 2 * l + which, c)] : nullptr; };
+    const uint32_t peer_r0 = split_active ? (1 - c) * half : 0;
+    const uint32_t peer_r1 = split_active ? peer_r0 + half : T;
+    if (!Ly.attn) {
+      const uint32_t nch = card.nch;
+      const bool chunked_wy =
+          layout.gdn_chunk_module &&
+          kernel_layout::select_gdn_prompt(lib_->arch(dev), lib_->has_module(dev, layout.gdn_chunk_module)) ==
+              kernel_layout::GdnPromptMode::chunked_wy;
+      gemm(idleA, Ly.qkv, P.x16, P.m);
+      if (chunked_wy)
+        gemm(idleA, Ly.z, P.x16, P.z16);
+      else
+        gemm(idleA, Ly.z, P.x16, P.z);
+      gemm(idleA, {Ly.ab, 2 * card.nvh, shape_.embd}, P.xb, P.ab, 4, 1);
+      if (!chunked_wy) {
+        L.launch(q4("p_gdn_conv"), {P.m, Ly.conv, Ly.conv_state, Ly.conv_stride, nch, runs_p, P.u}, (nch + 63) / 64, T,
+                 1, 64);
+        L.launch(q4("p_gdn_conv_save"), {P.m, Ly.conv_state, Ly.conv_stride, nch, runs_p}, (nch + 63) / 64, 1, runs,
+                 64);
+        L.launch(q4("p_gdn_l2norm"), {P.u, nch, pp}, 2 * card.nkh, T, 1, shape_.gdn_d);
+        L.launch(q4("p_gdn_gates"), {P.ab, Ly.A, Ly.dt, card.nvh, pp, P.gb}, 1, T, 1, 64);
+        L.launch(kernel(dev, layout.gdn_module, "p_gdn_recur"),
+                 {P.u, nch, P.gb, Ly.S, Ly.S_stride, card.nkh, card.nvh, runs_p, P.raw},
+                 card.nvh * (shape_.gdn_d / layout.gdn_prompt_cols), 1, runs,
+                 layout.gdn_prompt_gr * layout.gdn_prompt_cols);
+        L.launch(q4("p_gdn_out"), {P.raw, P.z, Ly.ssm_norm, card.nvh, pp, P.o16}, card.nvh, T, 1, shape_.gdn_d);
+      } else {
+        const uint32_t chunks = (T + 63) / 64;
+        const uint32_t max_chunks = chunks + PROMPT_MAX_RUNS;
+        const uint64_t wu_stride = T;
+        L.launch(kernel(dev, layout.gdn_chunk_module, "p_gdn_conv_norm_f16"),
+                 {P.m, Ly.conv, Ly.conv_state, Ly.conv_stride, card.nkh, card.nvh, runs_p, P.u16},
+                 2 * card.nkh + card.nvh, chunks, runs, 64);
+        L.launch(q4("p_gdn_conv_save"), {P.m, Ly.conv_state, Ly.conv_stride, nch, runs_p}, (nch + 63) / 64, 1, runs,
+                 64);
+        L.launch(q4("p_gdn_gates"), {P.ab, Ly.A, Ly.dt, card.nvh, pp, P.gb}, 1, T, 1, 64);
+        L.launch(kernel(dev, layout.gdn_chunk_module, "p_gdn_wy_prep"),
+                 {P.u16, nch, P.gb, card.nkh, card.nvh, runs_p, P.gdn_wu, wu_stride, P.gdn_kt, P.gdn_gam, max_chunks},
+                 card.nvh, chunks, runs, 128);
+        L.launch(kernel(dev, layout.gdn_chunk_module, "p_gdn_state_recur"),
+                 {P.u16, nch, P.gdn_wu, wu_stride, Ly.S, Ly.S_stride, card.nkh, card.nvh, runs_p, P.raw16, P.gdn_kt,
+                  P.gdn_gam, max_chunks},
+                 card.nvh, shape_.gdn_d / 32, runs, 64);
+        L.launch(kernel(dev, layout.gdn_chunk_module, "p_gdn_intra_out"),
+                 {P.u16, nch, P.gb, P.gdn_wu, wu_stride, card.nkh, card.nvh, runs_p, P.raw16, P.z16, Ly.ssm_norm,
+                  P.o16},
+                 card.nvh, chunks, runs, 64);
+      }
+      gemm(idleA, Ly.out, P.o16, {P.part, peer_part(0), sent(0), peer_r0, peer_r1});
+    } else {
+      record_prompt_attention(gemm, Ly, peer, attn);
+      gemm(idleA, Ly.o, P.o16, {P.part, peer_part(0), sent(0), peer_r0, peer_r1});
+    }
+    exchange(l, 0, P.inj[0], Ly.hc_norm[1]);
+
+    // The MoE block.
+    gemm.mix(Ly, 1, true, 2 * l + 1, r0, r1, nown, peer);
+    gemm(idleB, {Ly.router, shape_.experts + 1, shape_.embd}, P.xb, P.rl);
+    L.launch(q4("p_router"), {P.rl, pp, P.ids, P.w, shape_.experts}, (T + 3) / 4, 1, 1, 128);
+    const uint32_t nasg = T * shape_.used;
+    L.launch(q4("p_moe_count"), {P.ids, pp, P.cnt}, (nasg + 63) / 64, 1, 1, 64);
+    if (fetch)
+      L.copy(P.routed + banks_->offsets()[l], P.cnt, banks_->target()[l].experts * 4, (*pevents_)[pev(kRouted, l, c)]);
+    L.launch(q4("p_moe_scan"), {P.cnt, Ly.slot_map, P.stage_map[l], P.base, P.cursor, P.tiles_c, P.ntiles_c,
+                                P.tiles_s, P.ntiles_s, P.prof ? P.prof + banks_->offsets()[l] : nullptr,
+                                cpu_rows, shape_.experts},
+             1, 1, 1, MOE_SCAN_WG);
+    L.launch(q4("p_moe_fill"), {P.ids, pp, P.base, P.cursor, P.inv}, (nasg + 63) / 64, 1, 1, 64);
+    const uint32_t xsig = quant_pairs_sigma(Ly.gu_type), hsig = quant_pairs_sigma(Ly.down_type);
+    L.launch(q4("p_moe_scatter"), {P.x16, P.inv, pp, xsig, P.xg}, 1, T, 1, shape_.embd / 8);
+    if (cpu_rows) L.copy(P.xg_host, P.xg, nasg * shape_.embd * 2, (*pevents_)[pev(kXg, l, c)]);
+    const uint32_t gbpr = shape_.embd / quant_block_values(Ly.gu_type), dqk = quant_block_values(Ly.down_type);
+    const auto gm = model_ops::qgemm_module(Ly.gu_type), dm = model_ops::qgemm_module(Ly.down_type);
+    const uint32_t E = shape_.embd, ff = card.ff;
+    uint8_t *stage = P.stage_slot ? P.stage + ((l - card.l0) % 2) * P.stage_slot : nullptr;
+    auto gate_layout = [&](uint32_t width, bool file) {
+      const auto wide = (file ? gm + "_file" : gm) + kernel_layout::wide_gate_suffix(width);
+      return kernel_layout::select_qgemm_gate_up(lib_->arch(dev), Ly.gu_type, width, E, file, lib_->spirv(dev),
+                                                 lib_->has_module(dev, wide));
+    };
+    // The cached experts and the shared expert first: they give the staging its last moments. Each expert's rows of
+    // hg and yg are its own, so the order changes no result.
+    if (Ly.cache) {
+      const auto gu = gate_layout(ff, false);
+      L.launch(kernel(dev, gu.module, "moe_gate_up_t"),
+               {Ly.cache, Ly.slot_bytes, P.tiles_c, P.ntiles_c, ff, gbpr, Ly.up_off, P.xg, E, E, P.hg, hsig, card.grids},
+               ff / gu.wg, mt, 1, gu.wg);
+      uint32_t dbpr = ff / dqk;
+      const auto dn = kernel_layout::select_qgemm_down(lib_->arch(dev), Ly.down_type, false, allow_bands,
+                                                       lib_->has_module(dev, dm + "_banded"));
+      L.launch(kernel(dev, dn.module, "moe_down_t"),
+               {Ly.cache, Ly.slot_bytes, Ly.down_off, P.tiles_c, P.ntiles_c, E, dbpr, zero, P.hg, ff, P.yg, card.grids},
+               E / 64, mt, 1, 64);
+    }
+    gemm(idleB, Ly.sh_gate, P.x16, P.shg);
+    gemm(idleB, Ly.sh_up, P.x16, P.shu);
+    L.launch(q4("p_swiglu"), {P.shg, P.shu, ff, pp, P.shh}, (ff + 63) / 64, T, 1, 64);
+    gemm(idleB, Ly.sh_down, P.shh, P.s);
+    if (P.stage_slot) L.wait({(*pevents_)[pev(kStaged, l, c)]});
+    if (cpu_rows) L.wait({(*pevents_)[pev(kCpu, l, c)]});
+    if (stage) {
+      const auto &slice = hl.slices[card.stage_rank];
+      const auto &slot = slice.layout;
+      const uint32_t rows = slice.rows;
+      const auto gu = gate_layout(rows, true);
+      L.launch(kernel(dev, gu.module, "moe_gate_up_t"),
+               {stage, slot.slot_bytes, P.tiles_s, P.ntiles_s, rows, gbpr, slot.up_off, P.xg, E, E, P.hg, hsig, card.grids},
+               rows / gu.wg, mt, 1, gu.wg);
+      // The staged down holds this card's blocks of each row only, unless the arena keeps it whole.
+      const bool part = hl.down_parts > 1;
+      uint32_t dbpr = (part ? rows : shape_.ff) / dqk, b0 = part ? 0 : slice.first / dqk;
+      L.launch(kernel(dev, dm + "_file", "moe_down_t"), {stage, slot.slot_bytes, slot.down_off, P.tiles_s, P.ntiles_s,
+                                                         E, dbpr, b0, P.hg, rows, P.yg, card.grids}, E / 64, mt, 1, 64);
+    }
+    if (P.stage_slot) L.signal((*pevents_)[pev(kFree, l, c)]);
+    uint16_t *p1_dst = peer_part(1);
+    L.launch(q4("p_moe_combine"),
+             {P.yg, P.inv, P.w, P.s, P.rl, pp, P.part, p1_dst, r0, r1, p1_dst ? peer_r0 : zero, p1_dst ? peer_r1 : zero,
+              shape_.experts},
+             shape_.embd / 512, T, 1, 64, 1, 1, sent(1));
+    exchange(l, 1, P.inj[1], l >= 1 && l + 1 < card.l1 ? card.layers[l + 1].hc_norm[0] : nullptr);
+    if (!layout.df_attention_input) {
+      // A split residual lives only on the owner. Mirror its captured channels before the head exchanges rows.
+      for (uint32_t k = 0; df_on_ && k < dfc_.shape.layers; k++) {
+        if (l != dfc_.targets[k] || (!card.last() && !split_active && c)) continue;
+        auto *dst = card.last() ? P.df_taps : pdf_feat_host_;
+        auto *mirror = card.last() && split_active ? peer->df_taps : nullptr;
+        L.launch(kernel(dev, df_module_, "p_df_feat"),
+                 {P.R, runs_p, k, r0, r1, dfprompt_ + 1, dst, mirror, dfc_.shape.feat_dim()},
+                 shape_.embd / layout.df_feat_tile, std::min<uint32_t>(T, dfc_.shape.sliding_window), runs, 64);
+      }
+    }
+  }
+  if (!card.last()) {
+    std::array<float *, 2> targets{};
+    for (uint32_t j = 0; j < group_width(card.g + 1); j++) targets[j] = group_card(card.g + 1, j).pc->R;
+    prompt_handoff(L, *pevents_, {card.g, c, T, r0, r1, kHcSplitRows, shape_.hc_dim(), true,
+                                  P.R, phandoff_host_, targets});
+  } else {
+    if (split_active) {  // each run's rows the head and the draft layer read, on both cards of the last group
+      L.launch(q4("p_hc_share"), {P.R, runs_p, r0, r1, peer->R}, shape_.hc_dim() / 64, STEP_MAX_RUN, runs, 64, 1, 1,
+               (*pevents_)[pev(kLast, 0, c)]);
+      L.wait({(*pevents_)[pev(kLast, 0, 1 - c)]});
+    }
+    // Each run's last row's head, as in the decode step: run r's in row r.
+    L.launch(q4("p_take_last"), {P.R, runs_p, card.R}, shape_.hc_dim() / 64, 1, runs, 64);
+    record_head(L, card, head_plan_, runs);
+    if (df_on_) {
+      const shared::DflashRecorder recorder{*lib_, dfc_.shape, df_module_, dev, c, C, opt_.trace};
+      const uint32_t rows = std::min<uint64_t>(T, uint64_t(runs) * dfc_.shape.sliding_window);
+      auto *taps = layout.df_attention_input ? P.ub : P.df_taps;
+      auto *scratch = layout.df_attention_input ? P.m : reinterpret_cast<float *>(P.reg[1]);
+      recorder.prompt(L, *card.df, dfprompt_, rows, taps, scratch, P.xb);
+    }
+  }
 }
 
 }  // namespace engine::qwen_family

@@ -771,3 +771,18 @@ def test_a_reading_slot_stopped_for_a_stalled_writer_does_not_take_its_pages_bac
     assert run.errors() == []
     for rid in reqs:
         assert run.tokens(rid) == alone.tokens(rid)
+
+
+def test_placed_resets_cost_model_and_owed_ms():
+    run = make(open_config(slots=2, context=512), fetch_rows=32)
+    run.scheduler.cost.decode_ms.add(80.0)
+    run.scheduler.cost.chunk_ms = 500.0
+    run.scheduler.owed_ms = 42.0
+    assert run.scheduler.cost.decode_ms.value > 50.0
+    fresh_facts = replace(run.scheduler.facts, cards=1, fetch_rows=0, decode_weight=3)
+    run.scheduler.placed(fresh_facts)
+    assert run.scheduler.owed_ms == 0.0
+    assert run.scheduler.cost.short_rows == 0
+    assert run.scheduler.cost.decode_ms.value < 50.0
+    assert run.scheduler.cost.chunk_ms == 0.0
+    assert run.scheduler.decode_weight == 3

@@ -19,11 +19,11 @@ from __future__ import annotations
 import logging
 from collections import abc
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from engine.api.interface import PAGE_CELLS, PageChange, PageOp
 from engine.seqstate.checkpoints import Checkpoint, CheckpointPool
-from engine.seqstate.pages import PagePool
+from engine.seqstate.pages import PagePool, PoolExhausted
 
 log = logging.getLogger("engine.seqstate")
 
@@ -89,6 +89,77 @@ class SeqState:
     @property
     def free_slots(self) -> int:
         return len(self._free_slots)
+
+    def check_remap(self, pages: int, classes: int) -> None:
+        """Check live and promised pages before draining, without allocating a replacement pool."""
+        old = self.pool
+        if classes <= 0 or pages <= 0 or pages % classes:
+            raise ValueError(f"invalid page layout: {pages} pages in {classes} classes")
+        total = old.size - old.available
+        if total > pages:
+            raise PoolExhausted(f"{total} pages in use or promised, {pages} available")
+        if total <= pages // classes:
+            return
+        if classes == old.classes:
+            # No change of striping: the pool already accounts for every reservation.
+            needed = [old.size // classes - free for free in old.spare()]
+        else:
+            # A prefix can have many owners. Count each source page once per logical class.
+            seen: list[set[int]] = [set() for _ in range(classes)]
+            needed = [0] * classes
+            for ck in self.checkpoints:
+                for k in range(classes):
+                    seen[k].update(ck.pages[k::classes])
+            for seq in self.sequences.values():
+                first = len(seq.pages)
+                end = first + sum(seq.reserved)
+                for k in range(classes):
+                    seen[k].update(seq.pages[k::classes])
+                    needed[k] += len(range(first + (k - first) % classes, end, classes))
+            for k in range(classes):
+                needed[k] += len(seen[k])
+        if max(needed) > pages // classes:
+            raise PoolExhausted(f"{tuple(needed)} pages in use or promised, {pages // classes} per class available")
+
+    def remap(self, pages: int, classes: int) -> tuple[tuple[int, ...], Callable[[], None]]:
+        """Prepare a KV pool for a new placement without mutating the current one.
+
+        Return one destination ID per source page (-1 for free) and a no-allocation commit.
+        Call the commit only after the core has moved the pages. Raise PoolExhausted if
+        live references or promises cannot fit, including an imbalance between classes.
+        """
+        pool, mapping = self.pool.repack(
+            pages, classes, [*(ck.pages for ck in self.checkpoints), *(seq.pages for seq in self.sequences.values())]
+        )
+        if pool is self.pool:
+            return mapping, lambda: None
+        checkpoints = [(ck, tuple(mapping[p] for p in ck.pages)) for ck in self.checkpoints]
+        slots: list[tuple[Sequence, list[int], list[int]]] = []
+        for seq in self.sequences.values():
+            ids = [mapping[p] for p in seq.pages]
+            reserved = list(pool.split(len(ids), len(ids) + sum(seq.reserved)))
+            pool.reserve(reserved)
+            slots.append((seq, ids, reserved))
+        changes = [
+            change
+            if change.op == PageOp.UNASSIGN
+            else replace(
+                change,
+                physical=mapping[change.physical],
+                source=mapping[change.source] if change.op == PageOp.COPY else change.source,
+            )
+            for change in self._changes
+        ]
+
+        def commit() -> None:
+            self.pool = pool
+            self.checkpoints.rebind(pool, checkpoints)
+            for seq, ids, reserved in slots:
+                seq.pages = ids
+                seq.reserved = reserved
+            self._changes = changes
+
+        return mapping, commit
 
     def plan_admission(self, prompt: tuple[int, ...], max_new: int, ahead: int = 0) -> Admission | None:
         """Whether a request fits now, evicting checkpoints for room if it must (`_make_room`), never the one it

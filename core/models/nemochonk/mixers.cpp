@@ -1,4 +1,5 @@
 #include "models/nemochonk/mixers.h"
+#include "models/nemochonk/receive.h"
 #include "models/nemochonk/rows.h"
 
 #include <algorithm>
@@ -153,7 +154,7 @@ struct Card {
         workspace{rt, rt.alloc_device(id, rt.ncards() == 2 ? scratch_bytes<2>(context) : scratch_bytes<1>(context))},
         table{rt, rt.alloc_device(id, sizeof(uint32_t) * npp * slots * (resident == pool ? 1 : 2))},
         local{rt, rt.ncards() == 2 ? rt.alloc_device(id, ExchangeTile::words * sizeof(float)) : nullptr},
-        exchange{rt, rt.ncards() == 1 ? nullptr : p2p ? rt.alloc_device(id, sizeof(ExchangeTile))
+        exchange{rt, rt.ncards() == 1 ? nullptr : p2p ? rt.alloc_usm(id, sizeof(ExchangeTile))
                                                        : rt.alloc_host(sizeof(ExchangeTile))},
         list(rt, id, ze::List::immediate),
         admission(rt, id, ze::List::immediate) {
@@ -295,6 +296,11 @@ Mixers::Mixers(ze::Runtime &rt, ze::Library &lib, const Residency &weights, uint
       set_pages(s, 0, ids.data(), uint32_t(npp));
     }
   }
+}
+
+void Mixers::peer_buffers(PeerBuffers &buffers) {
+  impl_->pair->begin();
+  for (uint32_t c = 0; c < 2; ++c) buffers.add(c, impl_->cards[c]->exchange.ptr);
 }
 
 Mixers::~Mixers() = default;
@@ -1024,6 +1030,68 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
   };
   if (chain) chain->after(std::move(check));
   else check();
+}
+
+void Mixers::migrate(shared::Transfer &copy, Mixers &source, std::span<const uint32_t> pages,
+                     std::span<const uint32_t> positions) {
+  auto &a = *source.impl_, &b = *impl_;
+  const uint32_t before = a.cards.size(), after = b.cards.size();
+  const auto runs = shared::page_runs(pages);
+  for (uint32_t i = 0; i <= draft_layer; ++i) {
+    const auto &x = a.cards[0]->layers[i];
+    const auto &y = b.cards[0]->layers[i];
+    if (x.gdp != gdp_layers && y.gdp != gdp_layers) {
+      // The checkpoint schedule numbers layers globally; the recurrent slab numbers only
+      // the GDP layers owned by its group. Split Q, K, V separately in each history row.
+      auto state = [](Card &c, size_t index, size_t slot, size_t width) {
+        return shared::Region{&c.list, c.recurrent.ptr}.at((slot * c.ngdp + index) * (sizeof(Recurrent<1>) / width));
+      };
+      for (uint32_t slot = 0; slot < positions.size(); ++slot) {
+        if (positions[slot] == UINT32_MAX) continue;
+        size_t offset = 0;
+        auto field = [&](size_t bytes) {
+          std::vector<shared::Stripe> parts;
+          for (auto &c : a.cards)
+            parts.push_back({state(*c, x.gdp, slot, before).at(offset / before), bytes / before});
+          for (uint32_t r = 0; r < after; ++r)
+            copy.stripes(state(*b.cards[r], y.gdp, slot, after).at(offset / after), parts,
+                         r * (bytes / after), bytes / after, 1);
+          offset += bytes;
+        };
+        for (uint32_t row = 0; row < 3; ++row) {
+          field(GDP::Q * sizeof(uint16_t));
+          field(GDP::updates * GDP::Q * sizeof(uint16_t));
+          field(GDP::updates * GDP::V * sizeof(uint16_t));
+        }
+        field(GDP::state_size * sizeof(float));
+      }
+    } else if (x.is_mqa() && y.is_mqa()) {
+      // The ring writes through to the physical host pool. In either layout K and V are
+      // replicated, including shifted draft cells. Index keys have just one owner.
+      auto region = [](auto &m, uint32_t r, const void *p) {
+        return shared::Region{m.ring ? nullptr : &m.cards[r]->list, p};
+      };
+      constexpr size_t kv = KV_PAGE_CELLS * MQA::D * sizeof(uint16_t);
+      constexpr size_t idx = KV_PAGE_CELLS * index_dim * sizeof(uint16_t);
+      for (uint32_t r = 0; r < after; ++r) {
+        auto &out = b.cards[r]->layers[i];
+        for (auto run : runs) {
+          auto cells = [&](uint16_t *dst, const uint16_t *src) {
+            copy.copy(region(b, r, dst).at(run.to * kv), region(a, 0, src).at(run.from * kv), run.count * kv);
+          };
+          cells(out.keys(), x.keys());
+          cells(out.values(), x.values());
+        }
+        if (!a.uses_index() || !b.uses_index()) continue;  // A dense-only context never selects sparse keys.
+        for (uint32_t q = 0; q < before; ++q) {
+          const auto &in = a.cards[q]->layers[i];
+          for (auto run : shared::page_runs(pages, before, after, q, r))
+            copy.copy(region(b, r, out.indices()).at(run.to * idx), region(a, q, in.indices()).at(run.from * idx),
+                      run.count * idx);
+        }
+      }
+    }
+  }
 }
 
 }  // namespace engine::nemochonk

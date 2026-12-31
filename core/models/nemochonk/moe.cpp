@@ -1,4 +1,5 @@
 #include "models/nemochonk/moe.h"
+#include "models/nemochonk/receive.h"
 #include "models/nemochonk/rows.h"
 #include "step.h"
 
@@ -147,15 +148,17 @@ struct Lane {
       : Lane(rt, r, rows, card, split, StageBuffers::batches(r.hc.weights.backing().capacity())) {}
 
   Lane(ze::Runtime &rt, Router r, uint32_t rows, uint32_t card, bool split, uint32_t batches)
-      : router(r), cap((rows + 7) / 8 * 8), b{rt, card, {}}, gpu(rt, r.hc.lib, card, cap, split),
-        stage(rt, card, b.alloc<uint8_t>(StageBuffers::bytes / (split ? 2 : 1)),
-              b.alloc<uint64_t>(3 * batches, true), batches),
+      : router(r), cap((rows + 7) / 8 * 8), b{rt, card, {}},
+        gpu(rt, r.hc.lib, card, cap, split, r.hc.weights.parts.cut),
+        stage(rt, card, b.alloc<uint8_t>(StageBuffers::slots * r.hc.weights.parts.bytes(card)),
+              b.alloc<uint64_t>(3 * batches, true), batches, r.hc.weights.parts),
         products(b.alloc<float>(cap * (K * D + (split ? E : 0)))),
         remote(nullptr) {
     router.hc.card = card;
     if (!split) return;
     if (r.hc.lib.peer_access()) {
-      remote = b.alloc<float>(cap * (K * D + E));
+      remote = static_cast<float *>(rt.alloc_usm(card, size_t(cap) * (K * D + E) * sizeof(float)));
+      b.ptrs.push_back(remote);
     } else {
       // Prompt sends reduced rows; decode sends every rank for at most kRows.
       remote = b.alloc<float>(std::max(cap * (D + E), kRows * (K * D + E)), true);
@@ -199,7 +202,7 @@ struct Moe::Impl {
   uint32_t cap = first.cap;
   Pool pool;
   CpuExperts cpu{pool};
-  Misses misses{cpu, weights.backing(), weights.split_host};
+  Misses misses{cpu, weights.backing(), weights.split_host, weights.parts.cut};
   uint32_t *counts = b.alloc<uint32_t>(cap / 8, true);
   uint32_t *ntok = b.alloc<uint32_t>(1, true);
   uint32_t *ffn_counts = b.alloc<uint32_t>(FFN::tile_count(cap), true);
@@ -245,11 +248,11 @@ struct Moe::Impl {
   void wait_copy(size_t rank) { shared::wait_expert_copy(*swap_copy[rank]); }
   void read_slots(auto issue) {
     const uint32_t cards = second ? 2 : 1;
-    const size_t bytes = Experts::slot_bytes / cards;
+    const size_t bytes = weights.parts.bytes(0);
     shared::ExpertMovement::transfer(cards, [&] {
       issue([&](const ResidentExpert &e, uint8_t *dst) {
         swap_copy[0]->copy(dst, e.data, bytes);
-        if (second) swap_copy[1]->copy(dst + bytes, e.data1, bytes);
+        if (second) swap_copy[1]->copy(dst + bytes, e.data1, weights.parts.bytes(1));
       });
     }, [&](size_t c) { wait_copy(c); });
   }
@@ -394,13 +397,13 @@ struct Moe::Impl {
       ZE_CHECK(zeEventHostReset(s0.events[0]));
       ZE_CHECK(zeEventHostReset(s1.events[0]));
       prefetched.copy_done = std::async(std::launch::async, [this, &s0, &s1] {
-        const auto bytes = Experts::slot_bytes / 2;
         copy_pair(pool, [&](uint64_t c) {
+          const auto bytes = weights.parts.bytes(c);
           auto &s = c ? s1 : s0;
           prefetched.copies[c].begin = Clock::now();
           for (size_t pos = 0; pos < prefetched.to_copy.size(); ++pos) {
             const auto *e = prefetched.to_copy[pos];
-            s.copy.copy(s.weights + pos * bytes, e->data + c * bytes, bytes);
+            s.copy.copy(s.weights + pos * bytes, e->data + weights.parts.offset(c), bytes);
           }
         }, [&](uint64_t c) {
           (c ? s1 : s0).copy.synchronize();
@@ -750,6 +753,14 @@ Moe::Moe(ze::Runtime &rt, Router router, Residency &weights, uint32_t capacity, 
   if (!capacity || capacity > max_capacity || !threads) throw std::invalid_argument("invalid MoE capacity or threads");
   impl_ = std::make_unique<Impl>(rt, router, weights, capacity, threads, rare_on_cpu);
 }
+void Moe::peer_buffers(PeerBuffers &buffers) {
+  impl_->pair->begin();
+  for (uint32_t c = 0; c < 2; ++c) {
+    auto &lane = impl_->lane(c);
+    buffers.add(c, lane.remote, &lane.b.ptrs);
+  }
+}
+
 Moe::~Moe() {
   if (impl_) impl_->movement.drain();
 }
@@ -1106,7 +1117,7 @@ uint32_t Moe::finish_swaps(uint32_t limit) {
   limit = std::min(limit, uint32_t(choices.size()));
   if (!limit) return 0;
   const uint32_t cards = m.second ? 2 : 1;
-  const size_t bytes = Experts::slot_bytes / cards;
+  const size_t bytes = m.weights.parts.bytes(0);
   auto &stage = m.swap_stage[m.bank];
   auto copy = [&](uint32_t c) -> ze::List & { return *m.swap_copy[c]; };
   m.moves.reserve(limit);
@@ -1118,7 +1129,7 @@ uint32_t Moe::finish_swaps(uint32_t limit) {
       const auto &out = m.weights.row(w.layer)[w.out];
       const auto *src = w.from == Tier::disk ? stage[j] : in.data;
       copy(0).copy(out.data, src, bytes);
-      if (cards == 2) copy(1).copy(out.data1, src + bytes, bytes);
+      if (cards == 2) copy(1).copy(out.data1, src + bytes, m.weights.parts.bytes(1));
     }
   };
   m.movement.publish(cards, submit, [&](size_t c) { m.wait_copy(c); }, [&] {
@@ -1156,7 +1167,7 @@ void Moe::prepare_refills(std::span<const shared::RefillChoice> choices) {
   m.settle_moves();
   m.copy_lists();
   const uint32_t cards = m.second ? 2 : 1;
-  const size_t bytes = Experts::slot_bytes / cards;
+  const size_t bytes = m.weights.parts.bytes(0);
   std::vector<Impl::Refill> refills;
   refills.reserve(choices.size());
   std::array<std::bitset<N>, layers> slots{}, seen{};
@@ -1174,7 +1185,7 @@ void Moe::prepare_refills(std::span<const shared::RefillChoice> choices) {
     auto &e = m.weights.row(layer)[id];
     if (e.tier == Tier::gpu || (e.tier == Tier::host) != bool(e.data))
       throw std::invalid_argument("invalid Nano refill tier");
-    auto dst = [&](uint32_t c) { return m.weights.vm_cache_regions(c).at(layer).va + size_t(slot) * bytes; };
+    auto dst = [&](uint32_t c) { return m.weights.vm_cache_regions(c).at(layer).va + size_t(slot) * m.weights.parts.bytes(c); };
     refills.push_back({&e, layer, uint32_t(slot), dst(0), m.second ? dst(1) : nullptr});
     disk += e.tier == Tier::disk;
   }
@@ -1196,7 +1207,7 @@ void Moe::prepare_refills(std::span<const shared::RefillChoice> choices) {
             m.weights.promote(*r.entry, src);
           }
           m.swap_copy[0]->copy(r.first, src, bytes);
-          if (r.second) m.swap_copy[1]->copy(r.second, src + bytes, bytes);
+          if (r.second) m.swap_copy[1]->copy(r.second, src + bytes, m.weights.parts.bytes(1));
         }
       }, [&](size_t c) { m.wait_copy(c); });
     }
@@ -1262,15 +1273,15 @@ void Moe::move_expert_slot(uint32_t layer_idx, uint32_t from_slot, uint32_t to_s
   }
   if (!mover) throw std::runtime_error("Nano move_expert_slot: source slot empty");
   const bool dual = m.second.has_value();
-  const size_t part = dual ? Experts::slot_bytes / 2 : Experts::slot_bytes;
+  const size_t part = m.weights.parts.bytes(0);
   auto r0 = m.weights.vm_cache_regions(0).at(layer_idx);
   uint8_t *dst0 = r0.va + size_t(to_slot) * part;
   uint8_t *dst1 = nullptr;
-  if (dual) dst1 = m.weights.vm_cache_regions(1).at(layer_idx).va + size_t(to_slot) * part;
+  if (dual) dst1 = m.weights.vm_cache_regions(1).at(layer_idx).va + size_t(to_slot) * m.weights.parts.bytes(1);
   auto copy = [&](size_t c) -> ze::List & { return c ? m.second->stage.copy : m.first.stage.copy; };
   m.movement.publish(dual ? 2 : 1, [&] {
     copy(0).copy(dst0, mover->data, part);
-    if (dual) copy(1).copy(dst1, mover->data1, part);
+    if (dual) copy(1).copy(dst1, mover->data1, m.weights.parts.bytes(1));
   }, [&](size_t c) { shared::wait_expert_copy(copy(c)); }, [&] {
     mover->slot = to_slot;
     mover->data = dst0;

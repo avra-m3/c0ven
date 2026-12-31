@@ -56,6 +56,7 @@ from engine.api.interface import (
     OpenConfig,
     PageChange,
     PageOp,
+    Rank,
     SlotSettings,
     SlotStats,
     StepPlan,
@@ -154,6 +155,7 @@ def load_library(path: Path | None = None) -> ctypes.CDLL:
         "engine_read_timing": ([_ctx, ctypes.POINTER(abi.CTiming), _u32, _p_u32], ctypes.c_int),
         "engine_read_stats": ([_ctx, ctypes.POINTER(abi.CStats)], ctypes.c_int),
         "engine_read_slot_stats": ([_ctx, _u32, ctypes.POINTER(abi.CSlotStats)], ctypes.c_int),
+        "engine_reshard": ([_ctx, ctypes.POINTER(abi.CTarget), ctypes.POINTER(abi.CInfo)], ctypes.c_int),
         "engine_sleep": ([_ctx], ctypes.c_int),
         "engine_wake": ([_ctx, ctypes.POINTER(abi.CInfo)], ctypes.c_int),
         "engine_last_error": ([_ctx], ctypes.c_char_p),
@@ -175,6 +177,17 @@ def core_layout(lib: ctypes.CDLL) -> list[abi.LayoutRow]:
     rows = (abi.CAbiRow * n)()
     lib.engine_abi_layout(rows, n)
     return sorted(abi.LayoutRow((r.name or b"").decode(), int(r.offset), int(r.size)) for r in rows)
+
+
+def _ranks(ranks: tuple[Rank, ...]) -> ctypes.Array[abi.CRank]:
+    out = (abi.CRank * len(ranks))()
+    for i, r in enumerate(ranks):
+        if not 0 <= r.limit < 2**64 or any(not 0 <= n < 2**32 for n in (r.ff, r.keys, r.vocab, r.group_id)):
+            raise EngineError(ErrorCode.INVALID_ARGUMENT, "invalid rank size")
+        if not r.pci.isascii() or "\x00" in r.pci or len(r.pci) >= 16:
+            raise EngineError(ErrorCode.INVALID_ARGUMENT, "invalid PCI address")
+        out[i] = abi.CRank(r.pci.encode(), r.limit, r.ff, r.keys, r.vocab, r.group_id)
+    return out
 
 
 def cards(path: Path | None = None) -> list[Card]:
@@ -199,6 +212,7 @@ def cards(path: Path | None = None) -> list[Card]:
                     int(c.pcie_bytes_per_s),
                     host_flag_polling=bool(c.host_flag_polling),
                     vm_block_bytes=int(c.vm_block_bytes),
+                    peers=tuple(p.pci.decode() for j, p in enumerate(found) if c.peer_mask & (1 << j)),
                 )
                 for c in found[: n.value]
             ]
@@ -231,6 +245,7 @@ class Core(Protocol):
         """Raises EngineError for a slot not admitted."""
         ...
 
+    def reshard(self, target: abi.CTarget) -> abi.CInfo: ...
     def sleep(self) -> None: ...
     def wake(self) -> abi.CInfo: ...
     def last_error(self) -> str: ...
@@ -340,6 +355,11 @@ class CtypesCore:
         self._check(self._lib.engine_read_slot_stats(self._ctx, slot, ctypes.byref(out)), "slot_stats")
         return out
 
+    def reshard(self, target: abi.CTarget) -> abi.CInfo:
+        info = abi.CInfo()
+        self._check(self._lib.engine_reshard(self._ctx, ctypes.byref(target), ctypes.byref(info)), "reshard")
+        return info
+
     def sleep(self) -> None:
         self._check(self._lib.engine_sleep(self._ctx), "sleep")
 
@@ -447,6 +467,10 @@ class NativeEngine:
         c.slots = config.slots
         c.max_ctx = config.max_context
         c.max_cards = config.max_cards
+        if config.ranks:
+            if len(config.ranks) != c.max_cards:
+                raise EngineError(ErrorCode.INVALID_ARGUMENT, "expected one tensor rank per active card")
+            c.ranks = _ranks(config.ranks)
         if not 0 <= config.arena_huge_pieces < 1 << 32:
             raise EngineError(ErrorCode.INVALID_ARGUMENT, "arena_huge_pieces must fit in uint32")
         c.arena_huge_pieces = config.arena_huge_pieces
@@ -563,6 +587,10 @@ class NativeEngine:
             experts_cached=info.experts_per_layer,
             vram_used=tuple(int(info.device_bytes[i]) for i in range(info.cards)),
             vram_free=(),
+            placement=tuple(
+                {field[0]: int(getattr(info.placement[i], field[0])) for field in abi.CPartition._fields_}
+                for i in range(info.cards)
+            ),
             host_pinned=int(info.arena_bytes),
             timing_fd=-1,
             version=f"core-abi{info.api_version}",
@@ -587,6 +615,53 @@ class NativeEngine:
             huge_pages_mapped_bytes=int(info.huge_pages_mapped_bytes),
             experts_floor=int(self._core.read_stats().experts_floor),
             private_prefix_tail=bool(info.private_prefix_tail),
+        )
+
+    def reshard(
+        self, config: OpenConfig, mapping: tuple[int, ...], gpu: tuple[int, ...], workspace: int
+    ) -> EngineFacts:
+        """Stop pumping only while draining. Keep translated events and all admission/serial counters."""
+        info = self.info
+        if len(mapping) != info.kv_pages or not config.ranks or config.max_cards != len(config.ranks):
+            raise EngineError(ErrorCode.INVALID_ARGUMENT, "missing rank or KV map")
+        if gpu and config.host_experts and len(gpu) != len(config.host_experts):
+            raise EngineError(ErrorCode.INVALID_ARGUMENT, "inconsistent bank counts")
+        t = abi.CTarget()
+        t.ranks = _ranks(config.ranks)
+        t.cards = config.max_cards
+        t.pages = config.pages
+        t.classes = config.page_classes
+        t.resident = config.kv_resident_cells
+        t.page_map = (_u32 * len(mapping))(*mapping)
+        t.old_pages = len(mapping)
+        t.banks = len(gpu or config.host_experts)
+        if gpu:
+            t.gpu = (_u32 * len(gpu))(*gpu)
+        if config.host_experts:
+            t.host = (_u32 * t.banks)(*config.host_experts)
+        t.arena_huge_pieces = config.arena_huge_pieces
+        t.workspace = workspace
+        t.kv_huge_bytes = config.kv_hugetlb
+        t.checkpoint_huge_bytes = config.checkpoint_hugetlb
+        t.huge_fallback_bytes = config.huge_fallback_bytes if config.huge_fallback_bytes is not None else 2**64 - 1
+        stats = abi.CMigration()
+        t.stats = ctypes.pointer(stats)
+        while self._queued:
+            self._core.wait(1000)
+            self._collect(pump=False)
+        self._info = self._core.reshard(t)
+        self._kv_free = config.pages - (max(mapping, default=-1) + 1)
+        return replace(
+            self._facts(self._info),
+            migration={
+                "release_confirmed": bool(self._info.release_confirmed),
+                "peak_device_bytes": {r.pci: int(stats.device_bytes[i]) for i, r in enumerate(config.ranks)},
+                "peak_extra_host_bytes": int(stats.host_bytes),
+                "peak_extra_pinned_bytes": int(stats.pinned_bytes),
+                "direct_bytes": int(stats.direct_bytes),
+                "bounced_bytes": int(stats.bounced_bytes),
+                "peer_bytes": int(stats.peer_bytes),
+            },
         )
 
     def sleep(self) -> None:

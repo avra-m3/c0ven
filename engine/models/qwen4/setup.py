@@ -11,13 +11,14 @@ from engine.models.qwen4exp.turns import ChatTokens
 from engine.models.qwen4exp.turns import checkpoint_rule as rule_of
 from engine.models.qwen_family import (
     CPU_WORKERS,
+    MemorySizer,
     draft_dir,
-    model_memory,
+    memory_sizer,
     open_from_plan,
     read_draft_shapes,
     vision_file,
 )
-from engine.models.qwen_vision import plan_with_vision
+from engine.models.qwen_vision import planner_with_vision
 from engine.models.shared.dflash import DraftKind, dflash_hidden_size, require_dflash_or_mtp
 from engine.scheduler import CheckpointRule
 
@@ -53,30 +54,30 @@ def open_config(
         if hidden != width:
             raise PlanError(f"DFlash hidden_size {hidden!r} does not match Qwen4 embedding width {width}")
     shapes, mtp_expert_bytes = read_draft_shapes(draft, model, table_cache) if draft is not None else ({}, None)
-    # The native prompt needs a full 64-token tile; the indexer addresses context in four-token blocks.
-    memory = replace(
-        model_memory(
+
+    def prepare(o: PlanOptions) -> MemorySizer:
+        return memory_sizer(
             table,
-            options.cards,
+            o.cards,
             shapes,
             split_of,
             _WORKING,
-            card_vram=options.group_vram,
+            card_vram=o.group_vram,
+            devices=o.devices,
             working_experts=256,
             kv_tail_claims=1,
+            max_slots=MAX_STEP_SLOTS,
             dflash_attention_input=True,
             mtp_expert_bytes=mtp_expert_bytes,
-        ),
-        min_context=64,
-        context_multiple=4,
-        max_slots=MAX_STEP_SLOTS,
-    )
-    mp = plan_with_vision(memory, options, table)
+        )
+
+    replan = planner_with_vision(options, table, prepare)
     return open_from_plan(
         table,
         options,
-        mp,
+        replan(options),
         split_of,
+        replan=replan,
         served=model is not None,
         draft=draft,
         deterministic=deterministic,
