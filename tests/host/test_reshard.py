@@ -186,6 +186,31 @@ def test_larger_arena_displaces_checkpoint_slabs_but_not_the_live_ngram_table(mo
     assert pair.plan.arena_hugetlb_claim == arena
 
 
+def test_restore_to_startup_shape_preserves_measured_working_per_card(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("ENGINE_EQUAL_SPLIT", raising=False)
+    cards = [host.Card("test", d, 24 * GIB, 0, 0, 0, -1, -1, -1) for d in (A, B)]
+    measured = 2 * GIB
+    options = plan_options(
+        cards=2,
+        usable_vram=24 * GIB,
+        card_vram=(24 * GIB,) * 2,
+        slots=1,
+        context=4096,
+        working_per_card=measured,
+    )
+    config, plan = open_config(None, options)
+    config = replace(config, ranks=bind(cards, plan))
+    facts = facts_of(config)
+    control = Controller(Inventory.read(cards, None), options, config, plan, False, facts)
+    single = control.prepare(protocol.Reshard((A,)))
+    assert not isinstance(single, protocol.Placement)
+    assert single.plan.options.working_per_card is None
+    control.config, control.plan, control.active = single.config, single.plan, facts_of(single.config)
+    restored = control.prepare(protocol.Reshard((A, B)))
+    assert not isinstance(restored, protocol.Placement)
+    assert restored.plan.options.working_per_card == measured
+
+
 def test_overlap_reuses_selector_codebooks_but_not_projection_scratch():
     cards = [host.Card("test", d, 24 * GIB, 0, 0, 0, -1, -1, -1) for d in (A, B)]
     config, plan = open_config(None, plan_options(cards=2, usable_vram=24 * GIB, card_vram=(24 * GIB,) * 2))
