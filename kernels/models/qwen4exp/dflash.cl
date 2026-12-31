@@ -34,4 +34,4 @@ __kernel void p_df_feat(__global const float *R, __global const PromptPlan *runs
   if (peer) peer[at] = value;
 }
 
-#include "dflash_kernels.h"
+#include "dflash_passes.cl"

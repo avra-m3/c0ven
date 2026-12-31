@@ -1,5 +1,5 @@
 // Sparse prompt attention on Xe-HPG for Flash-Next.
-#include "qwen-family/prompt_attn_common.h"
+#include "qwen-family/prompt_rows.cl"
 #include "qwen-family/prompt_attn_hpg.h"
 
 REQD_XMX_SG __kernel void p_attn_xmx(__global const half *qt, __global const float *Q, __global const half *kh,

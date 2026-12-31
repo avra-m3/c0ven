@@ -1,6 +1,5 @@
-// Shared DFlash 2 drafter kernels included by every model's dflash.cl after its feature taps.
-#ifndef KERNELS_SHARED_DFLASH_KERNELS_H
-#define KERNELS_SHARED_DFLASH_KERNELS_H
+// Block passes with the same signature and scratch layout in each DFlash module.
+#include "dflash_ops.h"
 
 __kernel void df_norm(__global const float *x, __global const float *w, __global const uint *nrows,
                       __global float *out, __global ushort *outb, uint embd, float eps) {
@@ -46,5 +45,3 @@ __kernel void df_merge(uint nq, __global const DraftPlan *plan, __global const f
 __kernel void df_swiglu(__global const float *gu, uint n, __global const DraftPlan *plan, __global ushort *outb) {
   df_swiglu_impl(gu, n, plan, outb);
 }
-
-#endif

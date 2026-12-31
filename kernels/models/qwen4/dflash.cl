@@ -32,4 +32,4 @@ REQD_SG __kernel void p_df_feat(__global const ushort *x, __global const PromptP
   df_copy_feat(x + (ulong)t * Q_EMBD, out + ((ulong)packed[z].row0 + j) * stride + k * Q_EMBD);
 }
 
-#include "dflash_kernels.h"
+#include "dflash_passes.cl"

@@ -36,4 +36,4 @@ __kernel void df_indexed_head(__global const ushort *w, __global const uint *ids
   if (!get_local_id(0)) out[r * stride + i] = sum;
 }
 
-#include "dflash_kernels.h"
+#include "dflash_passes.cl"

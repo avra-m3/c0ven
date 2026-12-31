@@ -1,7 +1,7 @@
 // Flash-Next prompt attention on Xe2 (docs/spec/MODEL_LAYER.md, 3.5 and 3.6). A sub-group takes eight heads
 // of one row. It reads Q from local memory for each tile so the 8 x 256 output stays in registers and K and V
 // loads can overlap. Each online softmax step covers two tiles of 16 cells.
-#include "qwen-family/prompt_attn_common.h"
+#include "qwen-family/prompt_rows.cl"
 #include "qwen-family/attn_xmx.h"
 
 #if Q_ATT_SLOTS % 8 || Q_ATT_SLOTS < Q_ATT_H / Q_ATT_KV

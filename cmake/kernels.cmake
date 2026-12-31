@@ -146,7 +146,8 @@ function(engine_add_kernel_module name)
     set(headers ${ENGINE_KERNEL_HEADERS})
     file(GLOB arch_headers CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/kernels/arch/${family}/*.h)
     list(APPEND headers ${arch_headers})
-    if(src_rel MATCHES "^kernels/models/([^/]+)/")
+    # The module owner supplies the layout even when the whole source is shared.
+    if(CMAKE_CURRENT_SOURCE_DIR MATCHES "/kernels/models/([^/]+)$")
       set(model ${CMAKE_MATCH_1})
       file(GLOB_RECURSE private_headers CONFIGURE_DEPENDS
            ${CMAKE_SOURCE_DIR}/kernels/models/${model}/*.h
@@ -169,6 +170,13 @@ function(engine_add_kernel_module name)
       string(APPEND dev_opts " -DENGINE_HPG")
     endif()
     set(src ${CMAKE_SOURCE_DIR}/${src_rel})
+    # A module can compose its private launches with shared entry points (ADR-0141).
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${src}")
+    file(STRINGS "${src}" includes REGEX "^#include \"[^\"]+[.]cl\"")
+    foreach(line IN LISTS includes)
+      string(REGEX REPLACE "^#include \"([^\"]+)\".*" "\\1" part "${line}")
+      list(APPEND headers "${CMAKE_SOURCE_DIR}/kernels/shared/${part}")
+    endforeach()
     add_custom_command(
       OUTPUT ${spv_out}/${name}.spv
       COMMAND ${ENGINE_OCLOC} compile -q -spv_only -file ${src} -device ${_spv_dev_${family}}
