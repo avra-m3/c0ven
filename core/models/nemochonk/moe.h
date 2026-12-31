@@ -135,6 +135,7 @@ class Moe {
   uint32_t finish_swaps(uint32_t limit);
   // Throws if an upload could have overwritten part of an active slot.
   void require_valid() const;
+  void check_swaps(shared::SwapGate &gate, bool kv_short) const;
   bool swaps_ready() const;
   bool swaps_settled() const;
   // Mapped empty slots can receive host or disk experts in parallel with the current decode.

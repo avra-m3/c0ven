@@ -8,16 +8,27 @@
 namespace engine::shared {
 
 bool ExpertMovement::ready() const {
-  auto done = [](const std::future<void> &job) {
+  auto done = [](const std::shared_future<void> &job) {
     return !job.valid() || job.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
   };
   return done(swap_) && done(move_);
 }
 
+bool ExpertMovement::succeeded() const {
+  if (!ready()) return false;
+  try {
+    if (swap_.valid()) swap_.get();
+    if (move_.valid()) move_.get();
+    return true;
+  } catch (...) {
+    return false;  // The joining caller handles the exception and any partial plan.
+  }
+}
+
 void ExpertMovement::drain() noexcept {
   for (auto *job : {&swap_, &move_}) {
     try {
-      if (job->valid()) job->get();
+      if (job->valid()) std::exchange(*job, {}).get();
     } catch (...) {
       // Both lanes must retire even if the first one failed.
     }

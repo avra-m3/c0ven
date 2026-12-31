@@ -39,6 +39,8 @@ class SwapCadence {
   void step(uint32_t rows, uint32_t layers_missed, double ms);
   // A plan has run.
   void plan() { plans_++; }
+  // A prompt boundary or a change of writer count can make the next plan look early.
+  void defer() { deferred_ = true; }
   // A swap round that took ms has run.
   void round(double ms);
   // Whether a round is due. With several writers, every kMaxPlans plans
@@ -51,6 +53,7 @@ class SwapCadence {
   double round_ms_ = 0;  // the last round's time
   double missed_ms_ = 0; // the misses' estimated cost since the last round
   uint32_t plans_ = 0;   // plans since the last round
+  bool deferred_ = false;
   bool fitted_ = false;  // a cost was estimated for some step
 };
 

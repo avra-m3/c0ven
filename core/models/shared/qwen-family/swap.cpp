@@ -46,7 +46,6 @@ void Runtime::note_prompt_routing(bool add) {
 // while the swap worker prepares the next selection from a snapshot of the counts.
 // Lending or reclaiming KV blocks takes priority and runs on the engine thread.
 std::optional<uint32_t> Runtime::swap_round(uint32_t max_swaps, SwapMode mode) {
-  const bool decay = mode != SwapMode::idle;
   if (!share_) {
     bool any = false;
     for (const auto &hl : host_layers_)
@@ -56,13 +55,16 @@ std::optional<uint32_t> Runtime::swap_round(uint32_t max_swaps, SwapMode mode) {
       }
     if (!any) return 0;
   }
+  shared::SwapGate gate;
+  gate.include(movement_, share_ && kv_short());
+  if (gate.defer(mode)) return std::nullopt;
   if (cold_) max_swaps = std::min(max_swaps, 64u);
   join_round();
   const uint32_t applied = apply_round();
   bool chosen = false;
   if (share_) {
     const uint32_t m = kv_margin_;
-    if (kv_own_ < std::min(kv_pages_, kv_want_ + m) || (kv_res_ && ring_own_ < std::min(kv_res_, ring_want_ + m))) {
+    if (kv_short()) {
       plan_evict(std::min(kv_pages_, kv_want_ + 2 * m), std::min(kv_res_, ring_want_ + 2 * m), true);
       chosen = true;
     } else {
@@ -85,7 +87,7 @@ std::optional<uint32_t> Runtime::swap_round(uint32_t max_swaps, SwapMode mode) {
   std::vector<float> use;
   if (!chosen) use = use_;
   constexpr shared::SwapPolicy kSwapPolicy{};
-  if (decay) shared::decay_routing(use_, kSwapPolicy);  // the counts decay each round
+  if (mode != SwapMode::idle) shared::decay_routing(use_, kSwapPolicy);
   start_round(std::move(use), chosen ? 0 : max_swaps);
   return applied;
 }
@@ -245,12 +247,14 @@ void Runtime::start_round(std::vector<float> use, uint32_t max_swaps) {
   // A round that changes the staging records the prompt path's next copy list too: from the anonymous arena a
   // list costs a bind per copy to record and an unbind to free (docs/measurements/MEASUREMENTS.md#2026-10-17-swaps-keep-the-copies).
   // Swaps leave the staging's pieces where they are.
-  bool has_copy = false;
-  for (const auto &card : cards_) has_copy |= (card->pc && card->pc->copy);
-  bool restage = !evict_next_.empty() && has_copy;
-  for (const SwapPlan &w : swap_next_) restage |= w.out == kNoExpert && has_copy;
-  movement_.start_swap([this, slot_max, max_w, restage, use = std::move(use), max_swaps,
-                          old = std::move(retired_)]() mutable {
+  const auto kind = max_swaps ? shared::SwapKind::exchange
+                              : evict_next_.empty() ? shared::SwapKind::refill : shared::SwapKind::eviction;
+  // A prompt can replace its copy list while the worker records the next one.
+  std::array<bool, kMaxCards> copy{};
+  if (kind != shared::SwapKind::exchange)
+    for (size_t c = 0; c < cards_.size(); ++c) copy[c] = cards_[c]->pc && cards_[c]->pc->copy;
+  movement_.start_swap(kind, [this, slot_max, max_w, copy, use = std::move(use), max_swaps,
+                              old = std::move(retired_)]() mutable {
     old.clear();
     if (max_swaps) choose_swaps(use, max_swaps);
     if (cold_) {
@@ -310,10 +314,10 @@ void Runtime::start_round(std::vector<float> use, uint32_t max_swaps) {
       to_runs(dt.type, {{x.down + slice.down0, slice.down / shape_.embd, 0, shape_.embd, 0, card.ff / dqk}},
               buf + L.down_off);
     });
-    if (restage) {
+    if (std::ranges::any_of(copy, [](bool needed) { return needed; })) {
       const Staging st = staging_after();
-      for (auto &card : cards_)
-        next_copies_.push_back(card->pc && card->pc->copy ? prompt_copies(*card, st, next_copy_count_) : nullptr);
+      for (size_t c = 0; c < cards_.size(); ++c)
+        next_copies_.push_back(copy[c] ? prompt_copies(*cards_[c], st, next_copy_count_) : nullptr);
     }
   });
   retired_.clear();

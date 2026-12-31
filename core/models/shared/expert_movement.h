@@ -14,22 +14,28 @@
 #include <utility>
 #include <vector>
 
+#include "api/model.h"
 #include "models/shared/banks.h"
 #include "models/shared/expert_residency.h"
 
 namespace engine::shared {
+
+enum class SwapKind { exchange, refill, eviction };
 
 // Only the engine thread starts or joins jobs. The swap job prepares the next map; the move job
 // fills arena addresses the last map left behind. Neither may change a live map.
 class ExpertMovement {
  public:
   ~ExpertMovement() { drain(); }
-  void start_swap(auto job) { start(swap_, std::move(job)); }
+  void start_swap(SwapKind kind, auto job) {
+    start(swap_, std::move(job));
+    kind_ = kind;
+  }
   void start_move(auto job) { start(move_, std::move(job)); }
   void join_swap(auto discard) {
     require_valid();
     try {
-      if (swap_.valid()) swap_.get();
+      if (swap_.valid()) std::exchange(swap_, {}).get();
     } catch (...) {
       discard();
       throw;
@@ -37,7 +43,7 @@ class ExpertMovement {
   }
   void join_swap() { join_swap([] {}); }
   void join_move() {
-    if (move_.valid()) critical([&] { move_.get(); });
+    if (move_.valid()) critical([&] { std::exchange(move_, {}).get(); });
   }
 
   // A submission may fail after an earlier rank started reading its source. Keep that source
@@ -71,12 +77,16 @@ class ExpertMovement {
     if (failed_) throw std::runtime_error("expert transfer failed; reopen the model");
   }
   bool ready() const;
+  // A failed preparation can leave an empty plan. Idle callers must still join it.
+  bool succeeded() const;
+  bool exchange() const { return has_swap() && kind_ == SwapKind::exchange; }
   bool has_swap() const { return swap_.valid(); }
   void drain() noexcept;  // before releasing any worker input, including on a failed open
 
  private:
   bool failed_ = false;
-  std::future<void> swap_, move_;
+  SwapKind kind_ = SwapKind::exchange;
+  std::shared_future<void> swap_, move_;
   // A published host view still points into staging until the move completes.
   // A failed launch or move must never look like an empty, successful lane.
   void critical(auto action) {
@@ -88,10 +98,25 @@ class ExpertMovement {
       throw;
     }
   }
-  void start(std::future<void> &lane, auto &&job) {
+  void start(std::shared_future<void> &lane, auto &&job) {
     if (lane.valid()) throw std::logic_error("expert movement job not joined");
     critical([&] { lane = std::async(std::launch::async, std::move(job)); });
   }
+};
+
+// Decide for the whole model before any group publishes a map or decays its counts.
+// Only inspect engine-owned state: a worker may still be building its choices.
+class SwapGate {
+ public:
+  void include(const ExpertMovement &work, bool kv_short) {
+    work.require_valid();
+    required_ |= kv_short || (work.has_swap() && !work.exchange());
+    busy_ |= work.exchange() && !work.ready();
+  }
+  bool defer(SwapMode mode) const { return mode == SwapMode::adaptive && busy_ && !required_; }
+
+ private:
+  bool required_ = false, busy_ = false;
 };
 
 struct SwapPolicy {

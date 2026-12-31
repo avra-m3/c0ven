@@ -1291,7 +1291,7 @@ struct engine_ctx {
           stats.swaps += *swapped;
           stats.swap_ns += swap_ns;
         } else if (swaps && run_round) {
-          // Leave the cadence due: retry while the same placement is still in use.
+          swap_cadence.defer();
           stats.swap_rounds_skipped++;
         }
         stats.ngram_rows = ng.rows;

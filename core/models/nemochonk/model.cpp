@@ -2040,16 +2040,21 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
         src += stage.mixers_->kv_page_bytes();
       });
   }
+  bool kv_short() const {
+    return vm_share_ && vm_share_->own_pages() < std::min(kv_pages(), kv_want_ + kv_margin_);
+  }
   std::optional<uint32_t> swap_round(uint32_t max_swaps, SwapMode mode) override {
-    const bool decay = mode != SwapMode::idle;
     auto lock = audit_lock();
     require_awake();
     if (!adapt_swaps_ || !max_swaps) return 0;
+    shared::SwapGate gate;
+    foreach_stage([&](const Nano &stage) { stage.moe_->check_swaps(gate, stage.kv_short()); });
+    if (gate.defer(mode)) return std::nullopt;
     uint32_t remaining = max_swaps, groups = uint32_t(earlier.size() + 1), applied = 0;
     foreach_stage([&](Nano &stage) {
       const uint32_t budget = remaining / groups--;
       remaining -= budget;
-      applied += stage.swap_stage(budget, decay);
+      applied += stage.swap_stage(budget, mode != SwapMode::idle);
     });
     return applied;
   }
@@ -2059,7 +2064,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     if (share_ && vm_share_) {
       const uint32_t own = vm_share_->own_pages();
       const uint32_t m = kv_margin_;
-      if (own < std::min(kv_pages(), kv_want_ + m)) {
+      if (kv_short()) {
         ensure_kv(std::min(kv_pages(), kv_want_ + 2 * m), true);
         return applied;
       }

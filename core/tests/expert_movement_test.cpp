@@ -39,7 +39,7 @@ void publication() {
   for (size_t first : {0, 1}) {
     ExpertMovement movement;
     unsigned live = 1, pending = 0, commits = 0, ready = 0;
-    movement.start_swap([&] { pending = 2; });
+    movement.start_swap(SwapKind::exchange, [&] { pending = 2; });
     movement.join_swap();
     movement.publish(2, [&] { check(live == 1 && pending == 2, "prepared map"); },
                      [&](size_t i) {
@@ -78,7 +78,7 @@ void publication() {
 
   ExpertMovement movement;
   unsigned pending = 0, discarded = 0;
-  movement.start_swap([&] {
+  movement.start_swap(SwapKind::exchange, [&] {
     ++pending;
     throw std::domain_error("late read");
   });
@@ -90,11 +90,11 @@ void publication() {
   }
   movement.join_swap(discard);
   check(!pending && discarded == 1, "preparation not retired exactly once");
-  movement.start_swap([&] { ++pending; });
+  movement.start_swap(SwapKind::exchange, [&] { ++pending; });
   movement.join_swap();
   discard();
   check(!pending && discarded == 2, "cancellation");
-  movement.start_swap([] { throw std::domain_error("shutdown"); });
+  movement.start_swap(SwapKind::exchange, [] { throw std::domain_error("shutdown"); });
   movement.start_move([&] { ++pending; });
   movement.drain();
   movement.drain();
@@ -110,7 +110,7 @@ int main() {
     ExpertMovement movement;
     std::promise<void> gate;
     int result = 0;
-    movement.start_swap([wait = gate.get_future(), &result] { wait.wait(); result = 7; });
+    movement.start_swap(SwapKind::exchange, [wait = gate.get_future(), &result] { wait.wait(); result = 7; });
     movement.start_move([] { throw std::domain_error("host move"); });
     check(!movement.ready(), "swap was not published");
     gate.set_value();

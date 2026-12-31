@@ -185,7 +185,7 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   // The swap and move threads are done.
   bool swaps_ready() const override { return movement_.ready(); }
   // No swaps, refills or evictions. After swaps_ready.
-  bool swaps_settled() const override { return swaps_ready() && swap_next_.empty() && evict_next_.empty(); }
+  bool swaps_settled() const override { return movement_.succeeded() && swap_next_.empty() && evict_next_.empty(); }
 
   const LoadInfo &info() const override { return info_; }
   const StepStats &last_stats() const override { return stats_; }
@@ -371,6 +371,7 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   void map_cache(Card &card, uint32_t l, size_t blocks);
   void grow_kv(uint32_t pages, uint32_t ring);
   void shrink_kv(uint32_t pages, uint32_t ring);
+  bool kv_short() const;
   void plan_evict(uint32_t pages, uint32_t ring, bool beside);
   void fill_evict();
   void apply_evict(std::chrono::steady_clock::time_point t0, bool beside);

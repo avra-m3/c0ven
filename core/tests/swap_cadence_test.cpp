@@ -116,6 +116,16 @@ int main() {
     EXPECT(!c.due(1), "3 plans after a round");
   }
 
+  {
+    SwapCadence c;
+    c.plan();
+    c.defer();
+    c.plan();
+    EXPECT(c.due(3), "deferred prompt boundary lost when another writer joined");
+    c.round(1);
+    EXPECT(!c.due(1), "retry stayed due after publication");
+  }
+
   // A lone prompt: no round while it is read, due or not; one when it ends.
   EXPECT(!swap_round_runs(false, true, true, 0), "a lone prompt read, a round due");
   EXPECT(!swap_round_runs(false, false, true, 0), "a lone prompt read");

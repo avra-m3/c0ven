@@ -1069,7 +1069,7 @@ void Moe::prepare_swaps(uint32_t limit) {
   m.copy_lists();
   limit = std::min(limit, 32u);
   auto &stage = m.scratch(limit);
-  m.movement.start_swap([&m, &stage, limit, use = *m.use_] {
+  m.movement.start_swap(shared::SwapKind::exchange, [&m, &stage, limit, use = *m.use_] {
     const auto tables = m.weights.swap_tables();
     auto choices = shared::choose_swaps(m.weights.banks, use, tables.state, limit, {}, {}, tables.tiers);
     if (choices.empty()) return;
@@ -1089,10 +1089,14 @@ void Moe::prepare_swaps(uint32_t limit) {
 
 void Moe::require_valid() const { impl_->movement.require_valid(); }
 
+void Moe::check_swaps(shared::SwapGate &gate, bool kv_short) const {
+  gate.include(impl_->movement, kv_short);
+}
+
 bool Moe::swaps_ready() const { return impl_->movement.ready(); }
 
 bool Moe::swaps_settled() const {
-  return swaps_ready() && impl_->choices.empty() && impl_->refills.empty() && impl_->evictions.empty();
+  return impl_->movement.succeeded() && impl_->choices.empty() && impl_->refills.empty() && impl_->evictions.empty();
 }
 
 uint32_t Moe::finish_swaps(uint32_t limit) {
@@ -1192,7 +1196,7 @@ void Moe::prepare_refills(std::span<const shared::RefillChoice> choices) {
   for (uint32_t l = 0; l < layers; ++l)
     if (count[l]) m.borrowed[l].reserve(m.borrowed[l].size() + count[l]);
   auto &stage = m.scratch(std::min<size_t>(disk, 2));
-  m.movement.start_swap([&m, &stage, cards, bytes, batch = std::move(refills)]() mutable {
+  m.movement.start_swap(shared::SwapKind::refill, [&m, &stage, cards, bytes, batch = std::move(refills)]() mutable {
     size_t i = 0;
     while (i < batch.size()) {
       // Empty slots have no readers. A disk source is reusable only after both uploads.
@@ -1235,7 +1239,7 @@ void Moe::prepare_evictions(std::span<const shared::LayerEvict> plan) {
   }
   if (victims.empty()) return;
   m.copy_lists();
-  m.movement.start_swap([&m, batch = std::move(victims)]() mutable {
+  m.movement.start_swap(shared::SwapKind::eviction, [&m, batch = std::move(victims)]() mutable {
     m.read_slots([&](auto download) {
       for (const auto &v : batch)
         if (v.dest) download(m.weights.row(v.layer)[v.id], v.dest);
