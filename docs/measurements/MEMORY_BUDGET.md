@@ -224,8 +224,10 @@ rows above unless labelled; the two cards are the same.
 | Working memory | 1,600,663,296 | *estimate* |
 | Left for the reserve and the experts | 19,696,917,504 | |
 
-This table keeps its first estimate of working memory. The plan now works it out from the slots, the context, the KV pool
-and the drafter: `model_memory` in `engine/models/qwen4exp/memory.py`, about 3.4 GiB at one slot and 262,144 tokens.
+The table uses a fixed working memory estimate. The plan's *estimate* depends on the slots, context, KV pool and
+drafter. With one slot, 262,144 tokens and MTP, `model_memory` in `engine/models/qwen4exp/memory.py` gives 3.14 GiB
+per card. Prompt attention needs the larger of the card's indexer scores and its temporary FP16 keys and values.
+The indexer finishes selecting candidates before attention converts the keys and values in the same space.
 
 ### The reserve per sequence, per card
 

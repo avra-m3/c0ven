@@ -376,10 +376,8 @@ def memory_sizer(
     # kvs_row_claims in qwen-family/card.h: 512 indexed pages and 32 ahead, for up to 8 rows of a slot.
     min_stream_pages = 8 * (512 + kv_tail_claims + 32) + 1
     indexer_cell = attention * _q8(key_values)
-    # The prompt path's fp16 K and V for each context token (prompt_products.cpp, `P.kh`, `P.vh`). Per pool token: each
-    # attention layer's pooled indexer key in f32, one for each page (weights.cpp, `L.pooled`), and one fp16 copy of
-    # those keys split in two halves (prompt_products.cpp, `P.ikh`, `P.ikl`).
-    fp16_kv = FP16 * kv_values
+    # Each attention layer's pooled indexer key in f32, one for each page (weights.cpp, `L.pooled`), and one fp16 copy
+    # of those keys split in two halves (prompt_products.cpp, `P.ikh`, `P.ikl`).
     pooled_key = F32 * key_values // PAGE_CELLS
     split_key = 2 * FP16 * key_values // PAGE_CELLS
     gdn_state = deltanet_state_bytes(table)
@@ -501,7 +499,10 @@ def memory_sizer(
 
     def working_bytes(o: PlanOptions, pool: int, grp: Group = last) -> int:
         rows = min(PROMPT_CHUNK if o.prompt_chunk is None else o.prompt_chunk, o.context // 64 * 64)
-        by_context = (rows + fp16_kv) * o.context // grp.w
+        # One page per indexer block. Both FP16 head rows and the chunk's row count keep the spans
+        # 256-byte aligned (scratch_layout.h).
+        blocks = -(-(o.context // PAGE_CELLS) // grp.w)
+        by_context = max(F32 * rows * blocks, FP16 * kv_values * o.context // grp.w)
         by_pool = (attn[grp.g] * pooled_key + split_key) * pool // grp.w
         drafter = draft_working(o, rows, grp.w, last=grp is last)
         # The plan already counts a draft ring per slot and raw index keys for each slot's whole context.
