@@ -28,6 +28,7 @@
 #include "models/shared/expert_movement.h"
 #include "models/shared/checkpoints.h"
 #include "models/shared/groups.h"
+#include "models/shared/placement.h"
 #include "models/shared/kv_share_vm.h"
 #include "models/shared/kv_stream.h"
 #include "models/shared/mtp_drafter.h"
@@ -2282,11 +2283,8 @@ static std::unique_ptr<Nano> build(const Json &params, const Options &opt, bool 
     if (!opt.ranks.empty() && opt.ranks.size() > visible) throw std::invalid_argument("missing GPU");
     return active_cards(opt.max_cards, visible, draft);
   }, opt.devices());
-  std::vector<uint64_t> memory;
-  for (const auto &c : world->cards()) memory.push_back(opt.card_memory(c.memory, memory.size()));
-  const auto widths = shared::configured_group_widths(world->ncards(), opt.ranks);
   const uint64_t head = uint64_t(w.shape.vocab_size) * E * 2 + (opt.draft_dir.empty() ? 0 : 2ull << 30);
-  auto groups = shared::plan_groups(world->ncards(), memory, {}, plan.size(), head, widths, opt.ranks);
+  auto groups = shared::discover_groups(*world, nullptr, uint32_t(plan.size()), head, opt);
   shared::bind_ranges(groups, opt.ranks, Experts::hidden, 128);
   const auto split = tx ? (shared::page_classes_of(groups) == 2 ? split_resident(w) : std::vector<SplitTensor>{})
                         : read_split(file, shared::page_classes_of(groups), opt.kv_pages);
