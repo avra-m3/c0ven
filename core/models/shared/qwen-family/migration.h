@@ -11,7 +11,8 @@ struct Runtime::Transition {
   Runtime &target;
   Migration &move;
   shared::Transfer &transfer = move.drain.transfer;
-  std::vector<size_t> extra{}, spare{};
+  std::vector<std::vector<size_t>> extra{};
+  std::vector<size_t> spare{};
   std::vector<uint32_t> counts{};
   shared::Recycle reuse{};
   void arena(std::span<const uint32_t> cached);

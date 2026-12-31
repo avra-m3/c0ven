@@ -439,7 +439,7 @@ void Runtime::Transition::experts() {
       if (c.cache.empty()) continue;
       auto &region = c.cache[l];
       if (region.fixed) shared::FixedCache::map(rt, c.dev, region, target.blk_);
-      const size_t n = extra.empty() ? 0 : extra[l];
+      const size_t n = c.dev < extra.size() && l < extra[c.dev].size() ? extra[c.dev][l] : 0;
       for (size_t i = 0; i < n; ++i) {
         const auto block = rt.vm_create(c.dev, target.blk_);
         rt.vm_map(region.va + region.fixed + i * target.blk_, target.blk_, block);

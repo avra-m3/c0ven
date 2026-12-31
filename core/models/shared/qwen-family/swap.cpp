@@ -160,9 +160,12 @@ uint32_t Runtime::apply_round() {
     for (uint32_t l = 0; l < shape_.layers; l++) {
       if (top[l] < 0) continue;
       const uint32_t g = layer_group_[l];
-      size_t b = home(l).cache[l].blocks.size();
-      while (cache_slots(l, b) <= (uint32_t)top[l]) b++;
-      for (uint32_t c = 0; c < group_width(g); c++) map_cache(group_card(g, c), l, b);
+      for (uint32_t c = 0; c < group_width(g); c++) {
+        Card &card = group_card(g, c);
+        const size_t want =
+            shared::vm_cache_blocks_for(card.cache[l].fixed, blk_, card.layers[l].slot_bytes, uint32_t(top[l]) + 1);
+        if (card.cache[l].blocks.size() < want) map_cache(card, l, want);
+      }
     }
     if (!vm_remap_.empty()) run_vm(false);
     std::vector<bool> changed(shape_.layers, false);
