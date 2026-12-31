@@ -275,6 +275,25 @@ def test_balancing_a_full_cache_still_needs_whole_tiles(monkeypatch: pytest.Monk
         memory_plan(table, options.placed(equal=True))
 
 
+def test_choose_split_steps_back_from_over_skewed_cut(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("ENGINE_EQUAL_SPLIT", raising=False)
+    vram = (48 * GIB, 28 * GIB)
+    options = plan_options(cards=2, card_vram=vram, usable_vram=min(vram), slots=1, context=32768, draft=True)
+    result = memory_plan(TABLE, options)
+    assert result.experts_cached == result.experts_total
+    assert result.streamed_kv_bytes == 0
+    assert [r.ff for r in result.ranks] == [384, 256]
+
+
+def test_three_card_tie_leaves_largest_card_in_final_group():
+    fwd = plan_groups(3, [24 * GIB, 20 * GIB, 16 * GIB], 48)
+    rev = plan_groups(3, [16 * GIB, 20 * GIB, 24 * GIB], 48)
+    assert fwd[1].devs == (0,)
+    assert rev[1].devs == (2,)
+    assert sorted(fwd[0].devs) == [1, 2]
+    assert sorted(rev[0].devs) == [0, 1]
+
+
 def test_working_file_separates_card_vram_and_groups(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.delenv("ENGINE_EQUAL_SPLIT", raising=False)
     model = tmp_path / "m.gguf"

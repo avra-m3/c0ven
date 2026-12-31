@@ -114,7 +114,7 @@ def plan_groups(
     if devices:
         devs_by_g = list(devices)
     else:
-        pairs = best_pairs(cards, ws.count(2), lambda a, b: (0, abs(mem[a] - mem[b]), 0, 0))
+        pairs = best_pairs(cards, ws.count(2), lambda a, b: (0, abs(mem[a] - mem[b]), mem[a] + mem[b], 0))
         used = {d for pair in pairs for d in pair}
         singles = ((i,) for i in range(cards) if i not in used)
         paired = iter(pairs)
@@ -197,6 +197,7 @@ def rank_widths(
     key_tile: int = 1,
     spread_keys: bool = False,
     vocab: int = 0,
+    ff_cuts: Sequence[int] = (),
 ) -> tuple[Rank, ...]:
     """Plan local tensor widths in physical card order. vram gives per-device limits in bytes;
     fixed gives each group's estimated fixed bytes per rank. alignment is the joint expert tile
@@ -228,7 +229,15 @@ def rank_widths(
         if forced or (vram[i] == vram[j] and even):
             continue
         a, b = (max(1, vram[d] - fixed[g.g]) for d in g.devs)
-        ff = min(hidden - floor, max(floor, split_width(hidden, tile, a, b)))
+        override = ff_cuts[g.g] if g.g < len(ff_cuts) else 0
+        if override:
+            if override < floor or override > hidden - floor or override % tile:
+                raise PlanError(
+                    f"group {g.g}: invalid expert cut {override} of {hidden} at alignment {tile}, minimum {floor}"
+                )
+            ff = override
+        else:
+            ff = min(hidden - floor, max(floor, split_width(hidden, tile, a, b)))
         kh = split_width(keys, key_tile, a, b) if keys else 0
         rows = split_width(head, 256, a, b) if head and head % 256 == 0 and head >= 512 else head // 2
         # Recurrent states synchronize at every layer. Prefer to use spare

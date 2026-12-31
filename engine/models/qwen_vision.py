@@ -183,7 +183,7 @@ def planner_with_vision(
         # Try the output and expert cuts first. Moving recurrent work onto the
         # wider rank is worthwhile if it unlocks an otherwise unavailable fit.
         try:
-            fast = choose_split(memory, target, balanced, size)
+            fast = choose_split(memory, target, balanced, size, lambda cuts: resize(target.equal, False, cuts))
         except PlanError:
             # The balanced fit has already failed for these exact options.
             return size(resize(target.equal, True), target)
@@ -193,7 +193,7 @@ def planner_with_vision(
         if extra.ranks == memory.ranks:
             return fast
         try:
-            roomy = choose_split(extra, target, balanced, size)
+            roomy = choose_split(extra, target, balanced, size, lambda cuts: resize(target.equal, True, cuts))
         except PlanError:
             return fast
         if not fast.ranks or (

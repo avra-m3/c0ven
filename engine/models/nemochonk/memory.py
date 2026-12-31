@@ -132,6 +132,7 @@ def model_memory(
     expert_sizes: tuple[int, int] | None = None,
     devices: tuple[tuple[int, ...], ...] = (),
     equal: bool = False,
+    ff_cuts: tuple[int, ...] = (),
 ) -> ModelMemory:
     """Return per-rank bytes for a checked Nano table on 1..8 cards.
 
@@ -209,6 +210,7 @@ def model_memory(
             banks.target[0].hidden,
             [128] * len(groups),
             min_hidden=768,
+            ff_cuts=ff_cuts,
         )
         if ranks:
             # NextN uses the same local MXFP4 width as the target. Activations in the
