@@ -429,6 +429,7 @@ void Runtime::free(void *p) {
 }
 
 void Runtime::free_card(uint32_t card) {
+  packing_ = false;
   if (!binding_.empty()) binding_.at(card) = {};
   for (auto r = ranges_.begin(); r != ranges_.end();) {
     if (r->second.first != (int)card) {
