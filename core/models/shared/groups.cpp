@@ -22,21 +22,25 @@ bool has_p2p(const std::vector<std::vector<bool>> &p2p, uint32_t a, uint32_t b) 
 struct Pairing {
   uint32_t p2p_pairs = 0;
   uint64_t imbalance = std::numeric_limits<uint64_t>::max();
+  uint64_t paired_mem = std::numeric_limits<uint64_t>::max();
   std::vector<std::pair<uint32_t, uint32_t>> pairs;
   bool found = false;
 };
 
-// Maximize P2P pairs, then minimize VRAM imbalance. Pair the lowest free card before
-// leaving it single: this visits pairings in card order and keeps the first tie.
+// Maximize P2P pairs, then minimize VRAM imbalance, then pair smaller cards so the largest
+// single card lands in the final group (output + drafter).
 void search_pairs(uint32_t free, uint32_t need,
                   const std::vector<uint64_t> &vram, const std::vector<std::vector<bool>> &p2p,
                   std::vector<std::pair<uint32_t, uint32_t>> &cur, uint32_t cur_p2p, uint64_t cur_imb,
-                  Pairing &best) {
+                  uint64_t cur_mem, Pairing &best) {
   if (cur.size() == need) {
-    if (!best.found || cur_p2p > best.p2p_pairs || (cur_p2p == best.p2p_pairs && cur_imb < best.imbalance)) {
+    if (!best.found || cur_p2p > best.p2p_pairs ||
+        (cur_p2p == best.p2p_pairs &&
+         (cur_imb < best.imbalance || (cur_imb == best.imbalance && cur_mem < best.paired_mem)))) {
       best.found = true;
       best.p2p_pairs = cur_p2p;
       best.imbalance = cur_imb;
+      best.paired_mem = cur_mem;
       best.pairs = cur;
     }
     return;
@@ -51,10 +55,10 @@ void search_pairs(uint32_t free, uint32_t need,
     if (!(free & (1u << b))) continue;
     cur.emplace_back(a, b);
     search_pairs(free & ~(1u << b), need, vram, p2p, cur, cur_p2p + has_p2p(p2p, a, b),
-                 cur_imb + abs_diff(vram[a], vram[b]), best);
+                 cur_imb + abs_diff(vram[a], vram[b]), cur_mem + vram[a] + vram[b], best);
     cur.pop_back();
   }
-  if (available > 2 * remaining) search_pairs(free, need, vram, p2p, cur, cur_p2p, cur_imb, best);
+  if (available > 2 * remaining) search_pairs(free, need, vram, p2p, cur, cur_p2p, cur_imb, cur_mem, best);
 }
 
 }  // namespace
@@ -139,7 +143,7 @@ std::vector<Group> plan_groups(uint32_t ncards, const std::vector<uint64_t> &vra
 
   Pairing best;
   std::vector<std::pair<uint32_t, uint32_t>> cur;
-  if (!arranged) search_pairs((1u << ncards) - 1u, npairs, mem, p2p, cur, 0, 0, best);
+  if (!arranged) search_pairs((1u << ncards) - 1u, npairs, mem, p2p, cur, 0, 0, 0, best);
 
   uint32_t used_mask = 0;
   for (const auto &[a, b] : best.pairs) used_mask |= (1u << a) | (1u << b);

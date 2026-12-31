@@ -293,7 +293,7 @@ def _int(table: TensorTable, key: str) -> int:
     return int(cast("int", table.field(key)))
 
 
-MemorySizer = Callable[[bool, bool], ModelMemory]
+MemorySizer = Callable[..., ModelMemory]
 
 
 def memory_sizer(
@@ -516,7 +516,7 @@ def memory_sizer(
 
     states = [fixed_state(grp) for grp in groups]
 
-    def size(equal: bool, spread_keys: bool) -> ModelMemory:
+    def size(equal: bool, spread_keys: bool, ff_cuts: Sequence[int] = ()) -> ModelMemory:
         ranks = rank_widths(
             groups,
             () if equal else card_vram,
@@ -527,6 +527,7 @@ def memory_sizer(
             key_tile=2,
             spread_keys=spread_keys,
             vocab=vocab,
+            ff_cuts=ff_cuts,
         )
         grouped = len(groups) > 1 or bool(ranks)
         by_card = group_of_card(groups, cards) if grouped else []

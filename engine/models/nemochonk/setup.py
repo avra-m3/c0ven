@@ -151,11 +151,18 @@ def open_config(
             raise PlanError("Nano DFlash requires its trained layer schedule and vocabulary")
         dense, sizes = compact_sizes(table)
 
-        def resize(o: PlanOptions) -> ModelMemory:
+        def resize(o: PlanOptions, ff_cuts: tuple[int, ...] = ()) -> ModelMemory:
             width = len(o.devices[-1]) if o.devices else configured_group_widths(o.cards)[-1]
             df = dflash.resize(width) if dflash and dflash.resize else dflash
             return model_memory(
-                dense, o.cards, dflash=df, card_vram=o.group_vram, expert_sizes=sizes, devices=o.devices, equal=o.equal
+                dense,
+                o.cards,
+                dflash=df,
+                card_vram=o.group_vram,
+                expert_sizes=sizes,
+                devices=o.devices,
+                equal=o.equal,
+                ff_cuts=ff_cuts,
             )
 
         memory = resize(options)
@@ -175,7 +182,7 @@ def open_config(
             o = replace(o, host_working=o.host_working + 4 * GIB)
         return memory_plan(m, o, prompt_chunk=_prompt_chunk)
 
-    mp = choose_split(memory, options, resize, measure)
+    mp = choose_split(memory, options, resize, measure, lambda cuts: resize(options, cuts))
     limit = mp.ordinary_host_limit if options.hugetlb_pool is not None else None
     selected = draft
     if draft and mtp:
@@ -197,6 +204,6 @@ def open_config(
     )
 
     def replan(o: PlanOptions) -> MemoryPlan:
-        return choose_split(resize(o), o, resize, measure)
+        return choose_split(resize(o), o, resize, measure, lambda cuts: resize(o, cuts))
 
     return replace(config, image_layout=protocol.ROW_IMAGE_LAYOUT, replan=replan), mp

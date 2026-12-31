@@ -205,6 +205,11 @@ void test_parse_group_widths() {
   EXPECT(gs11.size() == 2 && page_classes_of(gs11) == 1, "1,1 has page_classes 1");
   EXPECT(gs11[0].l1 == 24 && gs11[1].l1 == 48, "1,1 splits 48 into 24 + 24");
 
+  const auto fwd = plan_groups(3, {24 * kGiB, 20 * kGiB, 16 * kGiB}, no_p2p(3), 48);
+  const auto rev = plan_groups(3, {16 * kGiB, 20 * kGiB, 24 * kGiB}, no_p2p(3), 48);
+  EXPECT(fwd.size() == 2 && fwd[1].w == 1 && fwd[1].devs[0] == 0, "equal-skew tie leaves largest card last (fwd)");
+  EXPECT(rev.size() == 2 && rev[1].w == 1 && rev[1].devs[0] == 2, "equal-skew tie leaves largest card last (rev)");
+
   const auto w12 = parse_group_widths(" 1 , 2 ", 3);
   EXPECT(w12.size() == 2 && w12[0] == 1 && w12[1] == 2, "1,2 with spaces");
 

@@ -816,15 +816,27 @@ def choose_split(
     options: PlanOptions,
     resize: Callable[[PlanOptions], ModelMemory] | None,
     measure: Callable[[ModelMemory, PlanOptions], MemoryPlan],
+    rebalance: Callable[[tuple[int, ...]], ModelMemory] | None = None,
 ) -> MemoryPlan:
     """Compare equal and capacity-weighted cuts on identical devices and request settings.
 
     resize sizes another cut from the same tensor metadata. measure includes KV, checkpoint, vision and
-    draft policy. Prefer balanced compute when skew would not buy residency. Propagate the original
-    placement error if neither candidate fits.
+    draft policy. rebalance, when provided, builds a candidate with explicit per-group expert cuts so
+    over-skewed cuts can step back toward equal work when residency does not drop. Prefer balanced
+    compute when skew would not buy residency. Propagate the original placement error if neither
+    candidate fits.
     """
     if not memory.ranks or options.equal or resize is None:
         return measure(memory, options)
+
+    def no_worse(a: MemoryPlan, b: MemoryPlan) -> bool:
+        return (
+            a.experts_cached >= b.experts_cached
+            and a.arena_bytes <= b.arena_bytes
+            and a.streamed_kv_bytes <= b.streamed_kv_bytes
+            and a.options.context >= b.options.context
+            and a.pages >= b.pages
+        )
 
     def balanced() -> MemoryPlan:
         base = options.placed(equal=True)
@@ -842,16 +854,39 @@ def choose_split(
     try:
         even = balanced()
     except PlanError:
-        return candidate
-    if (
-        even.experts_cached >= candidate.experts_cached
-        and even.arena_bytes <= candidate.arena_bytes
-        and even.streamed_kv_bytes <= candidate.streamed_kv_bytes
-        and even.options.context >= candidate.options.context
-        and even.pages >= candidate.pages
-    ):
+        even = None
+    if even is not None and no_worse(even, candidate):
         return even
-    return candidate
+    if rebalance is None or not candidate.ranks:
+        return candidate
+
+    groups = _groups(memory)
+    cuts = [candidate.ranks[devs[0]].ff if len(devs) == 2 else 0 for devs, _ in groups]
+    best = candidate
+    for g, (devs, _) in enumerate(groups):
+        if len(devs) != 2:
+            continue
+        r0, r1 = best.ranks[devs[0]], best.ranks[devs[1]]
+        tile = r0.ff_alignment
+        if not tile or not r0.ff or r0.ff == r1.ff:
+            continue
+        half = (r0.ff + r1.ff) // 2
+        step = -tile if r0.ff > half else tile
+        cur = r0.ff
+        while abs(cur - half) > tile:
+            nxt = cur + step
+            trial_cuts = tuple(nxt if i == g else c for i, c in enumerate(cuts))
+            try:
+                trial = measure(rebalance(trial_cuts), options)
+            except PlanError:
+                break
+            if no_worse(trial, best):
+                best = trial
+                cuts[g] = nxt
+                cur = nxt
+            else:
+                break
+    return best
 
 
 def plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
@@ -1233,7 +1268,11 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
             while True:
                 for d, sizes in zip(devs, sizes_by_rank, strict=True):
                     block = blocks[d]
-                    cost = sum(-(-(n * size) // block) * block for size in sizes)
+                    cost = (
+                        -(-sum(n * size for size in sizes) // block) * block
+                        if m.packed_cache
+                        else sum(-(-(n * size) // block) * block for size in sizes)
+                    )
                     cost += (largest - n) * m.card_staging_per_uncached[d]
                     if cost > card_free[d]:
                         if not n:
