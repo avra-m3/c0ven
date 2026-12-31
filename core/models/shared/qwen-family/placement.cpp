@@ -1,10 +1,7 @@
 // Qwen layer placement and prompt transfers between consecutive card groups.
 #include "models/shared/qwen-family/placement.h"
 
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-
+#include "models/shared/placement.h"
 #include "models/shared/qwen-family/prompt_events.h"
 #include "step.h"
 
@@ -16,50 +13,13 @@ bool Placement::place_groups(ze::Runtime &rt, ze::Library &lib, uint32_t layers,
                              uint64_t head_draft, const Options &opt) {
   layers_ = layers;
   attention_ = attention;
-  p2p_mat_.assign(ncards_, std::vector<bool>(ncards_, false));
-  if (ncards_ > 1) {
-    const char *no_p2p = std::getenv("ENGINE_NO_P2P");
-    if (no_p2p && *no_p2p && std::strcmp(no_p2p, "0") != 0) {
-      std::fprintf(stderr, "engine: peer access disabled by ENGINE_NO_P2P; exchanges go through host memory\n");
-    } else {
-      for (uint32_t a = 0; a < ncards_; a++) {
-        for (uint32_t b = a + 1; b < ncards_; b++) {
-          std::string why;
-          const bool ok = rt.peer_access(a, b, &lib, &why);
-          p2p_mat_[a][b] = p2p_mat_[b][a] = ok;
-          if (!ok)
-            std::fprintf(stderr, "engine: no peer access between cards %u and %u (%s)\n", a, b, why.c_str());
-        }
-      }
-    }
-  }
-  const auto widths = shared::configured_group_widths(ncards_, opt.ranks);
-  card_vram_.resize(ncards_);
-  for (uint32_t d = 0; d < ncards_; d++) card_vram_[d] = opt.card_memory(rt.cards()[d].memory, d);
-  // A supplied mixed-size layout has already charged each rank for its layers.
-  // Preserve its pairing; still use the measured link for each exchange.
-  const bool pinned = std::any_of(opt.ranks.begin(), opt.ranks.end(), [](const Rank &r) { return r.ff != 0; });
-  groups_ = shared::plan_groups(ncards_, card_vram_, pinned ? std::vector<std::vector<bool>>{} : p2p_mat_,
-                                layers_, head_draft, widths, opt.ranks);
-  if (pinned)
-    for (auto &g : groups_) g.p2p = g.w == 2 && p2p_mat_[g.devs[0]][g.devs[1]];
+  groups_ = shared::discover_groups(rt, &lib, layers_, head_draft, opt, &card_vram_, &p2p_mat_);
   page_classes_ = page_classes_of(groups_);
   layer_group_.assign(layers_, 0);
   bool any_no_p2p_pair = false;
   for (const Group &g : groups_) {
     for (uint32_t l = g.l0; l < g.l1; l++) layer_group_[l] = g.g;
     if (g.w > 1 && !g.p2p) any_no_p2p_pair = true;
-  }
-  if (ngroups() > 1) {
-    std::string desc;
-    for (const Group &g : groups_) {
-      if (!desc.empty()) desc += ", ";
-      desc += "g" + std::to_string(g.g) + "[";
-      for (uint32_t r = 0; r < g.w; r++) desc += (r ? "," : "") + std::to_string(g.devs[r]);
-      desc += "] layers " + std::to_string(g.l0) + "-" + std::to_string(g.l1 - 1);
-      if (g.w > 1) desc += g.p2p ? " (p2p)" : " (host)";
-    }
-    std::fprintf(stderr, "engine: %u cards in %u groups: %s\n", ncards_, ngroups(), desc.c_str());
   }
   return any_no_p2p_pair;
 }
