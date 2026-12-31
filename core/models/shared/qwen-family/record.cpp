@@ -227,8 +227,9 @@ void Runtime::record_list(Card &card, const DecodeLayout &layout, uint32_t W, St
           } else {
             if (mi >= parts.size() || !parts[mi].kv || parts[mi].layer != l)
               throw std::logic_error("missing KV decode event");
-            L.split();
-            L.wait({(*miss_events_)[parts[mi++].event]});
+            L.signal((*miss_events_)[parts[mi].ready + c]);
+            L.wait({(*miss_events_)[parts[mi].done]});
+            mi++;
           }
           L.launch(q4("kvs_gather_staged"),
                    {kvs_stage_k_[card.dev], kvs_stage_v_[card.dev], Ly.kc, Ly.vc, card.nkv, Ly.kst, Ly.miss,
@@ -270,8 +271,8 @@ void Runtime::record_list(Card &card, const DecodeLayout &layout, uint32_t W, St
                                     card.groups, card.ngroups, shape_.experts}, 1, 1, 1, group_wg(W));
     L.launch(q4("swiglu_a8"), {card.shg, card.shu, card.ff, plan, card.sha8}, (card.ff / 32 + 3) / 4, W, 1, 64);
     L.together(false);
-    const bool layer_split = mi < parts.size() && parts[mi].layer == l && !parts[mi].kv;
-    if (layer_split) L.split();
+    const bool host_miss = mi < parts.size() && parts[mi].layer == l && !parts[mi].kv;
+    if (host_miss && c == 0) L.signal((*miss_events_)[parts[mi].ready]);
     if (Ly.cache) {
       const uint32_t A = moe_group_rows(W);
       const auto gu = kernel_layout::select_moe_decode(lib_->arch(dev), Ly.gu_type, A, false);
@@ -302,8 +303,8 @@ void Runtime::record_list(Card &card, const DecodeLayout &layout, uint32_t W, St
     } else {
       matvec(L, card, Ly.sh_down, card.sha8, card.s, W, nrows);
     }
-    if (layer_split) {
-      if (c == 0) L.wait({(*miss_events_)[parts[mi].event]});
+    if (host_miss) {
+      if (c == 0) L.wait({(*miss_events_)[parts[mi].done]});
       mi++;
     } else if (c == 0) {
       L.launch(q4("cpu_wait"), {nmiss, ans_seq_ + 16 * l, plan, stuck_}, 1, 1, 1, 1);

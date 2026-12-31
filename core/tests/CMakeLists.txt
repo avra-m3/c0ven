@@ -89,6 +89,7 @@ add_test(NAME ze_helpers_path_test
          WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
 engine_test(decode_exchange_test SOURCES decode_exchange_test.cpp)
 engine_test(split_decode_test SOURCES split_decode_test.cpp)
+engine_test(event_decode_test SOURCES event_decode_test.cpp)
 engine_test(reshard_test SOURCES reshard_test.cpp)
 engine_test(drain_test SOURCES drain_test.cpp)
 engine_test(qwen4exp_groups_test MOE SOURCES qwen4exp_groups_test.cpp)
@@ -134,6 +135,9 @@ engine_test(qwen4_encoder_test GPU SOURCES encoder_test.cpp ARGS ${CMAKE_SOURCE_
 target_compile_definitions(qwen4_encoder_test PRIVATE TEST_QWEN4)
 set_tests_properties(encoder_test qwen4_encoder_test PROPERTIES TIMEOUT 1800)
 engine_test(batch_test GPU SOURCES batch_test.cpp ARGS ${CMAKE_SOURCE_DIR}/reference)
+add_test(NAME event_batch_test COMMAND batch_test ${CMAKE_SOURCE_DIR}/reference events)
+set_tests_properties(event_batch_test PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 600
+  ENVIRONMENT "ENGINE_NO_HOST_POLL=1")
 engine_test(pack_test GPU SOURCES pack_test.cpp ARGS ${CMAKE_SOURCE_DIR}/reference)
 engine_test(mtp_provider_gpu_test GPU SOURCES mtp_provider_gpu_test.cpp)
 engine_test(qwen4_mtp_provider_gpu_test GPU SOURCES mtp_provider_gpu_test.cpp)
@@ -181,7 +185,7 @@ add_test(NAME qwen4_api_test COMMAND qwen4_api_test)
 set_tests_properties(api_test qwen4_api_test PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 900)
 
 # Numerical agreement cannot make a run with the wrong arena backing pass.
-set_tests_properties(batch_test pack_test mtp_provider_gpu_test qwen4_mtp_provider_gpu_test dflash_provider_gpu_test
+set_tests_properties(batch_test event_batch_test pack_test mtp_provider_gpu_test qwen4_mtp_provider_gpu_test dflash_provider_gpu_test
   qwen4_dflash_provider_gpu_test dflash_test qwen4_dflash_test kl_test qwen4_kl_test encoder_test
   qwen4_encoder_test api_test qwen4_api_test PROPERTIES FAIL_REGULAR_EXPRESSION "engine: the arena: no reserved huge pages")
 

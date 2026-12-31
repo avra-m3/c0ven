@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <memory>
 
+#include "models/shared/event_decode.h"
 #include "test_util.h"
 #include "ze/library.h"
 #include "ze/ze.h"
@@ -110,6 +111,48 @@ int main() {
     for (uint32_t i = 0; i < n; i++) wrong += out[i] != i + b1;
     EXPECT(wrong == 0, "split list ordering: %u values wrong", wrong);
     rt.free(out);
+  }
+  // A host failure must release every wait and leave the same single-submission list ready for another step.
+  {
+    using namespace model_ops;
+    ze::Queue q(rt, 0, false, false);
+    ze::EventPool handoff(rt, 4);
+    ze::List L(rt, q);
+    auto *rows = static_cast<uint32_t *>(rt.alloc_host(3 * sizeof(uint32_t)));
+    auto *dev = static_cast<uint32_t *>(rt.alloc_device(0, sizeof(uint32_t)));
+    for (uint32_t mi = 0; mi < 2; mi++) {
+      L.copy(rows + mi, dev, sizeof(uint32_t));
+      L.signal(handoff[router_ready(mi)]);
+      L.wait({handoff[miss_done(mi)]});
+      L.copy(dev, rows + mi, sizeof(uint32_t));
+    }
+    L.copy(rows + 2, dev, sizeof(uint32_t));
+    L.close();
+    ze::List up(rt, 0, ze::List::immediate);
+    for (uint32_t step = 1; step <= 3; step++) {
+      for (uint32_t i = 0; i < handoff.size(); i++) ZE_CHECK(zeEventHostReset(handoff[i]));
+      rows[0] = rows[1] = rows[2] = 0;
+      up.fill(dev, &step, sizeof(step), sizeof(step));
+      up.synchronize();
+      struct Injected {};
+      try {
+        run_event_decode(
+            1, 0, 2, [&](uint32_t) { L.execute(); }, [&](uint32_t) { L.synchronize(); }, [] {}, [] {},
+            [&](uint32_t mi) { handoff.synchronize(router_ready(mi)); },
+            [&](uint32_t mi) {
+              EXPECT(rows[mi] == step + mi, "step %u: wrong job %u", step, mi);
+              if (step == 2) throw Injected{};
+              rows[mi]++;
+            },
+            [&](uint32_t mi) { ZE_CHECK(zeEventHostSignal(handoff[miss_done(mi)])); },
+            [] { return ze::queue_stuck(); }, [] { ze::mark_stuck(); });
+        EXPECT(step != 2 && rows[2] == step + 2, "step %u: wrong result", step);
+      } catch (const Injected &) {
+        EXPECT(!ze::queue_stuck(), "failed to drain after an exception");
+      }
+    }
+    rt.free(dev);
+    rt.free(rows);
   }
   if (rt.ncards() > 1) {
     ze::Library lib(rt);
