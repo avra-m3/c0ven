@@ -319,10 +319,10 @@ void Runtime::fill_evict() {
   std::vector<std::pair<const Evict *, uint32_t>> v;
   for (const Evict &ev : evict_next_)
     for (uint32_t k = 0; k < ev.victims.size(); k++) v.push_back({&ev, k});
-  auto staging = demotions(v.size());
+  auto *staging = demotions(v.size());
   auto read = [&](uint64_t i) {
     const Evict &ev = *v[i].first;
-    fill_piece(ev.l, ev.victims[v[i].second], host_layers_[ev.l]->pieces[ev.first + v[i].second], staging.get());
+    fill_piece(ev.l, ev.victims[v[i].second], host_layers_[ev.l]->pieces[ev.first + v[i].second], staging);
   };
   if (cold_) {
     for (size_t i = 0; i < v.size(); ++i) read(i);

@@ -379,7 +379,7 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   void install_copies();
   void log_share(const char *why, std::chrono::steady_clock::time_point t0 = {});
   DirectReader &swap_reader();
-  std::unique_ptr<DiskBacking> demotions(size_t victims);
+  DiskBacking *demotions(size_t victims);
   void fill_piece(uint32_t l, uint32_t e, uint8_t *piece, DiskBacking *staging = nullptr);
   uint8_t *spare_piece(uint64_t need);
   uint8_t *arena_piece(uint64_t need, std::optional<bool> reserve = {});
@@ -515,6 +515,7 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   shared::ExpertMovement movement_;
   std::vector<SwapMove> moves_;  // the last round's, until settle_moves
   std::unique_ptr<DirectReader> swap_reader_;
+  std::unique_ptr<DiskBacking> demotion_backing_;
   // Sharing (kv_share.cpp). Each card holds the same regions and block counts: Card::kv, 4 a + k for attention
   // layer a's K, V, raw keys and pooled keys, and Card::cache per layer.
   bool share_ = false;
