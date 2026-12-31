@@ -45,6 +45,7 @@ WORK_COUNTERS = (
     "lookup_drafts",
     "lookup_accepted",
     "swap_rounds",
+    "swap_rounds_skipped",
     "swaps",
     "idle_rounds",
     "draft_passes",
@@ -304,6 +305,10 @@ def _matching_work(runs: Sequence[Run], result: Decision) -> bool:
         if pattern is None:
             result.regression = "inconclusive"
             result.notes.append("Missing work evidence")
+            return False
+        if pattern["swap_rounds_skipped"]:
+            result.regression = "inconclusive"
+            result.notes.append("Fixed work deferred an exchange")
             return False
         patterns.append(pattern)
     base = patterns[0]

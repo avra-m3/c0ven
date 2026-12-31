@@ -64,6 +64,15 @@ def test_matching_work_uses_only_total_time_at_one_percent():
     assert "Host swap readings unavailable" in judge(runs, UNKNOWN).notes
 
 
+def test_fixed_rounds_cannot_defer_even_when_the_counts_match():
+    runs = fixed_rounds()
+    for run in runs:
+        run.work["fixed"]["deltas"]["swap_rounds_skipped"] = 1
+    result = judge(runs, UNKNOWN)
+    assert result.code == NEEDS_DECISION
+    assert "Fixed work deferred an exchange" in result.notes
+
+
 def test_work_changes_prevent_timing_but_not_an_acceptance_failure():
     runs = fixed_rounds()
     runs[2].work["fixed"]["plan_hash"] += 1

@@ -283,16 +283,23 @@ def quick_requests(
     return mode, [(pid, reference_body(messages, pid, name, limit or 512)) for pid in ids]
 
 
-def scenario_requests(name: str, messages: dict[str, Rec], ref_dir: Path) -> tuple[tuple[str, str, Body], ...]:
+def scenario_requests(
+    name: str, messages: dict[str, Rec], ref_dir: Path, *, limit: int | None = None
+) -> tuple[tuple[str, str, Body], ...]:
     """Return `(mode, id, body)` for every request run_scenario sends for `name`, in send order.
-    A concurrent group shares one mode. The long scenarios read `ref_dir`; missing files raise OSError.
+    `messages` holds the reference rows or the checked control body. `limit` caps output tokens for STANDARD.
+    Long prompts come from `ref_dir`. Raise ValueError for unknown scenarios, KeyError for missing rows
+    and OSError for missing files.
     """
 
     def ref(pid: str, tag: str = name, max_tokens: int = 512) -> tuple[str, Body]:
         return pid, reference_body(messages, pid, tag, max_tokens)
 
+    if name == CONTROL:
+        control = messages[name]
+        return (("alone", control["id"], control["body"]),)
     if name in STANDARD:
-        mode, requests = quick_requests(name, messages)
+        mode, requests = quick_requests(name, messages, limit=limit)
         return tuple((mode, pid, body) for pid, body in requests)
     if name == "long":
         row: Rec = json.loads((ref_dir / LONG_FILES[name][0]).read_text())
@@ -724,36 +731,21 @@ def draft_acceptance(work: vm.Work) -> Rec | None:
 def run_scenario(
     name: str, client: Client, messages: dict[str, Rec], ref_dir: Path, *, limit: int | None = None
 ) -> None:
-    def ref(pid: str, tag: str = name, max_tokens: int = 512) -> tuple[str, Body]:
-        return pid, reference_body(messages, pid, tag, max_tokens)
-
+    plan = scenario_requests(name, messages, ref_dir, limit=limit)
     raw_before, before = client.snapshot()
     notes: list[Rec] = []
-    if name == CONTROL:
-        row = messages[CONTROL]
-        client.send(name, "alone", row["id"], row["body"])
-    elif name in STANDARD:
-        mode, requests = quick_requests(name, messages, limit=limit)
-        if name in ("short", "fixed"):
-            client.send(name, mode, *requests[0])
-        elif name == "four":
-            client.together(name, mode, requests)
+    recs: list[Rec] = []
+    for mode, batch in itertools.groupby(plan, key=lambda row: row[0]):
+        requests = [(pid, body) for _, pid, body in batch]
+        if mode == "alone":
+            recs.extend(client.send(name, mode, pid, body) for pid, body in requests)
+        elif mode == "at once":
+            recs.extend(client.together(name, mode, requests))
+        elif mode in ("writers then one", "together"):
+            recs.extend(client.after_first(name, mode, requests[:-1], requests[-1]))
         else:
-            client.after_first(name, mode, requests[:-1], requests[-1])
-    elif name == "long":
-        row: Rec = json.loads((ref_dir / LONG_FILES[name][0]).read_text())
-        client.send(name, "alone", str(row["id"]), file_body(row, 256))
-    elif name == "long-two":
-        rows: list[Rec] = json.loads((ref_dir / LONG_FILES[name][0]).read_text())
-        client.together(name, "at once", [(str(r["id"]), file_body(r, 512)) for r in rows])
-    elif name == "one-card":
-        client.send(name, "alone", *ref("gpqa-1", f"{name}-a"))
-        client.together(name, "at once", [ref("gpqa-1", f"{name}-b"), ref("edit-py")])
-    elif name == "same-tokens":
-        g, e = ref("gpqa-1"), ref("edit-py")
-        recs = [client.send(name, "alone", *g), client.send(name, "alone", *e)]
-        recs += client.after_first(name, "together", [g], e)
-        recs += client.together(name, "at once", [g, e])
+            raise ValueError(f"unknown scheduling mode {mode}")
+    if name == "same-tokens":
         for pid in ("gpqa-1", "edit-py"):
             shas = {r["mode"]: r["sha"] for r in recs if r["id"] == pid}
             # Expected for now, so noted and not failed (TESTING.md, same-tokens): the experts the cards hold depend on
@@ -761,8 +753,6 @@ def run_scenario(
             if len(set(shas.values())) != 1:
                 say(f"  note: same-tokens {pid}: different text {shas}, expected for now")
                 notes.append({"note": "same-tokens", "id": pid, "text": shas})
-    else:
-        raise ValueError(f"unknown scenario {name}")
     raw_after, after = client.snapshot()
     if client.save_metrics:
         client.save_metrics(name, raw_before, raw_after)
@@ -1118,7 +1108,7 @@ def _control_pattern(run: Run) -> Rec:
     )
     if run.drafter != "off" or run.configured != "off" or any(pattern[k] for k in drafting):
         raise Blocked("drafting active or unverified")
-    if any(pattern[k] for k in ("swap_rounds", "swaps", "checkpoints_taken", "restores")):
+    if any(pattern[k] for k in ("swap_rounds", "swap_rounds_skipped", "swaps", "checkpoints_taken", "restores")):
         raise Blocked("placement or checkpoint activity during the control")
     if pattern["tokens"] != CONTROL_TOKENS or pattern["finish"] != "length":
         raise Blocked("controlled continuation ended early")
@@ -1358,7 +1348,7 @@ class Check:
                 _drafter(key, directory, args.test_profile, digests, kind)
                 self.test_env[key] = str(directory)
 
-    def _served_inputs(self, digests: fixtures.Digests, listed: set[Path]) -> None:
+    def _served_model(self, digests: fixtures.Digests) -> argparse.Namespace:
         from engine import process  # noqa: PLC0415
         from engine.models import qwen_family  # noqa: PLC0415
 
@@ -1398,6 +1388,13 @@ class Check:
                 "configuration_source": "served preflight",
             }
 
+        return engine
+
+    def _served_inputs(self, digests: fixtures.Digests, listed: set[Path]) -> None:
+        from engine.models import qwen_family  # noqa: PLC0415
+
+        args = self.args
+        engine = self._served_model(digests)
         claim = {"prompt": "long", "near-full": "long-two"}.get(args.claim)
         pins = {p: (size, h) for s, (p, size, h) in LONG_FILES.items() if s == claim or not self.skip.get(s)}
         fixtures.verify(self.ref_dir, digests, pins=pins)
@@ -2086,13 +2083,11 @@ class Check:
             raise Blocked("use an empty output directory for the control")
         try:
             pid, body = _control_request(source, self.b / "reference")
-            _model("--model", self.args.model, self.args.test_profile, fixtures.Digests(self.args.identities))
+            self._served_model(fixtures.Digests(self.args.identities))
         except (OSError, ValueError) as exc:
             raise Blocked(f"control preflight: {exc}") from exc
         self.messages[CONTROL] = {"id": pid, "body": body}
         self._plan_id = hashlib.sha256(self._plan_id.encode() + request_bytes(body)).hexdigest()
-        self._requested = "off"
-        self._configured = {tree: {"configured_drafter": "off"} for tree in (self.a, self.b)}
         self._seed_files = {}
         if self.args.preflight_only:
             say(f"control preflight passed: {pid}")

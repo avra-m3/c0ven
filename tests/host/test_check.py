@@ -75,7 +75,7 @@ def test_piece_verdict_matches_uninterrupted_check(
         leg.config = config
         if config == "fixed":
             leg.work["fixed"] = dict(plan_hash=1, experts_cached=1, deltas=dict.fromkeys(verify_judge.WORK_COUNTERS, 1))
-            leg.work["fixed"]["deltas"]["swapped_out_pages"] = 0
+            leg.work["fixed"]["deltas"].update(swapped_out_pages=0, swap_rounds_skipped=0)
             leg.requests[0].update(sha="same", finish="length")
         runner.runs.append(leg)
         return leg
@@ -346,7 +346,9 @@ def test_control_collects_single_request_work():
         patch.object(check.http.client, "HTTPConnection") as connection,
     ):
         connection.return_value.getresponse.return_value = _response({"prompt_tokens": 32, "completion_tokens": 128})
-        run_scenario(name, client, {name: {"id": "edit", "body": body}}, ROOT)
+        messages = {name: {"id": "edit", "body": body}}
+        assert check.scenario_requests(name, messages, ROOT) == (("alone", "edit", body),)
+        run_scenario(name, client, messages, ROOT)
     assert len(client.run.requests) == 1
     assert client.run.requests[0]["id"] == "edit"
     work = client.run.work[name]
@@ -415,6 +417,7 @@ def _control_leg(runner: check.Check, arm: str, config: str, scenarios: tuple[st
         ("lookup_drafts", 1),
         ("layer_drafts", 1),
         ("steps", 126),
+        ("swap_rounds_skipped", 1),
         ("sha", "different"),
         ("tokens", 127),
         ("plan_hash", 2),
