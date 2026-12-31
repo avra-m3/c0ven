@@ -247,6 +247,12 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
     std::optional<uint32_t> module_width;  // absent: choose the module for each batch
   };
   void record_mtp_list(Card &card, uint32_t width, uint32_t rest, bool chain, MtpHidden hidden);
+  struct PromptRecordLayout {
+    const char *attn_module, *gdn_module, *gdn_chunk_module;
+    uint32_t gdn_prompt_cols, gdn_prompt_gr, df_feat_tile;
+    bool hc_combine_per_stream, merge_scores, allow_down_bands, df_attention_input;
+  };
+  void record_prompt_list(ze::List &list, Card &card, uint32_t width, uint32_t runs, const PromptRecordLayout &layout);
 
   struct Mat {
     uint32_t type = 0, rows = 0, K = 0, bpr = 0;
