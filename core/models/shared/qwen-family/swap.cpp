@@ -269,13 +269,14 @@ void Runtime::start_round(std::vector<float> use, uint32_t max_swaps) {
     for (uint32_t v = 0; !cold_ && v < evict_next_.size(); v++)
       for (uint32_t k = 0; k < evict_next_[v].victims.size(); k++) victims.push_back({v, k});
     const uint64_t nw = swap_next_.size() * (max_w + 1);
-    const bool replacing = !swap_next_.empty() && swap_next_.front().out != kNoExpert;
-    auto staging = demotions(victims.size() + (replacing ? swap_next_.size() : 0));
+    const bool replacing = std::any_of(swap_next_.begin(), swap_next_.end(),
+                                       [](const SwapPlan &w) { return !w.host_only && w.out != kNoExpert; });
+    auto *staging = demotions(victims.size() + (replacing ? swap_next_.size() : 0));
     swap_reader().pool().run(nw + victims.size(), [&](uint64_t i) {
       if (i >= nw) {
         const Evict &ev = evict_next_[victims[i - nw].first];
         const uint32_t k = victims[i - nw].second;
-        fill_piece(ev.l, ev.victims[k], host_layers_[ev.l]->pieces[ev.first + k], staging.get());
+        fill_piece(ev.l, ev.victims[k], host_layers_[ev.l]->pieces[ev.first + k], staging);
         return;
       }
       const size_t idx = i / (max_w + 1);
@@ -284,7 +285,7 @@ void Runtime::start_round(std::vector<float> use, uint32_t max_swaps) {
       const auto &hl = *host_layers_[w.l];
       const uint32_t k = (uint32_t)(i % (max_w + 1));
       if (k == max_w) {
-        if (!cold_ && w.out != kNoExpert) fill_piece(w.l, w.out, w.piece, staging.get());
+        if (!cold_ && w.out != kNoExpert) fill_piece(w.l, w.out, w.piece, staging);
         return;
       }
       const uint32_t g = layer_group_[w.l];
@@ -321,13 +322,16 @@ DirectReader &Runtime::swap_reader() {
 }
 
 // Faulting victims through the file mapping lets a long session refill the host page cache.
-// Each worker needs at most one direct read in flight, and only for this round.
-std::unique_ptr<DiskBacking> Runtime::demotions(size_t victims) {
-  if (!victims || cold_) return {};
-  uint64_t bytes = 0;
-  for (const auto &layer : host_layers_) bytes = std::max(bytes, layer->read_slot_bytes());
-  auto &reader = swap_reader();
-  return std::make_unique<DiskBacking>(reader, std::min<size_t>(victims, reader.pool().size()), bytes);
+// Reuse one aligned staging buffer per swap worker across rounds instead of faulting fresh pages.
+DiskBacking *Runtime::demotions(size_t victims) {
+  if (!victims || cold_) return nullptr;
+  if (!demotion_backing_) {
+    uint64_t bytes = 0;
+    for (const auto &layer : host_layers_) bytes = std::max(bytes, layer->read_slot_bytes());
+    auto &reader = swap_reader();
+    demotion_backing_ = std::make_unique<DiskBacking>(reader, reader.pool().size(), bytes);
+  }
+  return demotion_backing_.get();
 }
 
 void Runtime::fill_piece(uint32_t l, uint32_t e, uint8_t *piece, DiskBacking *staging) {
