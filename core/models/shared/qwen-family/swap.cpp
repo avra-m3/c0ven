@@ -318,9 +318,12 @@ void Runtime::start_round(std::vector<float> use, uint32_t max_swaps) {
   retired_.clear();
 }
 
-// Use the original file handles and the same four workers for reads and conversion.
+// Use the original file handles and loader-sized workers for direct reads and conversion.
 DirectReader &Runtime::swap_reader() {
-  if (!swap_reader_) swap_reader_ = std::make_unique<DirectReader>(gguf_.files(), 4, disk_files_);
+  if (!swap_reader_) {
+    const uint32_t threads = std::clamp<uint32_t>(info_.loader_threads ? info_.loader_threads : 4u, 4u, 8u);
+    swap_reader_ = std::make_unique<DirectReader>(gguf_.files(), threads, disk_files_);
+  }
   return *swap_reader_;
 }
 

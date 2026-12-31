@@ -110,7 +110,8 @@ class CpuExperts {
   // Bound form. Strides count floats. Supply one distinct destination per job for rank_scatter,
   // otherwise none. The weights and buffers are borrowed until the worker pool returns.
   uint32_t compute_many(const CpuProduct &product, const std::vector<Job> &jobs, uint32_t ntok, const float *x,
-                        uint64_t x_stride, float *y, uint64_t y_stride, std::span<const size_t> scatter = {});
+                        uint64_t x_stride, float *y, uint64_t y_stride, std::span<const size_t> scatter = {},
+                        bool reuse_x = false);
 
   // The rows of h compute_many makes at a time in its one pool job: 32, or one block of the down's dot-product type
   // when that is longer. 0 when n_ff is not a multiple of them; compute_many then runs three pool jobs, which is slower.

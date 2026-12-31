@@ -237,7 +237,7 @@ uint32_t CpuExperts::compute_many(const ExpertShape &s, const std::vector<Job> &
 
 uint32_t CpuExperts::compute_many(const CpuProduct &product, const std::vector<Job> &jobs, uint32_t ntok,
                                   const float *x, uint64_t x_stride, float *y, uint64_t y_stride,
-                                  std::span<const size_t> scatter) {
+                                  std::span<const size_t> scatter, bool reuse_x) {
   const auto &s = product.spec();
   const uint32_t E = s.inputs, F = s.hidden, n = uint32_t(jobs.size());
   const bool ranked = s.output == ExpertOutput::rank_scatter;
@@ -252,11 +252,13 @@ uint32_t CpuExperts::compute_many(const CpuProduct &product, const std::vector<J
   const bool mx = s.planes == ExpertPlanes::codes_and_scales;
   const auto *gq = product.xq_, *dq = product.hq_;
   const size_t grow = product.gate_row_, xq_bytes = product.x_bytes_, hq_bytes = product.h_bytes_;
-  xqm_.resize((size_t)ntok * xq_bytes);
-  for (uint32_t t = 0; t < ntok; t++) {
-    auto *dst = xqm_.data() + t * xq_bytes;
-    if (mx) mxfp4_quantize(x + t * x_stride, dst, E);
-    else gq->from_float(x + t * x_stride, dst, E);
+  if (!reuse_x || xqm_.size() != (size_t)ntok * xq_bytes) {
+    xqm_.resize((size_t)ntok * xq_bytes);
+    for (uint32_t t = 0; t < ntok; t++) {
+      auto *dst = xqm_.data() + t * xq_bytes;
+      if (mx) mxfp4_quantize(x + t * x_stride, dst, E);
+      else gq->from_float(x + t * x_stride, dst, E);
+    }
   }
   // The distinct experts, each with its jobs.
   std::vector<const uint8_t *> distinct;

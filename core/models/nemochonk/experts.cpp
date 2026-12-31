@@ -199,12 +199,15 @@ void Experts::record(ze::List &list, const uint8_t *cache, uint32_t rows, std::s
         s.decode_product(list, cache, batch, num, n, count, largest, out, k, offset, fp);
       };
       product(s.local_hidden, width, 0);
-      if ((n * s.local_hidden) % 512 == 0)
+      const uint32_t vals = n * s.local_hidden;
+      if (vals % 128 == 0) {
+        const uint32_t wg = (vals % 512 == 0) ? 128u : ((vals % 256 == 0) ? 64u : 32u);
         list.launch(s.lib.get(s.card, "ffn_bf16", "ffn_activate4"), {fp, src, decode ? 0u : 1u},
-                    n * s.local_hidden / 512, 1, 1, 128);
-      else
+                    vals / (4u * wg), 1, 1, wg);
+      } else {
         list.launch(s.lib.get(s.card, "ffn_bf16", "ffn_activate"), {fp, src, decode ? 0u : 1u},
-                    n * s.local_hidden / 128, 1, 1, 128);
+                    vals / 128, 1, 1, 128);
+      }
       product(width, s.local_hidden, s.slot_stride / 2);
       list.launch(s.lib.get(s.card, "moe_mxfp4", "moe_scatter_f32"), {fp, asg, width, output}, width / 128, n, 1, 128);
     }

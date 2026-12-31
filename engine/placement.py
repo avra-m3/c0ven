@@ -242,9 +242,10 @@ def _live_pages(
     limits = replace(probe.options, host_memory=options.host_memory, ram_max=options.ram_max)
     # Old arena pieces can pass to the new arena but not to either slab. Both new
     # slabs need fresh backing while the original state is still live.
+    slab_free = max(0, free - max(0, probe.arena_hugetlb_claim - borrowed))
     kv = max(0, probe.streamed_kv_bytes - probe.draft_kv_bytes)
-    budget = replace(probe, options=limits).host_page_budget(kv_staged=limits.slab_bytes(kv) <= free)
-    checkpoints = budget.checkpoints if budget.kv + budget.checkpoints <= free else 0
+    budget = replace(probe, options=limits).host_page_budget(kv_staged=limits.slab_bytes(kv) <= slab_free)
+    checkpoints = budget.checkpoints if budget.kv + budget.checkpoints <= slab_free else 0
     return replace(target, kv_hugetlb=budget.kv, checkpoint_hugetlb=checkpoints)
 
 
@@ -307,6 +308,10 @@ class Controller:
                 prior_groups.setdefault(entry.get("group"), []).append(source.ranks[i].pci)
             keep = tuple((g[0], g[1]) for g in prior_groups.values() if len(g) == 2)
             groups = members(cards, limits, original=self.startup_cards or self.options.cards, keep=keep)
+            default_groups = (tuple(range(self.options.cards)),) if self.options.cards <= 2 else ()
+            same_shape = (len(cards), limits) == (self.options.cards, self.options.group_vram) and (
+                groups == self.options.devices or (not self.options.devices and groups == default_groups)
+            )
             options = replace(
                 self.options.placed(devices=groups, live=True),
                 draft=prior.options.draft,
@@ -314,7 +319,7 @@ class Controller:
                 card_vram=limits,
                 usable_vram=min(limits),
                 context=source.max_context,
-                working_per_card=None,
+                working_per_card=self.options.working_per_card if same_shape else None,
                 vm_blocks=tuple(c.vm_block_bytes or 2 << 20 for c in cards),
             )
             now = host.read() if self.native else None

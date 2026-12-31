@@ -80,7 +80,7 @@ struct Misses::Pending {
                          half_scatter);
         if (service.other_)
           cpu.compute_many(*service.other_, second_jobs, uint32_t(x.size() / width), x.data(), width,
-                           halves.data() + width, width, half_scatter);
+                           halves.data() + width, width, half_scatter, /*reuse_x=*/true);
         for (size_t i = 0; i < scatter.size(); ++i) {
           const float *a = halves.data() + (2 * i) * width;
           const float *b = a + width;
