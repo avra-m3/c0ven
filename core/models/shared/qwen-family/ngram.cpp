@@ -207,7 +207,7 @@ void Ngram::fill(const std::vector<uint64_t> &ids, float *u, bool decode) {
   if (!miss.empty()) {
     auto read = [&] { read_rows(miss, got.data()); };
     if (decode && !ram_)
-      priority_.decode(read);
+      priority_.foreground(read);
     else
       read();
   }

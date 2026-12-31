@@ -26,6 +26,7 @@ struct ExpertBatch {
     const uint64_t size[3] = {gate_bytes, gate_bytes, down_bytes};
     const uint64_t off[3] = {0, capacity(gate_bytes), 2 * capacity(gate_bytes)};
     at.assign(experts.size(), {});
+    for (auto &expert : at) expert.row_major_down = true;
     std::exception_ptr failed;
     std::once_flag first_error;
     reader.pool().run(3 * experts.size(), [&](uint64_t j) {

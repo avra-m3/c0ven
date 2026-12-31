@@ -791,7 +791,7 @@ The core counts which experts the requests route to. Between plans it lets the u
 cached ones used least, up to 64 in a round, shared out among the slots that wrote in the plan before (32 for two, 16
 for four). A round is due after a plan that ends a prompt, and otherwise once the cost of the CPU's misses since the
 last completed round reaches that round's time, at least 4 plans and at most 16 after it
-(`core/models/shared/qwen-family/swap.cpp`, `core/api/swap_cadence.h`). While a slot reads its prompt and no slot writes, no
+([expert movement](../core/models/shared/expert_movement.h), [cadence](../core/api/swap_cadence.h)). While a slot reads its prompt and no slot writes, no
 round runs; while any slot writes, rounds keep this cadence beside the prompt, and the prompt's routing stays out of
 the counts ([ADR-0074](adr/0074-swap-rounds-beside-a-prompt.md)). A missed layer's cost is a line through the decode steps'
 times against their missed layers, for each step width. Until a round is timed and a cost is fitted, a round is due
@@ -802,13 +802,16 @@ exactly from run to run only with `--deterministic`, which turns swaps off
 ([ADR-0029](adr/0029-the-engine-process-drafts-and-swaps.md)), and the CPU's part in a short chunk
 ([ADR-0072](adr/0072-on-one-card-the-cpu-computes-a-short-chunks-rarest-experts.md)).
 
-The swap thread chooses the next round's swaps and packs the incoming experts from the arena. It reads the outgoing
-experts directly from the GGUF, up to two matrices at a time. Before each read it yields to any outstanding decode
-n-gram misses ([ADR-0109](adr/0109-direct-expert-reads.md)). If a due exchange is still busy, the engine keeps the
-current placement. It retries at the next eligible plan without resetting the cadence or decaying the counts.
-Only a completed exchange can change the maps. The engine waits for refills, evictions, a short KV margin and
-every scheduled round in `--fixed-work` mode ([ADR-0108](adr/0108-skip-busy-exchanges.md)).
-`swap_rounds_skipped` counts deferred attempts, separately from `swap_rounds` and `swap_ns`.
+The engine checks every group before it [publishes a map](adr/0137-expert-lifetimes.md). If an exchange
+is still busy, all groups keep their placement and routing counts. The next eligible plan retries the round.
+A refill, an eviction or a short KV margin in any group makes the whole round wait. Fixed-work and idle
+rounds also wait ([ADR-0108](adr/0108-skip-busy-exchanges.md)). `swap_rounds_skipped` counts deferred
+attempts, separately from `swap_rounds` and `swap_ns`.
+
+Qwen packs resident experts while [background readers](../core/models/shared/swap_reads.h) fill spare
+pieces. Each matrix read yields to outstanding decode n-gram misses ([ADR-0109](adr/0109-direct-expert-reads.md)).
+The [promotion ring](adr/0133-expert-tiers.md) limits concurrency further when the checkpoint holds cold experts.
+Nano can copy a displaced expert from the cards. Each model supplies its own packing rules.
 
 Once no plan has come for 100 ms, the engine thread keeps running rounds on the counts as they stand, without decaying
 them, one each time the swap thread is done, until a round chooses nothing: the cache catches up with the routing,

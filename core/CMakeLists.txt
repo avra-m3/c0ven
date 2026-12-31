@@ -43,7 +43,6 @@ add_library(engine_core STATIC
   models/shared/qwen-family/mtp_shape.cpp
   models/shared/qwen-family/mtp_weights.cpp
   models/shared/qwen-family/ngram.cpp
-  models/shared/qwen-family/swap_reads.cpp
   models/shared/qwen-family/placement.cpp
   models/shared/qwen-family/prompt.cpp
   models/shared/qwen-family/prompt_attention.cpp

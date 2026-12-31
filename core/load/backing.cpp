@@ -88,11 +88,12 @@ std::span<const uint8_t> DiskBacking::read(const DiskSpan &s, uint8_t *dst) {
   return {src, s.bytes};
 }
 
-DiskBacking::Lease DiskBacking::acquire(std::span<const DiskSpan> spans) {
+DiskBacking::Lease DiskBacking::acquire(std::span<const DiskSpan> spans, const ReadPriority *priority) {
   auto lease = reserve(spans);
   auto *dst = lease.slot_->data.get();
   for (size_t i = 0; i < spans.size(); ++i) {
     const auto &s = spans[i];
+    if (priority) priority->wait();
     lease.slot_->parts[i] = read(s, dst);
     dst += DirectReader::span(s.offset, s.bytes);
   }

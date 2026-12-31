@@ -67,6 +67,8 @@ struct HostLayer : ExpertMap {
   ExpertWeights miss(uint32_t expert) const;
   // Bind both rank layouts before placement. Returns rank zero for single-layout callers.
   ExpertCache cache_layout(uint32_t width, uint32_t cut = 0);
+  // Device cache runs from a checkpoint row or the arena's rank-major down projection.
+  void pack_cache(uint8_t *dst, uint32_t rank, const ExpertWeights &expert) const;
   void stage(uint8_t *dst, uint32_t rank, const ExpertWeights &expert) const;
   // After routing, read only the requested disk experts. Fill the rest of the stage from RAM meanwhile.
   void stage_routed(std::span<const uint32_t> count, std::span<const uint8_t> done, uint32_t cpu_rows,

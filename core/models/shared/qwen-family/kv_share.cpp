@@ -331,22 +331,6 @@ void Runtime::plan_evict(uint32_t pages, uint32_t ring, bool beside) {
   ring_to_ = ring;
 }
 
-void Runtime::fill_evict() {
-  std::vector<std::pair<const Evict *, uint32_t>> v;
-  for (const Evict &ev : evict_next_)
-    for (uint32_t k = 0; k < ev.victims.size(); k++) v.push_back({&ev, k});
-  auto *staging = demotions(v.size());
-  auto read = [&](uint64_t i) {
-    const Evict &ev = *v[i].first;
-    fill_piece(ev.l, ev.victims[v[i].second], host_layers_[ev.l]->pieces[ev.first + v[i].second], staging);
-  };
-  if (cold_) {
-    for (size_t i = 0; i < v.size(); ++i) read(i);
-  } else {
-    swap_reader().pool().run(v.size(), read);
-  }
-}
-
 // The planned eviction, its pieces filled: the experts in the slots a layer gives up move into the slots below that
 // its victims or nothing hold, the victims join the staging, the blocks go to the pool. The copies and the maps are
 // waited for once; then no list reads the blocks given up, and beside: they move beside the steps.
@@ -475,7 +459,7 @@ void Runtime::kv_need(uint32_t in_use, uint32_t resident) {
     plan_evict(std::min(kv_pages_, kv_want_ + kv_margin_), std::min(kv_res_, ring_want_ + kv_margin_), false);
     if (!evict_next_.empty()) {
       try {
-        fill_evict();
+        prepare_pieces(shared::SwapReads::Mode::blocking, 0);
       } catch (...) {
         discard_round();
         throw;

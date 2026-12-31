@@ -32,6 +32,7 @@
 #include "models/shared/kv_vm.h"
 #include "models/shared/kv_stream.h"
 #include "models/shared/split_decode.h"
+#include "models/shared/swap_reads.h"
 #include "models/shared/mtp_drafter.h"
 #include "models/shared/groups.h"
 #include "models/shared/qwen-family/mrope.h"
@@ -373,7 +374,7 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   void shrink_kv(uint32_t pages, uint32_t ring);
   bool kv_short() const;
   void plan_evict(uint32_t pages, uint32_t ring, bool beside);
-  void fill_evict();
+  void prepare_pieces(shared::SwapReads::Mode mode, uint64_t slot_max);
   void apply_evict(std::chrono::steady_clock::time_point t0, bool beside);
   // The blocks' maps and unmaps that map_cache, grow_kv and shrink_kv queued: made now, or on a thread beside the
   // next steps when no list reads the memory they touch. finish_remap waits for that thread; reap_remap only if
@@ -385,9 +386,6 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   void plan_refills(uint32_t max);
   void install_copies();
   void log_share(const char *why, std::chrono::steady_clock::time_point t0 = {});
-  DirectReader &swap_reader();
-  DiskBacking *demotions(size_t victims);
-  void fill_piece(uint32_t l, uint32_t e, uint8_t *piece, DiskBacking *staging = nullptr);
   uint8_t *spare_piece(uint64_t need);
   uint8_t *arena_piece(uint64_t need, std::optional<bool> reserve = {});
   void init_kv_host(bool first);

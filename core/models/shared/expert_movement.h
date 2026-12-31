@@ -26,6 +26,9 @@ enum class SwapKind { exchange, refill, eviction };
 // fills arena addresses the last map left behind. Neither may change a live map.
 class ExpertMovement {
  public:
+  ExpertMovement() = default;
+  ExpertMovement(const ExpertMovement &) = delete;
+  ExpertMovement &operator=(const ExpertMovement &) = delete;
   ~ExpertMovement() { drain(); }
   void start_swap(SwapKind kind, auto job) {
     start(swap_, std::move(job));

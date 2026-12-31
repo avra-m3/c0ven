@@ -33,6 +33,7 @@ class ExpertResidency {
   const DiskBacking &backing() const { return foreground_; }
   // The previous round may still serve CPU misses from its pieces. At most two rounds coexist.
   uint8_t *scratch(uint64_t need);
+  DiskBacking &promotions() { return background_; }
   DiskBacking::Lease promote(std::span<const DiskSpan> reads) { return background_.acquire(reads); }
 
  private:

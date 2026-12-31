@@ -211,6 +211,20 @@ void HostLayer::stage_routed(std::span<const uint32_t> count, std::span<const ui
   });
 }
 
+void HostLayer::pack_cache(uint8_t *dst, uint32_t rank, const ExpertWeights &x) const {
+  const auto &s = slices[rank];
+  const auto &layout = s.layout;
+  const auto gt = layout.gu_type, dt = layout.down_type;
+  const uint64_t blocks = bank.inputs / quant_block_values(gt);
+  to_runs(gt, {{x.gate, gate_row_bytes, s.first, s.rows, 0, blocks}}, dst);
+  to_runs(gt, {{x.up, gate_row_bytes, s.first, s.rows, 0, blocks}}, dst + layout.up_off);
+  const auto block = quant_block_values(dt);
+  const auto *down = x.row_major_down ? x.down : x.down + s.down0;
+  const auto stride = (x.row_major_down ? down_bytes : s.down) / bank.outputs;
+  const auto first = x.row_major_down ? s.first / block : 0;
+  to_runs(dt, {{down, stride, 0, bank.outputs, first, s.rows / block}}, dst + layout.down_off);
+}
+
 void HostLayer::stage(uint8_t *dst, uint32_t rank, const ExpertWeights &expert) const {
   const auto &s = slices[rank];
   const uint64_t offset = s.first * gate_row_bytes, bytes = s.rows * gate_row_bytes;
@@ -271,12 +285,8 @@ void pack_experts(DirectReader &reader, Pool &pool, const GgufModel &file, const
   auto place = [&](const ExpertBatch &x, const Batch &B) {
     HostLayer &hl = *layers[B.l].host;
     const auto &ranks = layers[B.l].ranks;
-    const uint32_t W = (uint32_t)ranks.size(), embedding = hl.bank.inputs;
+    const uint32_t W = (uint32_t)ranks.size();
     const uint32_t cached = B.first < layers[B.l].cached ? std::min<uint32_t>(B.count, layers[B.l].cached - B.first) : 0;
-    const auto &spec = hl.product.spec();
-    const uint32_t gt = spec.gate_type, dt = spec.down_type, dqk = quant_block_values(dt);
-    const uint64_t gbpr = embedding / quant_block_values(gt), grb = hl.gate_row_bytes;
-    const uint64_t drb = hl.down_bytes / embedding;
     pool.run((uint64_t)cached * W + (B.count - cached), [&](uint64_t j) {
       if (j >= (uint64_t)cached * W) {
         const uint32_t i = cached + (uint32_t)(j - (uint64_t)cached * W), e = order[B.l][B.first + i];
@@ -287,12 +297,7 @@ void pack_experts(DirectReader &reader, Pool &pool, const GgufModel &file, const
         return;
       }
       const uint32_t r = (uint32_t)(j / cached), i = (uint32_t)(j % cached);
-      const ExpertCache &L = *ranks[r].cache;
-      const uint32_t f0 = hl.slices[r].first, ff = hl.slices[r].rows;
-      uint8_t *slot = runs[r].data() + i * L.slot_bytes;
-      to_runs(gt, {{x.at[i].gate, grb, f0, ff, 0, gbpr}}, slot);
-      to_runs(gt, {{x.at[i].up, grb, f0, ff, 0, gbpr}}, slot + L.up_off);
-      to_runs(dt, {{x.at[i].down, drb, 0, embedding, f0 / dqk, ff / dqk}}, slot + L.down_off);
+      hl.pack_cache(runs[r].data() + i * ranks[r].cache->slot_bytes, r, x.at[i]);
     });
     if (!cached) return;
     for (uint32_t r = 0; r < W; r++) {

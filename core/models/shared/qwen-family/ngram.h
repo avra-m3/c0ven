@@ -8,8 +8,9 @@
 #include <vector>
 
 #include "api/model.h"
+#include "load/backing.h"
+#include "load/direct.h"
 #include "load/gguf.h"
-#include "models/shared/qwen-family/swap_reads.h"
 #include "models/shared/row_cache.h"
 #include "util/host_pool.h"
 

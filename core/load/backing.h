@@ -1,6 +1,7 @@
 // Bounded staging for one expert per slot. Each part can come from a different file.
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -14,6 +15,28 @@
 namespace engine {
 
 class DirectReader;
+
+// Foreground reads never queue behind background work. An admitted read can finish.
+class ReadPriority {
+ public:
+  void foreground(auto read) {
+    struct Release {
+      std::atomic<unsigned> &active;
+      ~Release() {
+        if (--active == 0) active.notify_all();
+      }
+    } release{active_};
+    ++active_;
+    read();
+  }
+
+  void wait() const {
+    while (const unsigned n = active_.load()) active_.wait(n);
+  }
+
+ private:
+  std::atomic<unsigned> active_{0};
+};
 
 struct DiskSpan {
   uint32_t shard;  // file index in DirectReader
@@ -55,7 +78,8 @@ class DiskBacking {
   // Concurrent calls read independently. Each nonempty span consumes its own DirectReader::span
   // bytes. Throws on empty input, overflow, excess size or read failure. If all slots are in use,
   // throws std::runtime_error without waiting.
-  Lease acquire(std::span<const DiskSpan> spans);
+  // When supplied, priority gates each span separately, never foreground prefetch.
+  Lease acquire(std::span<const DiskSpan> spans, const ReadPriority *priority = nullptr);
   size_t capacity() const { return slots_.size(); }
 
   // Per-stream slot budget for overlapping disk reads with staging. All concurrent

@@ -3,12 +3,11 @@
 // the uncached experts used most replace the cached ones used least. A swap changes which experts the CPU computes,
 // and so their rounding: runs that compare tokens turn swaps off (Options::adapt_swaps, ADR-0016's switches).
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstring>
-#include <thread>
 #include <utility>
 
-#include "load/runs.h"
 #include "models/shared/qwen-family/card.h"
 #include "models/shared/expert_movement.h"
 #include "models/shared/expert_transfer.h"
@@ -244,76 +243,17 @@ void Runtime::start_round(std::vector<float> use, uint32_t max_swaps) {
     swap_buf_ = static_cast<uint8_t *>(rt_->alloc_host(bytes));
     swap_buf_bytes_ = bytes;
   }
-  // A round that changes the staging records the prompt path's next copy list too: from the anonymous arena a
-  // list costs a bind per copy to record and an unbind to free (docs/measurements/MEASUREMENTS.md#2026-10-17-swaps-keep-the-copies).
-  // Swaps leave the staging's pieces where they are.
   const auto kind = max_swaps ? shared::SwapKind::exchange
                               : evict_next_.empty() ? shared::SwapKind::refill : shared::SwapKind::eviction;
   // A prompt can replace its copy list while the worker records the next one.
   std::array<bool, kMaxCards> copy{};
   if (kind != shared::SwapKind::exchange)
     for (size_t c = 0; c < cards_.size(); ++c) copy[c] = cards_[c]->pc && cards_[c]->pc->copy;
-  movement_.start_swap(kind, [this, slot_max, max_w, copy, use = std::move(use), max_swaps,
+  movement_.start_swap(kind, [this, slot_max, copy, use = std::move(use), max_swaps,
                               old = std::move(retired_)]() mutable {
     old.clear();
     if (max_swaps) choose_swaps(use, max_swaps);
-    if (cold_) {
-      // Keep the fallible O_DIRECT reads on this worker. The packing pool neither owns
-      // leases nor propagates I/O errors. One background slot suffices for the whole round.
-      for (auto &w : swap_next_) {
-        const auto &hl = *host_layers_[w.l];
-        if (!hl.arena[w.in]) {
-          if (!w.piece) w.piece = spare_piece(align256(2 * hl.gate_bytes + hl.down_bytes));
-          fill_piece(w.l, w.in, w.piece);
-        } else if (w.out != kNoExpert) {
-          fill_piece(w.l, w.out, w.piece);
-        }
-      }
-      for (const auto &ev : evict_next_)
-        for (size_t k = 0; k < ev.victims.size(); ++k)
-          fill_piece(ev.l, ev.victims[k], host_layers_[ev.l]->pieces[ev.first + k]);
-    }
-    std::vector<std::pair<uint32_t, uint32_t>> victims;  // (eviction, victim)
-    for (uint32_t v = 0; !cold_ && v < evict_next_.size(); v++)
-      for (uint32_t k = 0; k < evict_next_[v].victims.size(); k++) victims.push_back({v, k});
-    const uint64_t nw = swap_next_.size() * (max_w + 1);
-    const bool replacing = std::any_of(swap_next_.begin(), swap_next_.end(),
-                                       [](const SwapPlan &w) { return !w.host_only && w.out != kNoExpert; });
-    auto *staging = demotions(victims.size() + (replacing ? swap_next_.size() : 0));
-    swap_reader().pool().run(nw + victims.size(), [&](uint64_t i) {
-      if (i >= nw) {
-        const Evict &ev = evict_next_[victims[i - nw].first];
-        const uint32_t k = victims[i - nw].second;
-        fill_piece(ev.l, ev.victims[k], host_layers_[ev.l]->pieces[ev.first + k], staging);
-        return;
-      }
-      const size_t idx = i / (max_w + 1);
-      const SwapPlan &w = swap_next_[idx];
-      if (w.host_only) return;
-      const auto &hl = *host_layers_[w.l];
-      const uint32_t k = (uint32_t)(i % (max_w + 1));
-      if (k == max_w) {
-        if (!cold_ && w.out != kNoExpert) fill_piece(w.l, w.out, w.piece, staging);
-        return;
-      }
-      const uint32_t g = layer_group_[w.l];
-      if (k >= group_width(g)) return;
-      // The incoming expert's share from its matrices in host memory, the arena's layout: gate and up as the file
-      // has them, and down as one region per rank in the group (write_down).
-      const GgufTensor &gt = gguf_.tensor(blk(w.l, "ffn_gate_exps.weight")),
-                       &dt = gguf_.tensor(blk(w.l, "ffn_down_exps.weight"));
-      Card &card = group_card(g, k);
-      Layer &L = card.layers[w.l];
-      const ExpertWeights x = hl.arena[w.in] ? hl.weights[w.in] : hl.view(w.piece);
-      const uint32_t f0 = card.ff0, dqk = quant_block_values(dt.type);
-      const uint64_t gbpr = shape_.embd / quant_block_values(gt.type);
-      const auto &slice = hl.slices[k];
-      uint8_t *buf = swap_buf_ + (idx * max_w + k) * slot_max;
-      to_runs(gt.type, {{x.gate, gt.row_bytes(), f0, card.ff, 0, gbpr}}, buf);
-      to_runs(gt.type, {{x.up, gt.row_bytes(), f0, card.ff, 0, gbpr}}, buf + L.up_off);
-      to_runs(dt.type, {{x.down + slice.down0, slice.down / shape_.embd, 0, shape_.embd, 0, card.ff / dqk}},
-              buf + L.down_off);
-    });
+    prepare_pieces(shared::SwapReads::Mode::background, slot_max);
     if (std::ranges::any_of(copy, [](bool needed) { return needed; })) {
       const Staging st = staging_after();
       for (size_t c = 0; c < cards_.size(); ++c)
@@ -323,33 +263,60 @@ void Runtime::start_round(std::vector<float> use, uint32_t max_swaps) {
   retired_.clear();
 }
 
-// Use the original file handles and loader-sized workers for direct reads and conversion.
-DirectReader &Runtime::swap_reader() {
-  if (!swap_reader_) {
-    const uint32_t threads = std::clamp<uint32_t>(info_.loader_threads ? info_.loader_threads : 4u, 4u, 8u);
-    swap_reader_ = std::make_unique<DirectReader>(gguf_.files(), threads, disk_files_);
+void Runtime::prepare_pieces(shared::SwapReads::Mode mode, uint64_t slot_max) {
+  struct Read {
+    uint32_t layer, expert;
+    uint8_t *piece;
+    size_t incoming = SIZE_MAX;
+  };
+  std::vector<Read> reads;
+  std::vector<size_t> resident;
+  for (const auto &ev : evict_next_)
+    for (size_t k = 0; k < ev.victims.size(); ++k)
+      if (auto *p = host_layers_[ev.l]->pieces[ev.first + k]) reads.push_back({ev.l, ev.victims[k], p});
+  for (size_t i = 0; i < swap_next_.size(); ++i) {
+    auto &w = swap_next_[i];
+    const auto &hl = *host_layers_[w.l];
+    if (hl.arena[w.in]) {
+      resident.push_back(i);
+      if (w.out != kNoExpert) reads.push_back({w.l, w.out, w.piece});
+    } else {
+      // A disk promotion leaves its victim on disk. Only the incoming expert needs a piece.
+      if (!w.piece) w.piece = spare_piece(align256(2 * hl.gate_bytes + hl.down_bytes));
+      reads.push_back({w.l, w.in, w.piece, w.host_only ? SIZE_MAX : i});
+    }
   }
-  return *swap_reader_;
-}
+  if (resident.empty() && reads.empty()) return;
+  if (!swap_reader_)
+    swap_reader_ = std::make_unique<DirectReader>(gguf_.files(), shared::SwapReads::workers, disk_files_);
+  auto &pool = swap_reader_->pool();
+  const size_t width = page_classes_;
+  auto pack = [&](size_t i, size_t rank) {
+    const auto &w = swap_next_[i];
+    const auto &hl = *host_layers_[w.l];
+    if (rank >= hl.down_parts) return;
+    auto *dst = swap_buf_ + (i * width + rank) * slot_max;
+    hl.pack_cache(dst, rank, hl.arena[w.in] ? hl.weights[w.in] : hl.view(w.piece));
+  };
+  auto from_host = [&](size_t j) { pack(resident[j / width], j % width); };
+  const auto jobs = resident.size() * width;
+  if (reads.empty()) return pool.run(jobs, from_host);
 
-// Faulting victims through the file mapping lets a long session refill the host page cache.
-// Reuse one aligned staging buffer per swap worker across rounds instead of faulting fresh pages.
-DiskBacking *Runtime::demotions(size_t victims) {
-  if (!victims || cold_) return nullptr;
-  if (!demotion_backing_) {
+  if (!cold_ && !demotion_backing_) {
     uint64_t bytes = 0;
     for (const auto &layer : host_layers_) bytes = std::max(bytes, layer->read_slot_bytes());
-    auto &reader = swap_reader();
-    demotion_backing_ = std::make_unique<DiskBacking>(reader, reader.pool().size(), bytes);
+    demotion_backing_ = std::make_unique<DiskBacking>(*swap_reader_, pool.size(), bytes);
   }
-  return demotion_backing_.get();
-}
-
-void Runtime::fill_piece(uint32_t l, uint32_t e, uint8_t *piece, DiskBacking *staging) {
-  if (!piece) return;  // a demotion to disk needs no copy
-  const HostLayer &hl = *host_layers_[l];
-  if (!cold_ && !staging) throw std::logic_error("missing staging for expert read");
-  hl.store_piece(piece, cold_ ? cold_->promote(hl.spans(e)) : staging->acquire(hl.spans(e)));
+  shared::SwapReads batch{pool, cold_ ? cold_->promotions() : *demotion_backing_, ngram_->priority()};
+  auto spans = [&](size_t j) { return host_layers_[reads[j].layer]->spans(reads[j].expert); };
+  auto store = [&](size_t j, const DiskBacking::Lease &lease) {
+    const auto &r = reads[j];
+    const auto &hl = *host_layers_[r.layer];
+    hl.store_piece(r.piece, lease);
+    if (r.incoming != SIZE_MAX)
+      for (uint32_t rank = 0; rank < hl.down_parts; ++rank) pack(r.incoming, rank);
+  };
+  batch.run(mode, reads.size(), spans, store, jobs, from_host);
 }
 
 // Only after joining the swap thread can we return the pieces it filled to the spare list.

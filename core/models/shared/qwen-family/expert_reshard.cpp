@@ -101,14 +101,11 @@ void reshard_expert(shared::Transfer &copy, const ExpertSource &src, const HostL
     dst.store_down(arena + 2 * gu, rows);
     return;
   }
-  const auto block = quant_block_values(dt);
+  ExpertWeights input{src.host.gate, src.host.up, rows};
+  input.row_major_down = true;
   for (uint32_t r = 0; r < dst.down_parts; ++r) {
-    const auto &s = dst.slices[r];
-    slot.resize(s.layout.slot_bytes);
-    const size_t n = E / quant_block_values(gt);
-    to_runs(gt, {{src.host.gate, a.gate_row_bytes, s.first, s.rows, 0, n}}, slot.data());
-    to_runs(gt, {{src.host.up, a.gate_row_bytes, s.first, s.rows, 0, n}}, slot.data() + s.layout.up_off);
-    to_runs(dt, {{rows, dn / E, 0, E, s.first / block, s.rows / block}}, slot.data() + s.layout.down_off);
+    slot.resize(dst.slices[r].layout.slot_bytes);
+    dst.pack_cache(slot.data(), r, input);
     copy.copy(cache[r], {nullptr, slot.data()}, slot.size());
   }
 }
