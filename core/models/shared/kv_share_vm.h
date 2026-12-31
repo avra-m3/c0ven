@@ -172,7 +172,7 @@ class KvShareVm {
             (c == w)
                 ? new_w
                 : std::min(cards[c].cache[ev.layer].blocks.size(),
-                           vm_region_blocks(cards[c].cache[ev.layer].fixed, blk, slot_for(c, ev.layer), 1, new_slots));
+                           vm_cache_blocks_for(cards[c].cache[ev.layer].fixed, blk, slot_for(c, ev.layer), new_slots));
         vm_resize_region(cards[c].cache[ev.layer], cards[c].spare, blk, target, remapper, "KvShareVm::evict");
       }
     }
@@ -205,7 +205,7 @@ class KvShareVm {
       const auto &cache = cards[c].cache.at(l);
       if (!second_slot && cache.fixed != fixed0)
         throw std::logic_error("cache slot does not fit on every rank");
-      targets[c] = vm_region_blocks(cache.fixed, blk, slot_for(c, l), 1, uint32_t(slot) + 1);
+      targets[c] = vm_cache_blocks_for(cache.fixed, blk, slot_for(c, l), uint32_t(slot) + 1);
       if (targets[c] > cache.blocks.size() + cards[c].spare.size())
         throw std::logic_error("cache slot does not fit on every rank");
     }

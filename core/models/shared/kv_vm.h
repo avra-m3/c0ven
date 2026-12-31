@@ -52,6 +52,11 @@ inline uint32_t vm_cache_slots(uint64_t fixed, uint64_t blk, uint64_t slot_bytes
   return (uint32_t)std::min<uint64_t>(max_experts, (fixed + (uint64_t)blocks * blk) / slot_bytes);
 }
 
+// Dynamic blocks needed past `fixed` to hold `slots` cache entries of `slot_bytes` each.
+inline size_t vm_cache_blocks_for(uint64_t fixed, uint64_t blk, uint64_t slot_bytes, uint32_t slots) {
+  return vm_region_blocks(fixed, blk, slot_bytes, 1, slots);
+}
+
 // Grow or shrink `r.blocks` to `target_blocks` by moving handles to/from `spare`, queuing map/unmap ops in `ops`.
 // Strong guarantee: validates spare capacity and reserves destination storage before mutating any vector.
 // Returns true if any block moved.
