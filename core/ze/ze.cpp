@@ -647,6 +647,16 @@ EventPool::EventPool(Runtime &rt, uint32_t count, bool timestamps) {
   }
 }
 
+void EventPool::synchronize(uint32_t i) const {
+  const ze_result_t r = zeEventHostSynchronize(events_.at(i), kListWaitNs);
+  if (r == ZE_RESULT_NOT_READY) {
+    stuck = true;
+    throw std::runtime_error("event " + std::to_string(i) + " did not signal in " +
+                             std::to_string(kListWaitNs / 1'000'000'000ull) + " s");
+  }
+  check(r, "zeEventHostSynchronize");
+}
+
 EventPool::~EventPool() { release(); }
 
 void EventPool::release() noexcept {

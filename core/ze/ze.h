@@ -251,6 +251,7 @@ class EventPool {
   EventPool &operator=(const EventPool &) = delete;
   ze_event_handle_t operator[](uint32_t i) const { return events_.at(i); }
   uint32_t size() const { return (uint32_t)events_.size(); }
+  void synchronize(uint32_t i) const;  // host wait with the list deadline
 
  private:
   void release() noexcept;
