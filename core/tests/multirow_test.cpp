@@ -47,17 +47,13 @@ int main() {
   if (const std::string missing = missing_cpu_features(ENGINE_CPU_FEATURES); !missing.empty())
     return test::skip("the CPU lacks " + missing + ", which the tests' ggml build uses");
   ggml_cpu_init();
-  const std::string missing = missing_cpu_features("avx2,fma,f16c");
-  const bool packed = missing.empty();
+  const bool packed = missing_cpu_features("avx2,fma,f16c").empty();
   check_decoder(GGML_TYPE_IQ4_NL, 160, packed);
   check_decoder(GGML_TYPE_IQ4_XS, 2560, packed);
   check_decoder(GGML_TYPE_Q8_0, 128, packed);
   check_decoder(GGML_TYPE_Q4_0, 32, false);
   EXPECT(dot_rows_for(GGML_TYPE_Q8_0) == nullptr, "a type without a multi-row path returned a function");
-  if (!packed) {
-    EXPECT(dot_rows_for(GGML_TYPE_IQ2_S) == nullptr, "multi-row function without its CPU features");
-    return test::skip("the packed dot products require " + missing);
-  }
+  const bool packed_dots = packed && std::strstr(ENGINE_CPU_FEATURES, "avx2");
   std::mt19937 rng(7);
   std::normal_distribution<float> normal(0.0f, 1.0f);
   // Gate and up types are rows of 2,560 values; down's IQ4_NL and Q2_0 are 320 or 640, a card's half of K or all of it.
@@ -67,6 +63,9 @@ int main() {
   } cases[] = {{GGML_TYPE_IQ2_S, 2560}, {GGML_TYPE_IQ3_XXS, 2560}, {GGML_TYPE_IQ3_S, 2560}, {GGML_TYPE_IQ4_XS, 2560},
                {GGML_TYPE_IQ4_NL, 320}, {GGML_TYPE_IQ4_NL, 640}, {GGML_TYPE_Q2_0, 320}, {GGML_TYPE_Q2_0, 640}};
   for (const auto &c : cases) {
+    const DotRows dr = dot_rows_for(c.type);
+    EXPECT((dr != nullptr) == packed_dots, "%s: wrong dot dispatch for %s", ggml_type_name(c.type), ENGINE_CPU_LEVEL);
+    if (!dr) continue;
     const auto *tr = ggml_get_type_traits_cpu(c.type);
     const auto *qt = ggml_get_type_traits_cpu(tr->vec_dot_type);
     const int rows = 64, RMAX = 16;
@@ -87,8 +86,6 @@ int main() {
     }
     const void *ys[RMAX];
     for (int r = 0; r < RMAX; r++) ys[r] = Y.data() + r * yb;
-    const DotRows dr = dot_rows_for(c.type);
-    EXPECT(dr != nullptr, "%s: no function", ggml_type_name(c.type));
     uint32_t wrong = 0;
     for (int R = 1; R <= RMAX; R++)
       for (int i = 0; i < rows; i++) {

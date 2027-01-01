@@ -33,8 +33,8 @@ inline void decode_rows(Pool &pool, uint32_t type, std::span<const uint8_t *cons
 // vec_dot_type (q8_K, or q8_0 for IQ4_NL and Q2_0). The bits equal ggml's vec_dot row by row.
 using DotRows = void (*)(int n, const void *x, const void *const *y, int R, float *s);
 
-// AVX2, FMA and F16C support IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL and Q2_0.
-// Returns null for any other CPU or weight type; the caller then dots each row with ggml.
+// IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL and Q2_0 require an AVX2 ggml build and AVX2, FMA and F16C on the host.
+// Otherwise returns null; the caller then dots each row with ggml.
 DotRows dot_rows_for(uint32_t type);
 
 }  // namespace engine
