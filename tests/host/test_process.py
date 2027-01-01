@@ -5,9 +5,11 @@ from __future__ import annotations
 import io
 import json
 import os
+import queue
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 from collections.abc import Iterator
 from dataclasses import replace
@@ -17,7 +19,7 @@ from typing import TextIO, cast
 import pytest
 
 import protocol
-from engine import fit
+from engine import fit, process
 from engine.api.interface import EngineError, EngineFacts, ErrorCode, StepPlan
 from engine.api.mock import MockEngine
 from engine.api.reference import ReferenceEngine
@@ -330,19 +332,36 @@ def test_stats_are_answered_awake_and_asleep():
 def test_the_load_facts_are_in_the_info_line():
     e = Pipe()
     info = e.until(protocol.Ready)[0]
+    assert e.quit() == 0
     assert isinstance(info, protocol.Info)
     assert float(info.facts["load_s"]) >= 0
-    assert {"pswpout", "compact_stall"} <= info.facts.keys()
-    assert e.quit() == 0
+    try:
+        available: set[str] = {line.partition(" ")[0] for line in Path("/proc/vmstat").read_text().splitlines()}
+    except OSError:
+        available = set()
+    counters = {"pswpout", "compact_stall"}
+    assert counters & info.facts.keys() == counters & available
+
+
+def test_load_counters_report_changes_only_when_read_twice(monkeypatch: pytest.MonkeyPatch):
+    readings = iter([{"pswpout": 7, "compact_stall": 3}, {"pswpout": 16, "compact_stall": 5}, {"pswpout": 20}])
+    monkeypatch.setattr(process, "vmstat", lambda: next(readings))
+    load = process.Load()
+    facts = load.facts()
+    assert facts["pswpout"] == "9"
+    assert facts["compact_stall"] == "2"
+    assert "compact_stall" not in load.facts()
 
 
 class Recording(MockEngine):
     def __init__(self) -> None:
         super().__init__()
         self.plans: list[StepPlan] = []
+        self.submitted = threading.Event()
 
     def submit(self, plan: StepPlan) -> None:
         self.plans.append(plan)
+        self.submitted.set()
         super().submit(plan)
 
 
@@ -355,16 +374,33 @@ def lines_apart(lines: list[str], apart_s: float, quit_after_s: float) -> Iterat
     yield protocol.Quit().encode() + "\n"
 
 
-def test_requests_sent_together_read_their_prompts_in_one_plan():
+def test_requests_sent_together_read_their_prompts_in_one_plan(monkeypatch: pytest.MonkeyPatch):
     engine = Recording()
-    gens = [protocol.Gen(rid, 4, tuple(range(3, 11))).encode() for rid in range(1, 5)]
-    stdin = cast("TextIO", lines_apart(gens, apart_s=0.0002, quit_after_s=0.2))
+    gens = (protocol.Gen(rid, 4, tuple(range(3, 11))) for rid in range(1, 5))
+
+    def burst(_stream: TextIO, commands: queue.Queue[protocol.Command], _controller: object) -> None:
+        get = commands.get
+
+        # Only the first GEN is ready. Each further one arrives during a gather wait.
+        def receive(block: bool = True, timeout: float | None = None) -> protocol.Command:
+            if block and timeout == process.GATHER_S and process.GATHER_S > 0:
+                if (gen := next(gens, None)) is not None:
+                    return gen
+                raise queue.Empty
+            return get(block, timeout)
+
+        monkeypatch.setattr(commands, "get", receive)
+        commands.put(next(gens))
+        engine.submitted.wait(timeout=5)
+        commands.put(protocol.Quit())
+
+    monkeypatch.setattr(process, "_reader", burst)
     status = serve(
         engine,
         open_config(slots=4),
         rule=every_16k,
         options=SchedulerOptions(),
-        stdin=stdin,
+        stdin=io.StringIO(),
         stdout=io.StringIO(),
     )
     assert status == 0
@@ -575,22 +611,41 @@ def test_the_cost_model_is_kept_at_exit_and_read_at_the_next_start(tmp_path: Pat
 
 def test_the_cost_model_is_kept_at_a_sleep(tmp_path: Path):
     file = tmp_path / "cost-x.json"
-    lines = [protocol.Gen(1, 4, tuple(range(3, 40))).encode(), protocol.Sleep().encode()]
-    stdin = cast("TextIO", lines_apart(lines, apart_s=0.2, quit_after_s=0.3))
-    serve(MockEngine(), open_config(), rule=every_16k, options=SchedulerOptions(), stdin=stdin, stdout=io.StringIO())
-    assert not file.exists(), "no file without the cache directory"
-    stdin = cast("TextIO", lines_apart(lines, apart_s=0.2, quit_after_s=0.3))
+    done = threading.Event()
+    asleep = threading.Event()
+
+    class Replies(io.StringIO):
+        saved: CostModel | None = None
+
+        def write(self, line: str, /) -> int:
+            event = protocol.parse_event(line)
+            if isinstance(event, protocol.Done):
+                done.set()
+            if isinstance(event, protocol.Asleep):
+                self.saved = read_cost(file)
+                asleep.set()
+            return super().write(line)
+
+    def requests() -> Iterator[str]:
+        yield protocol.Gen(1, 4, tuple(range(3, 300))).encode() + "\n"
+        if done.wait(timeout=5):
+            yield "SLEEP\n"
+            asleep.wait(timeout=5)
+
+    replies = Replies()
     status = serve(
         MockEngine(),
         open_config(),
         rule=every_16k,
         options=SchedulerOptions(),
-        stdin=stdin,
-        stdout=io.StringIO(),
+        stdin=cast("TextIO", requests()),
+        stdout=replies,
         cost_file=file,
     )
     assert status == 0
-    assert read_cost(file) is not None
+    kept = replies.saved
+    assert kept is not None
+    assert kept.to_dict()["s"] != CostModel.initial().to_dict()["s"]
 
 
 class FailsAtSubmit(MockEngine):
