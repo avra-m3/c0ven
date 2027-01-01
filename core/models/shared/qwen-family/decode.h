@@ -106,36 +106,49 @@ void Runtime::run_decode(uint32_t key, bool kvs, const StepIn *rows, uint32_t n,
     }
     for (auto &card : cards_) card->lists.at(key)->synchronize();
   } else {
-    for (uint32_t i = 0; i < decode_.size(); ++i) ZE_CHECK(zeEventHostReset((*miss_events_)[i]));
-    for (uint32_t g = 0; g < ngroups(); g++) {
-      const Group &grp = groups_[g];
-      const auto parts = decode_.group(kvs, grp.l0, grp.l1);
-      const bool holds_ple = grp.l0 <= 1 && 1 < grp.l1;
-      auto list = [&](uint32_t c) -> ze::List & { return *group_card(g, c).lists.at(key); };
-      auto signal = [&](size_t p) { return zeEventHostSignal((*miss_events_)[parts[p].event]); };
-      model_ops::run_split_decode(
-          grp.w, parts.size(),
-          [&](uint32_t c, uint32_t p) { parts.empty() ? list(c).execute() : list(c).execute_part(p); },
-          [&](uint32_t c, uint32_t p) { parts.empty() ? list(c).synchronize() : list(c).synchronize_part(p); },
-          [&]() { if (holds_ple) gather_ngram(); },
-          [&]() noexcept { return !holds_ple || zeEventHostSignal((*events_)[ngram_ev()]) == ZE_RESULT_SUCCESS; },
-          [&](size_t p) {
-            const auto &part = parts[p];
-            if (!part.kv) return compute(part.layer);
-            // The router publishes once, but each rank publishes a different KV page list.
-            for (uint32_t c = 1; c < grp.w; ++c) list(c).synchronize_part(static_cast<uint32_t>(p));
-            for (uint32_t c = 0; c < grp.w; ++c) stage(group_card(g, c), part.layer);
-          },
-          [&](size_t p) { ZE_CHECK(signal(p)); },
-          [&](size_t p) noexcept { return signal(p) == ZE_RESULT_SUCCESS; },
-          []() noexcept { return ze::queue_stuck(); }, []() noexcept { ze::mark_stuck(); });
-    }
+    run_decode_events<Job>(key, kvs, rows, n, compute, stage);
   }
   if (kv_staged_)
     for (auto &card : cards_)
       for (uint32_t l = card->l0; l < card->l1; l++)
         if (card->layers[l].attn && !flushed[card->dev * shape_.attn_layers() + card->layers[l].idx])
           flush_dec_kv(card->dev, l, rows, n);
+}
+
+template <class Job, class Compute, class Stage>
+[[gnu::noinline]] void Runtime::run_decode_events(uint32_t key, bool kvs, const StepIn *rows, uint32_t n,
+                                                  Compute &&compute, Stage &&stage) {
+  for (uint32_t i = 0; i < decode_.size(); ++i) ZE_CHECK(zeEventHostReset((*miss_events_)[i]));
+  auto gather_ngram_rows = [&] {
+    int32_t t[STEP_MAX_ROWS], p1[STEP_MAX_ROWS], p2[STEP_MAX_ROWS];
+    for (uint32_t r = 0; r < n; r++) t[r] = rows[r].token, p1[r] = rows[r].p1, p2[r] = rows[r].p2;
+    ngram_->gather_rows(t, p1, p2, n, ngram_u_);
+  };
+  auto signal_ngram = [&] { ZE_CHECK(zeEventHostSignal((*events_)[ngram_ev()])); };
+  for (uint32_t g = 0; g < ngroups(); g++) {
+    const Group &grp = groups_[g];
+    const auto parts = decode_.group(kvs, grp.l0, grp.l1);
+    const bool holds_ple = grp.l0 <= 1 && 1 < grp.l1;
+    auto list = [&](uint32_t c) -> ze::List & { return *group_card(g, c).lists.at(key); };
+    model_ops::run_event_decode(
+        grp.w, 0, static_cast<uint32_t>(parts.size()),
+        [&](uint32_t c) { list(c).execute(); },
+        [&](uint32_t c) { list(c).synchronize(); },
+        [&] { if (holds_ple) gather_ngram_rows(); },
+        [&] { if (holds_ple) signal_ngram(); },
+        [&](uint32_t p) {
+          const auto &part = parts[p];
+          const uint32_t nr = part.kv ? grp.w : 1u;
+          for (uint32_t c = 0; c < nr; ++c) miss_events_->synchronize(part.ready + c);
+        },
+        [&](uint32_t p) {
+          const auto &part = parts[p];
+          if (!part.kv) return compute(part.layer);
+          for (uint32_t c = 0; c < grp.w; ++c) stage(group_card(g, c), part.layer);
+        },
+        [&](uint32_t p) { ZE_CHECK(zeEventHostSignal((*miss_events_)[parts[p].done])); },
+        [] { return ze::queue_stuck(); }, [] { ze::mark_stuck(); });
+  }
 }
 
 template <class Job, bool Tiled>

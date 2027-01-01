@@ -713,7 +713,7 @@ A probability stop before the first draft counts as a failed attempt. A verifica
 At default DFlash 2 depth, a lone writer requests seven predictions unless
 [lookup](#lookup) supplies them first. The drafter stops its proposal at the probability floor.
 The core keeps the proposal intact until lookup declines and the writer still runs alone. It can
-then change how many predictions the target checks ([ADR-0142](adr/0142-adapt-verification-for-one-writer.md)).
+then change how many predictions the target checks ([ADR-0143](adr/0143-adapt-verification-for-one-writer.md)).
 
 An explicit `engine_config.draft_max` or a fixed-work check disables adaptive verification. So do
 sampling penalties with `penalty_last_n` above zero and a nonneutral repeat, frequency or presence

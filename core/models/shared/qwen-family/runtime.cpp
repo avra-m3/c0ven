@@ -759,7 +759,8 @@ void Runtime::init_decode_events() {
   miss_events_.reset();
   if (host_poll_) return;
   for (uint32_t l = 0; l < shape_.layers; ++l)
-    decode_.add(l, kv_staged_ && shape_.attn(l), share_ || !host_layers_[l]->uncached.empty());
+    decode_.add(l, kv_staged_ && shape_.attn(l), share_ || !host_layers_[l]->uncached.empty(),
+                group_width(layer_group_[l]));
   if (decode_.size()) miss_events_ = std::make_unique<ze::EventPool>(*rt_, decode_.size());
 }
 

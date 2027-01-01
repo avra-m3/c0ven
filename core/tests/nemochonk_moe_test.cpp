@@ -1,5 +1,6 @@
 // Record Nano MoE lists against a CPU allocation tracker. No kernel executes. Skips (77) on a CPU without the
 // features of the tests' ggml build, which computes the misses.
+#include <set>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -26,10 +27,15 @@ bool reject_recording, fail_upload;
 int fail_copy_rank = -1;
 const ResidentExpert *check_before_wait;
 unsigned gates;
-std::map<const ze::List *, std::vector<uint32_t *>> requests;
+struct Recording {
+  std::vector<uint32_t *> requests;
+  std::vector<ze_event_handle_t> waits;
+};
+std::map<const ze::List *, Recording> recordings;
 unsigned poll_mask = 3, joins, signals;
 std::map<ze_event_handle_t, bool> answers;
-std::vector<ze_event_handle_t> waits[2];
+std::set<ze_event_handle_t> ready_events;
+std::vector<ze_event_handle_t> ready_signals;
 unsigned executed[2], drained[2];
 std::vector<const uint16_t *> norm_writes[2], projection_inputs[2];
 
@@ -344,13 +350,17 @@ void chain_service(ze::Runtime &rt, Router router, Residency &w) {
   Pair pair(rt, router.hc.lib, Moe::rounds);
   pair.begin();
   joins = signals = 0;
-  for (auto &lane : waits) lane.clear();
+  ready_signals.clear();
   for (unsigned i = 0; i < Moe::layers; ++i) moe.record(pair, i, i, i, {}, {}, &routes, false, 1);
   const bool polling = poll_mask == 3;
   EXPECT(joins == (polling ? 2 * Moe::layers : 0), "poll mask %u launched %u host polling kernels", poll_mask, joins);
-  if (!polling)
-    EXPECT(waits[0].size() == Moe::layers && waits[0] == waits[1], "missing paired answer waits");
+  if (!polling) {
+    const auto &waits = recordings[&pair.list(0)].waits;
+    EXPECT(waits.size() == Moe::layers && waits == recordings[&pair.list(1)].waits, "missing paired answer waits");
+    EXPECT(ready_signals.size() == Moe::layers, "missing rank-0 router_ready signals");
+  }
   for (unsigned pass : {1, 2}) {
+    executed[0] = executed[1] = drained[0] = drained[1] = 0;
     if (pass == 1) pair.submit();
     else {
       moe.prepare_decode(1, false);
@@ -361,7 +371,7 @@ void chain_service(ze::Runtime &rt, Router router, Residency &w) {
     if (!polling) {
       EXPECT(signals == pass * Moe::layers, "missed an answer, including on a resident layer");
       for (unsigned c : {0, 1})
-        EXPECT(drained[c] == Moe::layers && executed[c] == Moe::layers + 1, "unfinished split on card %u", c);
+        EXPECT(drained[c] == 1 && executed[c] == 1, "expected one submission and drain on card %u", c);
     }
   }
   const auto t = moe.result(0);
@@ -374,7 +384,8 @@ void chain_service(ze::Runtime &rt, Router router, Residency &w) {
   if (!polling) {
     ids[0] = -1;
     pair.begin();
-    for (auto &lane : waits) lane.clear();
+    ready_signals.clear();
+    executed[0] = executed[1] = drained[0] = drained[1] = 0;
     for (unsigned i = 0; i < Moe::layers; ++i) moe.record(pair, i, i, i, {}, {}, &routes, false, 1);
     pair.submit();
     try {
@@ -384,7 +395,7 @@ void chain_service(ze::Runtime &rt, Router router, Residency &w) {
       EXPECT(std::string(e.what()) == "router ID out of range", "lost route error");
     }
     for (unsigned c : {0, 1})
-      EXPECT(!stuck && drained[c] + 1 == executed[c], "failed to release split waits on card %u", c);
+      EXPECT(!stuck && drained[c] == 1 && executed[c] == 1, "failed to release host-event waits on card %u", c);
   }
 }
 
@@ -469,32 +480,46 @@ ze_kernel_handle_t Library::get(uint32_t, const std::string &, const std::string
   return nullptr;
 }
 EventPool::EventPool(Runtime &, uint32_t n, bool) : events_(n) {
-  for (auto &e : events_) {
-    e = reinterpret_cast<ze_event_handle_t>(&e);
-    if (n == Moe::layers) answers[e] = true;
+  for (uint32_t i = 0; i < n; ++i) {
+    events_[i] = reinterpret_cast<ze_event_handle_t>(&events_[i]);
+    if (n == 2 * Moe::layers) {
+      if (i & 1u) answers[events_[i]] = true;
+      else ready_events.insert(events_[i]);
+    }
   }
 }
+void EventPool::synchronize(uint32_t i) const {
+  EXPECT(executed[0] == 1 && executed[1] == 1, "event wait before both cards submitted");
+  EXPECT((i & 1u) == 0 && i / 2 < ready_signals.size() && ready_signals[i / 2] == events_.at(i),
+         "unexpected ready event %u", i);
+}
 EventPool::~EventPool() {
-  for (auto e : events_) answers.erase(e);
+  for (auto e : events_) {
+    answers.erase(e);
+    ready_events.erase(e);
+  }
 }
 void check(ze_result_t r, const char *what) { EXPECT(r == ZE_RESULT_SUCCESS, "%s", what); }
 bool queue_stuck() { return stuck; }
 void mark_stuck() { stuck = true; }
 List::List(Runtime &rt, uint32_t c, Kind k, bool, bool order)
     : rt_(rt), card_(c), ordinal_(0), kind_(k), in_order_(order) {}
-List::~List() { requests.erase(this); }
+List::~List() { recordings.erase(this); }
 void List::reset_list() {
   EXPECT(!reject_recording, "started a paired list with one IO after prefetch");
-  requests.erase(this);
+  recordings.erase(this);
   parts_.clear();
 }
 void List::close() {}
 void List::execute() {
-  for (auto *word : requests[this]) *word = 1;
+  ++executed[card_];
+  for (auto *word : recordings[this].requests) *word = 1;
 }
 void List::synchronize() {
   if (check_before_wait)
     EXPECT(check_before_wait->tier == Tier::gpu && check_before_wait->slot == 0, "published before rank %u", card_);
+  for (auto e : recordings[this].waits) EXPECT(answers.at(e), "unreleased answer at drain");
+  ++drained[card_];
 }
 void List::split() { parts_.push_back({}); }
 void List::execute_part(uint32_t part) {
@@ -503,15 +528,20 @@ void List::execute_part(uint32_t part) {
 }
 void List::synchronize_part(uint32_t part) {
   EXPECT(part < executed[card_], "unsubmitted part");
-  for (unsigned i = 0; i < part; ++i) EXPECT(answers.at(waits[card_].at(i)), "unreleased answer at drain");
+  const auto &waits = recordings[this].waits;
+  for (unsigned i = 0; i < part; ++i) EXPECT(answers.at(waits.at(i)), "unreleased answer at drain");
   drained[card_] = part;
 }
 void List::barrier() {}
 void List::timestamp(uint64_t *) {}
-void List::signal(ze_event_handle_t) {}
+void List::signal(ze_event_handle_t e) {
+  if (!ready_events.contains(e)) return;
+  EXPECT(card_ == 0, "non-zero rank signaled host-event");
+  ready_signals.push_back(e);
+}
 void List::wait(std::initializer_list<ze_event_handle_t> events) {
   for (auto e : events)
-    if (answers.contains(e)) waits[card_].push_back(e);
+    if (answers.contains(e)) recordings[this].waits.push_back(e);
 }
 void List::fill(void *, const void *, size_t, size_t) {}
 void List::copy_rows(void *, size_t, const void *, size_t, size_t, size_t) {
@@ -536,7 +566,8 @@ void List::launch(ze_kernel_handle_t, std::initializer_list<Arg> args, uint32_t,
   if (kernel == "moe_decode_join") ++joins;
   if (kernel != "moe_decode_groups") return;
   ++groups;
-  if (auto *request = *static_cast<uint32_t *const *>(args.begin()[5].value)) requests[this].push_back(request);
+  if (auto *request = *static_cast<uint32_t *const *>(args.begin()[5].value))
+    recordings[this].requests.push_back(request);
   const auto n = *static_cast<const uint32_t *>(args.begin()[3].value);
   const auto count = uintptr_t(*static_cast<uint32_t *const *>(args.begin()[6].value));
   const auto out = uintptr_t(*static_cast<uint32_t *const *>(args.begin()[8].value));

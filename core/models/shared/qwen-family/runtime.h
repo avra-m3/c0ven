@@ -31,7 +31,7 @@
 #include "models/shared/dflash_loader.h"
 #include "models/shared/kv_vm.h"
 #include "models/shared/kv_stream.h"
-#include "models/shared/split_decode.h"
+#include "models/shared/event_decode.h"
 #include "models/shared/swap_reads.h"
 #include "models/shared/mtp_drafter.h"
 #include "models/shared/groups.h"
@@ -290,6 +290,9 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   void init_decode_events();
   template <class Job>
   void run_decode(uint32_t key, bool kvs, const StepIn *rows, uint32_t n, StepInput input);
+  template <class Job, class Compute, class Stage>
+  [[gnu::noinline]] void run_decode_events(uint32_t key, bool kvs, const StepIn *rows, uint32_t n, Compute &&compute,
+                                           Stage &&stage);
   void record_head(ze::List &L, Card &card, const StepPlan *plan, uint32_t width);
   // Provider reads: from contains original row indices in the producing target pass.
   std::vector<std::vector<Candidate>> mtp_target_rows(RowSource source, const StepIn *rows, uint32_t n,
@@ -433,7 +436,7 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   uint16_t *df_feat_host_ = nullptr;  // [STEP_MAX_ROWS][feat_dim] decode DFlash 2 target features across groups
   bool host_poll_ = true;     // disabled on Xe-HPG and for disk-backed misses
   bool copy_2d_arena_ = true;  // cards support 2D copy_rows over host arena strides above 256 KiB
-  model_ops::DecodeSchedule decode_;
+  model_ops::EventDecodeSchedule decode_;
   std::unique_ptr<ze::EventPool> miss_events_;
   uint32_t npp_ = 0;       // pages per slot's row of the table: the context's, rounded up to a multiple of the cards
   uint32_t kv_pages_ = 0;  // pages in the pool

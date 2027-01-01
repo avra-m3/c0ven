@@ -1,4 +1,4 @@
-# ADR-0142: adapt verification for one writer
+# ADR-0143: adapt verification for one writer
 
 **Status:** draft, 2027-01-01. Extends [ADR-0050](0050-dflash-2-drafts.md) item 3 for a lone writer.
 Supersedes [ADR-0075](0075-counters-for-the-draft-pass-draft-depth-and-checkpoint-evictions.md)
