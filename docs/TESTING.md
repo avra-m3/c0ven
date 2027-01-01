@@ -536,6 +536,8 @@ for diagnosis. A separate process records when it detects the runner's exit. Whe
 the time charge runs through that detection, excluding any later wait. Without a detection record the
 runner charges time through the next reservation. In this mode it always charges swap through the next reservation.
 Recovery requires the original host and boot, a recorded starting point and continuous counters.
+The last reservation's closing host check must pass even when all tests passed. Missing or reconstructed
+totals leave the report incomplete. A failed host check or a breached swap limit fails verification.
 
 Each `block-<block>-attempt-<attempt>` directory holds `start.json`, append-only `events.jsonl`, server logs,
 per-leg cache directories and the attempt's `outcome.json`. Only complete blocks get `receipt.json` and a

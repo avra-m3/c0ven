@@ -1134,8 +1134,10 @@ def test_finished_run_over_cap_stays_finished(tmp_path: Path, monkeypatch: pytes
     assert not list(root.glob("budget-*"))
 
 
-@pytest.mark.parametrize("name", ["", "plan.json"])
-def test_relative_run_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any, name: str):
+@pytest.mark.parametrize(("name", "run_id"), [("", None), ("plan.json", "custom")])
+def test_relative_run_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any, name: str, run_id: str | None
+):
     args, probe, _, eligible = calibrated
     seed = tmp_path / "seed"
     seed.mkdir()
@@ -1145,9 +1147,11 @@ def test_relative_run_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     monkeypatch.chdir(plan.inputs["b"])
     _ctest(monkeypatch, lambda _suite: True)
     launches: list[dict[str, Any]] = []
+    identity = ["--run-id", run_id] if run_id else []
     with pytest.raises(KeyboardInterrupt):
-        _cli(root, offline_id, plan, launches, "run", "--plan", f"./verify-run/{name}", fail_leg=2)
-    assert _cli(root, offline_id, plan, launches, "resume", "./verify-run") == 4
+        _cli(root, offline_id, plan, launches, "run", "--plan", f"./verify-run/{name}", *identity, fail_leg=2)
+    assert parse(raw(root / "plan.json"))["run_id"] == (run_id or offline_id)
+    assert _cli(root, offline_id, plan, launches, "resume", "./verify-run", *identity) == 4
     for row in launches:
         # The server resolves its cache in its own checkout.
         cache = Path(row["tree"]) / row["env"]["ENGINE_CACHE_DIR"]
@@ -1705,6 +1709,9 @@ def test_reconcile_sigkill_mid_block(tmp_path: Path, monkeypatch: pytest.MonkeyP
             for confirmation in (reason, None):
                 state = resume(confirmation)
                 assert (state.completed, state.final) == (frozenset(), "deferred")
+                report, _ = verify_report.build(root)
+                assert report["coverage"]["host_guard"]["status"] == "incomplete"
+                assert not report["verification"]["failed"]
             outcome = parse(raw(first / "outcome.json"))
             assert (outcome["kind"], outcome["reason"]) == ("interrupted", reason)
             gpu.assert_not_called()
@@ -2049,37 +2056,6 @@ def test_report_is_deterministic_and_detects_tampering(tmp_path: Path, monkeypat
         verify_report.build(root)
 
 
-def test_standalone_run_resolves_paths_and_reports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    plan, root, offline_id = _plan(tmp_path, monkeypatch)
-    calls: list[tuple[Path, str]] = []
-    progress = verify_resume.Progress(frozenset(), 0, verify_resume.Boundary(True, 0, 0), None)
-
-    def fake_execute(run_root: Path, expected_id: str, run_id: str, reserve: Any):
-        calls.append((run_root, run_id))
-        assert expected_id == offline_id
-        assert reserve is not None
-        return progress
-
-    with (
-        patch.object(verify, "_commit", return_value=REVISION),
-        patch.object(verify, "execute_plan", side_effect=fake_execute),
-        patch.object(verify_report, "write", return_value={"ok": True}),
-    ):
-        state = verify.run_standalone(root / "plan.json")
-        assert state == progress
-        state = verify.run_standalone(root, plan_id=offline_id, run_id="again")
-        assert state == progress
-    assert calls == [(root, plan.plan_id), (root, "again")]
-    with (
-        patch.object(verify, "_commit", return_value=REVISION),
-        patch.object(verify, "execute_plan", side_effect=fake_execute),
-        patch.object(verify_report, "write", return_value={"ok": True}),
-    ):
-        (root / "report.json").write_bytes(encode({"verification": {"exit_code": 0}}))
-        verify.main(["resume", str(root), "--run-id", "third"])
-    assert calls[-1] == (root, "third")
-
-
 @pytest.mark.parametrize(
     ("extra", "steps"),
     [
@@ -2260,6 +2236,62 @@ def test_swap_limit_during_final_tests_stops_the_run(tmp_path: Path, monkeypatch
     assert report["coverage"]["final_tests"]["status"] == "not run"
     assert report["coverage"]["final_tests"]["attempts"][0]["status"] == "stopped"
     assert report["coverage"]["uncovered"] == ["final tests"]
+
+
+@pytest.mark.parametrize("fail_tests", [False, True])
+def test_host_guard_at_reservation_close(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    calibrated: Any,
+    capsys: pytest.CaptureFixture[str],
+    fail_tests: bool,
+):
+    args, probe, _, eligible = calibrated
+    plan, root, offline_id = _plan(tmp_path, monkeypatch, *args)
+    probe.return_value = replace(eligible, plan_id=plan.plan_id)
+    monkeypatch.chdir(plan.inputs["b"])
+    _ctest(monkeypatch, lambda suite: suite != "edges" or not fail_tests)
+    outcome = root / "final-1" / "outcome.json"
+    monkeypatch.setattr(verify, "_available_gib", lambda: 0 if outcome.exists() else 64)
+    code = _cli(root, offline_id, plan, [], "run", "--plan", str(root))
+    assert parse(raw(root / "reservation-1" / "end.json"))["eligible"] is False
+    assert code == 2
+    expected = "required final tests failed" if fail_tests else "ineligible host boundary"
+    assert expected in capsys.readouterr().err
+    report, summary = verify_report.build(root)
+    assert report == parse(raw(root / "report.json"))
+    assert report["verification"]["failed"]
+    assert report["verification"]["correctness"] != "passed"
+    assert report["coverage"]["gpu_tests"]["status"] == "passed"
+    assert "Host guard: ineligible host boundary." in summary
+
+
+def test_standalone_report_needs_closing_evidence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any):
+    args, probe, _, eligible = calibrated
+    plan, root, offline_id = _plan(tmp_path, monkeypatch, *args)
+    probe.return_value = replace(eligible, plan_id=plan.plan_id)
+    monkeypatch.chdir(plan.inputs["b"])
+    assert _execute(root, offline_id, plan, history=None, standalone=True).final == "passed"
+    end = root / "reservation-1" / "end.json"
+    boundary = parse(raw(end))
+    end.unlink()
+    report, summary = verify_report.build(root)
+    assert report["coverage"]["final_tests"]["status"] == "passed"
+    assert report["coverage"]["host_guard"]["status"] == "incomplete"
+    assert report["verification"]["coverage"] == "partial"
+    assert report["verification"]["correctness"] == "unknown"
+    assert report["verification"]["exit_code"] != 0
+    assert "missing reservation end.json" in summary
+    end.write_bytes(encode(dict(eligible=True)))
+    with pytest.raises(ValueError, match="invalid standalone reservation end"):
+        verify_report.build(root)
+    end.write_bytes(encode(dict(boundary, recovered=True)))
+    with pytest.raises(ValueError, match="invalid reservation recovery"):
+        verify_report.build(root)
+    end.write_bytes(encode(dict(boundary, recovered=True, eligible=False, pages=11)))
+    report, _ = verify_report.build(root)
+    assert report["coverage"]["host_guard"]["reason"] == "cumulative swap limit exceeded: 11 > 10 pages"
+    assert report["verification"]["failed"]
 
 
 def test_deferred_optional_work_does_not_skip_required_work(

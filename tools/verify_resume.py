@@ -234,12 +234,12 @@ class Boundary:
     elapsed: float
     pages: int
 
-    def check_totals(self, swap_limit: int, cap: float | None) -> None:
-        """Validate recorded seconds and swap pages even for diagnostic stops. Raise ValueError on breach."""
+    def check_totals(self, swap_limit: int | None, cap: float | None) -> None:
+        """Validate recorded seconds and swap pages. None omits that limit. Raise ValueError on breach."""
         _require(type(self.eligible) is bool, "invalid eligibility")
         _require(_number(self.elapsed), "invalid elapsed time")
         _require(type(self.pages) is int and self.pages >= 0, "invalid cumulative swap")
-        if self.pages > swap_limit:
+        if swap_limit is not None and self.pages > swap_limit:
             raise GuardStop(f"cumulative swap limit exceeded: {self.pages} > {swap_limit} pages")
         if cap is not None and self.elapsed > cap:
             raise CapReached(f"time cap exceeded: {self.elapsed:g} > {cap:g} seconds")
@@ -256,6 +256,22 @@ class Boundary:
         self.check_totals(plan.swap_limit, None)
         if not self.eligible:
             raise GuardStop("ineligible host boundary")
+
+
+def read_standalone_end(path: Path) -> tuple[Boundary, bool]:
+    """Read a standalone end.json. Return its boundary and whether it was reconstructed.
+
+    Invalid records raise ValueError; I/O errors propagate. Callers enforce the run's limits.
+    """
+    row = _object(_raw(path))
+    recovered = row.pop("recovered", False)
+    try:
+        boundary = Boundary(**row)
+    except TypeError as exc:
+        raise ValueError("invalid standalone reservation end") from exc
+    boundary.check_totals(None, None)
+    _require(type(recovered) is bool and not (recovered and boundary.eligible), "invalid reservation recovery")
+    return boundary, recovered
 
 
 _ORIGIN = Boundary(True, 0, 0)

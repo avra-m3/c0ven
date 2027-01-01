@@ -323,10 +323,30 @@ def _final_tests(
     return row
 
 
-def _reservations(root: Path, offline_id: str) -> tuple[verify_pieces.Journal | None, Rec]:
+def _closing_guard(directory: Path, swap_limit: int | None) -> Rec | None:
+    end = directory / "end.json"
+    if not end.exists(follow_symlinks=False):
+        return dict(status="incomplete", reason="missing reservation end.json")
+    boundary, recovered = verify_resume.read_standalone_end(end)
+    try:
+        boundary.check_totals(swap_limit, None)
+    except verify_resume.GuardStop as exc:
+        return dict(status="failed", reason=str(exc))
+    if boundary.eligible:
+        return None
+    # Older recovered totals lack a marker, but may have the observer's stop timestamp.
+    if recovered or (directory / "detected.json").exists(follow_symlinks=False):
+        return dict(status="incomplete", reason="reservation interrupted")
+    return dict(status="failed", reason="ineligible host boundary")
+
+
+def _reservations(
+    root: Path, offline_id: str, swap_limit: int | None
+) -> tuple[verify_pieces.Journal | None, Rec, Rec | None]:
     count = len(list(root.glob("reservation-*")))
     journal = None
     row = None
+    guard = None
     for number in range(1, count + 1):
         directory = root / f"reservation-{number}"
         require(directory.is_dir() and not directory.is_symlink(), "invalid reservation directory")
@@ -351,25 +371,27 @@ def _reservations(root: Path, offline_id: str) -> tuple[verify_pieces.Journal | 
         elif row and row["status"] == "passed":
             # Each standalone reservation must earn its own pass.
             row = None
+        if number == count:
+            guard = _closing_guard(directory, swap_limit)
     if row is None:
-        return journal, dict(status="not run", reason="")
+        return journal, dict(status="not run", reason=""), guard
     require(row.get("status") in ("passed", "failed"), "unknown GPU test outcome")
-    return journal, dict(status=row["status"], reason=_reason(row["reason"]))
+    return journal, dict(status=row["status"], reason=_reason(row["reason"])), guard
 
 
-def _admission(root: Path, offline_id: str, *, mock: bool) -> str | None:
+def _admission(root: Path, offline_id: str, *, mock: bool) -> tuple[str | None, int | None]:
     admission = root / "admission.json"
     comparison = root / "plan.json"
     frozen = comparison.exists(follow_symlinks=False)
     if not frozen:
         require(not any(root.glob("final-*")), "missing final tests plan")
         if not admission.exists(follow_symlinks=False):
-            return None
+            return None, None
     envelope = parse(raw(admission))
     manifest = envelope["manifest"]
     require(manifest["offline_sha256"] == offline_id, "offline plan changed")
     if not frozen:
-        return None
+        return None, None
     data = raw(comparison)
     plan = parse(data)
     plan_id = digest(data)
@@ -378,8 +400,9 @@ def _admission(root: Path, offline_id: str, *, mock: bool) -> str | None:
         "changed comparison or admission",
     )
     check_policy(root, plan["limits"], plan["profile"]["build"], mock=mock)
-    verify_resume.check_replay(root, verify_history.comparison(root))
-    return plan_id
+    comparison_plan = verify_history.comparison(root)
+    verify_resume.check_replay(root, comparison_plan)
+    return plan_id, comparison_plan.swap_limit
 
 
 def _budget(row: Rec) -> str:
@@ -541,8 +564,8 @@ def _build(root: Path) -> tuple[Rec, str]:
     offline_id = digest(offline_data)
     offline = parse(offline_data)
     inputs = offline["inputs"]
-    plan_id = _admission(root, offline_id, mock=inputs.get("mock_port") is not None)
-    journal, gpu = _reservations(root, offline_id)
+    plan_id, swap_limit = _admission(root, offline_id, mock=inputs.get("mock_port") is not None)
+    journal, gpu, guard = _reservations(root, offline_id, swap_limit)
     if inputs.get("check"):
         return _adaptive(root, inputs, journal)
     attempts = _attempts(root, plan_id, journal)
@@ -633,7 +656,8 @@ def _build(root: Path) -> tuple[Rec, str]:
         "metrics": metrics,
     }
     failed = (
-        gpu["status"] == "failed"
+        (guard is not None and guard["status"] == "failed")
+        or gpu["status"] == "failed"
         or final["status"] == "failed"
         or any(row["candidate_failures"] or row["status"] in ("candidate", "baseline") for row in attempts)
     )
@@ -648,10 +672,18 @@ def _build(root: Path) -> tuple[Rec, str]:
         measured,
         logs,
         failed=failed,
-        complete=not uncovered and not failed and inputs.get("suite") != "screen" and gpu["status"] == "passed",
+        complete=guard is None
+        and not uncovered
+        and not failed
+        and inputs.get("suite") != "screen"
+        and gpu["status"] == "passed",
         gaps=uncovered,
         root=root,
     )
+    if guard:
+        report["coverage"]["host_guard"] = guard
+        if not report["verification"]["exit_code"]:
+            report["verification"]["exit_code"] = verify_judge.NEEDS_DECISION
     detail = _budget(final) if "used_s" in final else final["reason"]
     status = check_pr.status_line(report)
     lines = [
@@ -662,6 +694,7 @@ def _build(root: Path) -> tuple[Rec, str]:
         f"Devices requested: {report['plan']['devices']}.",
         f"Target: {inputs['target']:g} s. Cap: {cap if cap is not None else 'none'} s.",
         f"Uncovered ({len(uncovered)}): {', '.join(uncovered) or 'none'}",
+        *([f"Host guard: {guard['reason']}."] if guard else []),
         f"GPU tests: {gpu['status']}{f' ({gpu["reason"]})' if gpu['reason'] else ''}.",
         f"Final tests: {final['status']}{f' ({detail})' if detail else ''}.",
         *(
