@@ -36,15 +36,17 @@ OpenAI and Anthropic APIs.
 
 ## Benchmarks
 
-The [single-user benchmark](docs/BENCHMARKS.md#one-or-two-b60s) measures how fast C0ven answers
-writing, math, coding and summarization requests. The clock includes time spent reading each prompt.
+The [single-user benchmark](docs/BENCHMARKS.md#workload) measures how fast C0ven answers writing,
+math, coding and summarization requests. Each bar includes the time to read the prompts. Replies
+stop at 128 tokens or sooner.
 
-[![Mean output tokens per second on one and two B60s. Qwen4 and Flash-Next use DFlash 2. Nano uses MTP only on two cards.](docs/images/benchmarks.svg)](docs/measurements/MEASUREMENTS.md#2026-12-27-b60-baselines)
+[![Mean output tokens per second for Qwen4, Flash-Next and NemoChonk Nano on one and two B60s, with drafting off, MTP or DFlash 2.](docs/images/benchmarks.svg)](docs/measurements/MEASUREMENTS.md#2027-01-01-b60-baselines)
 
-These [C0ven 0.38.8 results](docs/measurements/MEASUREMENTS.md#2026-12-27-b60-baselines) cover short replies
-of up to 128 tokens. Nano changes both the card count and the drafter, so its two bars cannot tell you
-how much time the second card alone saves. See [time per task](docs/BENCHMARKS.md#one-or-two-b60s)
-or [run the benchmark](docs/BENCHMARKS.md#run-it).
+Compare [time to first token](docs/measurements/MEASUREMENTS.md#2027-01-01-b60-baselines) and
+[time per task](docs/BENCHMARKS.md#one-or-two-b60s), or [run the benchmark](docs/BENCHMARKS.md#run-it)
+on your cards. Separate tests cover
+[long prompts and concurrent requests](docs/measurements/MEASUREMENTS.md#flash-next-on-one-and-two-b60s)
+and [one Arc Pro B65](docs/measurements/MEASUREMENTS.md#one-arc-pro-b65).
 
 ## What you need
 

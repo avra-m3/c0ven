@@ -5,39 +5,57 @@ before a pull request. The prompts come with the checkout. No second build or mo
 
 ## One or two B60s
 
-The [C0ven 0.38.8 measurements](measurements/MEASUREMENTS.md#2026-12-27-b60-baselines) give throughput
-and time to first token. The chart breaks down the mean time to finish a reply by task. Each cell covers
-the same five prompts across five passes.
+The [C0ven 0.60.4 results](measurements/MEASUREMENTS.md#2027-01-01-b60-baselines) compare three settings
+for each model: drafting off, multi-token prediction (MTP) and DFlash 2.
+The [README chart](../README.md#benchmarks) shows throughput across all tasks.
+Each cell below gives the mean time to finish a reply, including the wait for the first token.
 
-[![Mean time to finish a reply in seconds by model, card count and task. Darker cells mean a longer wait.](images/benchmark-latency.svg)](measurements/MEASUREMENTS.md#2026-12-27-b60-tasks)
+[![Mean seconds per reply on one and two B60s by model, drafting setting and task. Darker cells mean a longer wait.](images/benchmark-latency.svg)](measurements/MEASUREMENTS.md#2027-01-01-b60-baselines-tasks)
 
-The two Qwen models use DFlash 2 on both card counts. Nano runs without drafting on one card
-and with its built-in MTP layer on two. To measure the effect of drafting, keep the card count fixed
-and run both settings.
+With [Nano on one B60](measurements/MEASUREMENTS.md#2027-01-01-b60-baselines-nano), DFlash 2
+shortens the mean wait for the first token compared with drafting off. The mean wait for the
+whole reply is longer.
 
 ### Compare drafting settings
 
-Set `MODEL` to the first GGUF shard or indexed checkpoint directory.
-Put the matching drafter for [Flash-Next](MODEL_FILES.md#the-dflash-2-drafter) or
-[Qwen4](MODEL_FILES.md#qwen4-35b-a3b) in `dflash/` beside the GGUF. For [Nano](MODEL_FILES.md#nemochonk-nano),
-use the indexed checkpoint without a `dflash/` directory to select its built-in MTP layer.
+Use the [measured build and model files](measurements/MEASUREMENTS.md#2027-01-01-b60-baselines).
+Set `MODEL` to the first GGUF shard or Nano's indexed checkpoint directory. Set `DFLASH` to the
+directory with `config.json` and `model.safetensors` for that model:
+[Qwen4](MODEL_FILES.md#qwen4-35b-a3b), [Flash-Next](MODEL_FILES.md#the-dflash-2-drafter)
+or [Nano](MODEL_FILES.md#nemochonk-nano). Use the full vocabulary, without a
+[`draft-vocab.u32` map](MODEL_FILES.md#a-smaller-dflash-output-vocabulary).
 
-Start a fresh server for each run. For one card with drafting and [reserved huge pages](OPTIONS.md#reserved-huge-pages):
+Set `ENGINE_CACHE_DIR` to a new empty directory for each server. This example uses one card,
+[reserved huge pages](OPTIONS.md#reserved-huge-pages) and DFlash 2:
 
 ```bash
 ZE_ENABLE_PCI_ID_DEVICE_ORDER=1 ZE_AFFINITY_MASK=0 uv run --locked python -m frontend \
-  --model "$MODEL" --context 8192 --slots 1 --engine-arg=--checkpoints=0 --engine-arg=--hugepages
+  --model "$MODEL" --context 8192 --slots 1 --engine-arg=--checkpoints=0 \
+  --engine-arg=--hugepages --metrics-log 3600 --engine-arg=--draft-dir="$DFLASH"
 ```
 
-Once `/health` returns 200, run the client in a second terminal:
+For the other settings, replace the last argument:
+
+| Setting | Argument |
+| --- | --- |
+| Drafting off | `--no-draft` |
+| Qwen4 or Flash-Next MTP | `--engine-arg=--draft-dir="$MTP"`, where `MTP` is the model's [raw BF16 directory](MODEL_FILES.md#the-mtp-layer) |
+| Nano MTP | `--engine-arg=--draft-dir="$MODEL"`, with the DFlash files in a separate directory |
+
+For two cards, set `ZE_AFFINITY_MASK=0,1`. For all three two-card Nano runs, also set
+`ENGINE_NO_P2P=1` so the cards [exchange data through host memory](adr/0080-peer-exchanges-fall-back-to-host-memory.md).
+
+Once `/health` returns 200, run the client in a second terminal. The timeout below is for Nano.
+Use `--timeout 1200` for the Qwen models.
 
 ```bash
 uv run --locked python -m tools.benchmark -r 5 --timeout 2400 --json
 ```
 
-Check the card count in the report. In [`/metrics`](API.md), `totals.drafts` counts draft tokens,
-including warm-up. Check that it is positive. Restart the server with `--no-draft` and repeat the test.
-The counter should stay at zero. For two cards, repeat both runs with `ZE_AFFINITY_MASK=0,1`.
+Check the card count in the report. In [`/metrics`](API.md), `totals.drafts` counts verified draft
+tokens, including warm-ups. It should be positive with drafting and zero with `--no-draft`.
+The [engine results](measurements/MEASUREMENTS.md#2027-01-01-b60-baselines-engine) exclude warm-ups.
+They count proposals from MTP or DFlash 2 separately from copies of earlier text.
 
 ## Run it
 

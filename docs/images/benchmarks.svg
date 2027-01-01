@@ -1,76 +1,132 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 401" width="900" height="401" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 508" width="920" height="508" role="img" aria-labelledby="title desc">
   <title id="title">Reply throughput on Intel Arc Pro B60</title>
-  <desc id="desc">Output tokens per second including prompt time. Mean of five passes. Qwen4-35B-A3B, 1 B60, drafting on: 121.6; Qwen4-35B-A3B, 2 B60s, drafting on: 172.1; Qwen3.8-Flash-Next, 1 B60, drafting on: 45.3; Qwen3.8-Flash-Next, 2 B60s, drafting on: 98.1; NemoChonk Nano, 1 B60, drafting off: 23.9; NemoChonk Nano, 2 B60s, drafting on: 66.8.</desc>
+  <desc id="desc">Output tokens per second including prompt time. Mean and approximate 95% confidence interval over five passes. Qwen4-35B-A3B, 1 B60, no drafting: 81.1 ± 0.1; Qwen4-35B-A3B, 1 B60, MTP: 104.4 ± 2.5; Qwen4-35B-A3B, 1 B60, DFlash 2: 130.8 ± 2.5; Qwen4-35B-A3B, 2 B60s, no drafting: 106.5 ± 0.6; Qwen4-35B-A3B, 2 B60s, MTP: 148.5 ± 0.5; Qwen4-35B-A3B, 2 B60s, DFlash 2: 185.6 ± 0.1; Qwen3.8-Flash-Next, 1 B60, no drafting: 29.5 ± 1.3; Qwen3.8-Flash-Next, 1 B60, MTP: 32.5 ± 2.8; Qwen3.8-Flash-Next, 1 B60, DFlash 2: 46.3 ± 0.8; Qwen3.8-Flash-Next, 2 B60s, no drafting: 61.9 ± 1.4; Qwen3.8-Flash-Next, 2 B60s, MTP: 83.9 ± 4.3; Qwen3.8-Flash-Next, 2 B60s, DFlash 2: 103.3 ± 2.4; NemoChonk Nano, 1 B60, no drafting: 20.5 ± 1.4; NemoChonk Nano, 1 B60, MTP: 16.5 ± 0.4; NemoChonk Nano, 1 B60, DFlash 2: 19.1 ± 0.8; NemoChonk Nano, 2 B60s, no drafting: 47.0 ± 1.7; NemoChonk Nano, 2 B60s, MTP: 65.5 ± 1.6; NemoChonk Nano, 2 B60s, DFlash 2: 67.1 ± 4.4. Two-card Nano runs use host memory for transfers.</desc>
   <style>
-    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; font-size: 16px; fill: #152e2a; font-variant-numeric: tabular-nums; }
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; font-size: 16px; fill: #17342e; font-variant-numeric: tabular-nums; }
     .title { font-size: 24px; font-weight: 700; }
     .label { font-weight: 600; }
-    .note { font-size: 14px; fill: #506460; }
-    .sheet { fill: #fcfdfc; stroke: #cedbd6; }
+    .sub { font-size: 15px; fill: #485f59; }
+    .note { font-size: 14px; fill: #485f59; }
+    .sheet { fill: #fcfdfc; stroke: #cddbd5; }
     .rule { stroke: #d6e1dc; }
-    .one { fill: #e7ad36; }
-    .two { fill: #278574; }
-    .interval { stroke: #122f2a; stroke-width: 1.5; fill: none; }
+    .plain { fill: #91a4af; }
+    .mtp { fill: #dc9c21; }
+    .dflash { fill: #238570; }
+    .value { font-weight: 600; paint-order: stroke; stroke: #fcfdfc; stroke-width: 4px; stroke-linejoin: round; }
+    .interval { stroke: #102f2a; stroke-width: 1.5; fill: none; }
     @media (prefers-color-scheme: dark) {
-      text { fill: #f1f7f5; }
-      .note { fill: #afc5bf; }
+      text { fill: #f0f8f6; }
+      .note, .sub { fill: #adc5bd; }
       .sheet { fill: #101d1c; stroke: #34504b; }
       .rule { stroke: #304843; }
-      .one { fill: #f7c65d; }
-      .two { fill: #4dbba4; }
-      .interval { stroke: #ecfff9; }
+      .plain { fill: #90a6b4; }
+      .mtp { fill: #f6be54; }
+      .dflash { fill: #47b89c; }
+      .value { stroke: #101d1c; }
+      .interval { stroke: #effffb; }
     }
   </style>
-  <rect class="sheet" x="0.5" y="0.5" width="899" height="400" rx="14"/>
-  <text x="24" y="39" class="title" text-anchor="start">Reply throughput on Intel Arc Pro B60</text>
-  <text x="24" y="65" class="note" text-anchor="start">Output tokens per second, including prompt time. Higher is faster.</text>
-  <rect class="one" x="640" y="29" width="20.0" height="13" rx="3"/>
-  <text x="669" y="41" class="label" text-anchor="start">1 card</text>
-  <rect class="two" x="750" y="29" width="20.0" height="13" rx="3"/>
-  <text x="779" y="41" class="label" text-anchor="start">2 cards</text>
-  <path class="rule" d="M24 85L876 85"/>
-  <text x="266" y="111" class="note" text-anchor="middle">0</text>
-  <path class="rule" d="M266 121L266 340"/>
-  <text x="407" y="111" class="note" text-anchor="middle">50</text>
-  <path class="rule" d="M407 121L407 340"/>
-  <text x="548" y="111" class="note" text-anchor="middle">100</text>
-  <path class="rule" d="M548 121L548 340"/>
-  <text x="689" y="111" class="note" text-anchor="middle">150</text>
-  <path class="rule" d="M689 121L689 340"/>
-  <text x="830" y="111" class="note" text-anchor="middle">200</text>
-  <path class="rule" d="M830 121L830 340"/>
-  <text x="24" y="155" class="label" text-anchor="start">Qwen4-35B-A3B</text>
-  <text x="24" y="176" class="note" text-anchor="start">UD-Q4_K_XL</text>
-  <text x="251" y="148" class="note" text-anchor="end">DFlash 2</text>
-  <rect class="one" x="266" y="134" width="342.9" height="18" rx="3"/>
-  <path class="interval" d="M604.72 143H613.1 M604.72 138v10 M613.1 138v10"/>
-  <text x="623.1" y="148" class="label" text-anchor="start">121.6</text>
-  <text x="251" y="174" class="note" text-anchor="end">DFlash 2</text>
-  <rect class="two" x="266" y="160" width="485.3" height="18" rx="3"/>
-  <path class="interval" d="M734.52 169H768.01 M734.52 164v10 M768.01 164v10"/>
-  <text x="778.0" y="174" class="label" text-anchor="start">172.1</text>
-  <text x="24" y="235" class="label" text-anchor="start">Qwen3.8-Flash-Next</text>
-  <text x="24" y="256" class="note" text-anchor="start">IQ3_S</text>
-  <text x="251" y="228" class="note" text-anchor="end">DFlash 2</text>
-  <rect class="one" x="266" y="214" width="127.8" height="18" rx="3"/>
-  <path class="interval" d="M389.9 223H397.73 M389.9 218v10 M397.73 218v10"/>
-  <text x="407.7" y="228" class="label" text-anchor="start">45.3</text>
-  <text x="251" y="254" class="note" text-anchor="end">DFlash 2</text>
-  <rect class="two" x="266" y="240" width="276.6" height="18" rx="3"/>
-  <path class="interval" d="M536.11 249H549.05 M536.11 244v10 M549.05 244v10"/>
-  <text x="559.0" y="254" class="label" text-anchor="start">98.1</text>
-  <text x="24" y="315" class="label" text-anchor="start">NemoChonk Nano</text>
-  <text x="24" y="336" class="note" text-anchor="start">MXFP4</text>
-  <text x="251" y="308" class="note" text-anchor="end">No draft</text>
-  <rect class="one" x="266" y="294" width="67.5" height="18" rx="3"/>
-  <path class="interval" d="M333.11 303H333.93 M333.11 298v10 M333.93 298v10"/>
-  <text x="343.9" y="308" class="label" text-anchor="start">23.9</text>
-  <text x="251" y="334" class="note" text-anchor="end">MTP</text>
-  <rect class="two" x="266" y="320" width="188.3" height="18" rx="3"/>
-  <path class="interval" d="M452.63 329H456.02 M452.63 324v10 M456.02 324v10"/>
-  <text x="466.0" y="334" class="label" text-anchor="start">66.8</text>
-  <path class="rule" d="M24 196L876 196"/>
-  <path class="rule" d="M24 276L876 276"/>
-  <path class="rule" d="M24 358L876 358"/>
-  <text x="24" y="385" class="note" text-anchor="start">C0ven 0.38.8   ·   Five passes of 20 prompts per configuration. Whiskers show approximate 95% confidence intervals.</text>
+  <rect class="sheet" x="0.5" y="0.5" width="919" height="507" rx="14"/>
+  <text x="24" y="40" class="title" text-anchor="start">Reply throughput on Intel Arc Pro B60</text>
+  <text x="895" y="38" class="sub" text-anchor="end">C0ven 0.60.4</text>
+  <text x="24" y="67" class="sub" text-anchor="start">Output tokens per second, including prompt time. Higher is faster.</text>
+  <path class="rule" d="M24 88L896 88"/>
+  <text x="24" y="118" class="label" text-anchor="start">Model</text>
+  <text x="260" y="118" class="label" text-anchor="end">Drafting</text>
+  <text x="283" y="118" class="label" text-anchor="start">One card</text>
+  <text x="283" y="144" class="note" text-anchor="middle">0</text>
+  <path class="rule" d="M283 155L283 462"/>
+  <text x="338" y="144" class="note" text-anchor="middle">50</text>
+  <path class="rule" d="M338 155L338 462"/>
+  <text x="393" y="144" class="note" text-anchor="middle">100</text>
+  <path class="rule" d="M393 155L393 462"/>
+  <text x="448" y="144" class="note" text-anchor="middle">150</text>
+  <path class="rule" d="M448 155L448 462"/>
+  <text x="503" y="144" class="note" text-anchor="middle">200</text>
+  <path class="rule" d="M503 155L503 462"/>
+  <text x="613" y="118" class="label" text-anchor="start">Two cards</text>
+  <text x="613" y="144" class="note" text-anchor="middle">0</text>
+  <path class="rule" d="M613 155L613 462"/>
+  <text x="668" y="144" class="note" text-anchor="middle">50</text>
+  <path class="rule" d="M668 155L668 462"/>
+  <text x="723" y="144" class="note" text-anchor="middle">100</text>
+  <path class="rule" d="M723 155L723 462"/>
+  <text x="778" y="144" class="note" text-anchor="middle">150</text>
+  <path class="rule" d="M778 155L778 462"/>
+  <text x="833" y="144" class="note" text-anchor="middle">200</text>
+  <path class="rule" d="M833 155L833 462"/>
+  <text x="24" y="204" class="label" text-anchor="start">Qwen4-35B-A3B</text>
+  <text x="24" y="225" class="note" text-anchor="start">UD-Q4_K_XL</text>
+  <text x="260" y="182" class="sub" text-anchor="end">Off</text>
+  <rect class="plain" x="283" y="168" width="89.18" height="18" rx="3"/>
+  <path class="interval" d="M372.04 177H372.32 M372.04 173v8 M372.32 173v8"/>
+  <text x="380.32" y="182" class="value" text-anchor="start">81.1</text>
+  <rect class="plain" x="613" y="168" width="117.17" height="18" rx="3"/>
+  <path class="interval" d="M729.46 177H730.88 M729.46 173v8 M730.88 173v8"/>
+  <text x="738.88" y="182" class="value" text-anchor="start">106.5</text>
+  <text x="260" y="210" class="sub" text-anchor="end">MTP</text>
+  <rect class="mtp" x="283" y="196" width="114.87" height="18" rx="3"/>
+  <path class="interval" d="M395.15 205H400.59 M395.15 201v8 M400.59 201v8"/>
+  <text x="408.59" y="210" class="value" text-anchor="start">104.4</text>
+  <rect class="mtp" x="613" y="196" width="163.3" height="18" rx="3"/>
+  <path class="interval" d="M775.77 205H776.84 M775.77 201v8 M776.84 201v8"/>
+  <text x="784.84" y="210" class="value" text-anchor="start">148.5</text>
+  <text x="260" y="238" class="sub" text-anchor="end">DFlash 2</text>
+  <rect class="dflash" x="283" y="224" width="143.85" height="18" rx="3"/>
+  <path class="interval" d="M424.15 233H429.54 M424.15 229v8 M429.54 229v8"/>
+  <text x="437.54" y="238" class="value" text-anchor="start">130.8</text>
+  <rect class="dflash" x="613" y="224" width="204.15" height="18" rx="3"/>
+  <path class="interval" d="M817.03 233H817.27 M817.03 229v8 M817.27 229v8"/>
+  <text x="825.27" y="238" class="value" text-anchor="start">185.6</text>
+  <text x="24" y="313" class="label" text-anchor="start">Qwen3.8-Flash-Next</text>
+  <text x="24" y="334" class="note" text-anchor="start">IQ3_S</text>
+  <text x="260" y="291" class="sub" text-anchor="end">Off</text>
+  <rect class="plain" x="283" y="277" width="32.44" height="18" rx="3"/>
+  <path class="interval" d="M314.01 286H316.87 M314.01 282v8 M316.87 282v8"/>
+  <text x="324.87" y="291" class="value" text-anchor="start">29.5</text>
+  <rect class="plain" x="613" y="277" width="68.06" height="18" rx="3"/>
+  <path class="interval" d="M679.55 286H682.56 M679.55 282v8 M682.56 282v8"/>
+  <text x="690.56" y="291" class="value" text-anchor="start">61.9</text>
+  <text x="260" y="319" class="sub" text-anchor="end">MTP</text>
+  <rect class="mtp" x="283" y="305" width="35.78" height="18" rx="3"/>
+  <path class="interval" d="M315.7 314H321.87 M315.7 310v8 M321.87 310v8"/>
+  <text x="329.87" y="319" class="value" text-anchor="start">32.5</text>
+  <rect class="mtp" x="613" y="305" width="92.26" height="18" rx="3"/>
+  <path class="interval" d="M700.53 314H709.98 M700.53 310v8 M709.98 310v8"/>
+  <text x="717.98" y="319" class="value" text-anchor="start">83.9</text>
+  <text x="260" y="347" class="sub" text-anchor="end">DFlash 2</text>
+  <rect class="dflash" x="283" y="333" width="50.96" height="18" rx="3"/>
+  <path class="interval" d="M333.07 342H334.86 M333.07 338v8 M334.86 338v8"/>
+  <text x="342.86" y="347" class="value" text-anchor="start">46.3</text>
+  <rect class="dflash" x="613" y="333" width="113.59" height="18" rx="3"/>
+  <path class="interval" d="M723.95 342H729.22 M723.95 338v8 M729.22 338v8"/>
+  <text x="737.22" y="347" class="value" text-anchor="start">103.3</text>
+  <text x="24" y="412" class="label" text-anchor="start">NemoChonk Nano</text>
+  <text x="24" y="433" class="note" text-anchor="start">MXFP4</text>
+  <text x="24" y="454" class="note" text-anchor="start">Two cards: via host RAM</text>
+  <text x="260" y="400" class="sub" text-anchor="end">Off</text>
+  <rect class="plain" x="283" y="386" width="22.51" height="18" rx="3"/>
+  <path class="interval" d="M304.02 395H307.01 M304.02 391v8 M307.01 391v8"/>
+  <text x="315.01" y="400" class="value" text-anchor="start">20.5</text>
+  <rect class="plain" x="613" y="386" width="51.74" height="18" rx="3"/>
+  <path class="interval" d="M662.89 395H666.59 M662.89 391v8 M666.59 391v8"/>
+  <text x="674.59" y="400" class="value" text-anchor="start">47.0</text>
+  <text x="260" y="428" class="sub" text-anchor="end">MTP</text>
+  <rect class="mtp" x="283" y="414" width="18.14" height="18" rx="3"/>
+  <path class="interval" d="M300.75 423H301.52 M300.75 419v8 M301.52 419v8"/>
+  <text x="309.52" y="428" class="value" text-anchor="start">16.5</text>
+  <rect class="mtp" x="613" y="414" width="72.09" height="18" rx="3"/>
+  <path class="interval" d="M683.33 423H686.84 M683.33 419v8 M686.84 419v8"/>
+  <text x="694.84" y="428" class="value" text-anchor="start">65.5</text>
+  <text x="260" y="456" class="sub" text-anchor="end">DFlash 2</text>
+  <rect class="dflash" x="283" y="442" width="20.96" height="18" rx="3"/>
+  <path class="interval" d="M303.11 451H304.81 M303.11 447v8 M304.81 447v8"/>
+  <text x="312.81" y="456" class="value" text-anchor="start">19.1</text>
+  <rect class="dflash" x="613" y="442" width="73.82" height="18" rx="3"/>
+  <path class="interval" d="M681.95 451H691.69 M681.95 447v8 M691.69 447v8"/>
+  <text x="699.69" y="456" class="value" text-anchor="start">67.1</text>
+  <path class="rule" d="M24 260L896 260"/>
+  <path class="rule" d="M24 369L896 369"/>
+  <path class="rule" d="M24 473L896 473"/>
+  <text x="24" y="496" class="note" text-anchor="start">Mean of five passes, 20 prompts each. Whiskers show approximate 95% confidence intervals.</text>
 </svg>

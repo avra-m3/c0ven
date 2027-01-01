@@ -1,143 +1,211 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 423" width="900" height="423" role="img" aria-labelledby="title desc">
-  <title id="title">Time to finish a reply</title>
-  <desc id="desc">Mean seconds by task, on Intel Arc Pro B60. Writing, Math, Code, Summary. Qwen4-35B-A3B, 1 B60, drafting on: 1.31, 0.80, 0.83, 1.26; Qwen4-35B-A3B, 2 B60s, drafting on: 0.95, 0.55, 0.55, 0.92; Qwen3.8-Flash-Next, 1 B60, drafting on: 2.94, 2.21, 2.39, 3.73; Qwen3.8-Flash-Next, 2 B60s, drafting on: 1.50, 0.99, 0.89, 1.83; NemoChonk Nano, 1 B60, drafting off: 4.75, 5.01, 5.58, 6.03; NemoChonk Nano, 2 B60s, drafting on: 1.80, 1.60, 1.91, 2.35.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 539" width="920" height="539" role="img" aria-labelledby="title desc">
+  <title id="title">Time to finish a reply on Intel Arc Pro B60</title>
+  <desc id="desc">Seconds from sending a request to the last output. Writing, math, code, summary: Qwen4-35B-A3B, 1 B60, no drafting: 1.50, 1.51, 1.55, 1.75; Qwen4-35B-A3B, 1 B60, MTP: 1.33, 1.11, 0.98, 1.48; Qwen4-35B-A3B, 1 B60, DFlash 2: 1.24, 0.73, 0.72, 1.22; Qwen4-35B-A3B, 2 B60s, no drafting: 1.15, 1.15, 1.17, 1.33; Qwen4-35B-A3B, 2 B60s, MTP: 0.95, 0.75, 0.72, 1.03; Qwen4-35B-A3B, 2 B60s, DFlash 2: 0.87, 0.51, 0.52, 0.86; Qwen3.8-Flash-Next, 1 B60, no drafting: 3.93, 3.90, 4.48, 5.02; Qwen3.8-Flash-Next, 1 B60, MTP: 3.82, 3.28, 3.86, 4.81; Qwen3.8-Flash-Next, 1 B60, DFlash 2: 2.85, 2.15, 2.33, 3.70; Qwen3.8-Flash-Next, 2 B60s, no drafting: 1.95, 1.93, 2.03, 2.35; Qwen3.8-Flash-Next, 2 B60s, MTP: 1.73, 1.26, 1.16, 1.95; Qwen3.8-Flash-Next, 2 B60s, DFlash 2: 1.44, 0.90, 0.84, 1.77; NemoChonk Nano, 1 B60, no drafting: 4.84, 5.44, 6.14, 7.90; NemoChonk Nano, 1 B60, MTP: 6.47, 6.88, 6.99, 9.68; NemoChonk Nano, 1 B60, DFlash 2: 5.52, 6.29, 6.09, 8.21; NemoChonk Nano, 2 B60s, no drafting: 2.16, 2.57, 2.66, 3.18; NemoChonk Nano, 2 B60s, MTP: 1.85, 1.66, 1.47, 2.60; NemoChonk Nano, 2 B60s, DFlash 2: 1.91, 1.46, 1.39, 2.66. Two-card Nano runs use host memory for transfers.</desc>
   <style>
-    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; font-size: 16px; fill: #152e2a; font-variant-numeric: tabular-nums; }
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; font-size: 16px; fill: #17342e; font-variant-numeric: tabular-nums; }
     .title { font-size: 24px; font-weight: 700; }
     .label { font-weight: 600; }
-    .note { font-size: 14px; fill: #506460; }
-    .sheet { fill: #fcfdfc; stroke: #cedbd6; }
+    .sub { font-size: 15px; fill: #485f59; }
+    .note { font-size: 14px; fill: #485f59; }
+    .sheet { fill: #fcfdfc; stroke: #cddbd5; }
     .rule { stroke: #d6e1dc; }
-    .cell { fill: #03100f; font-weight: 600; }
-    .light { fill: #fff; font-weight: 600; }
+    .on-light { fill: #03100f; font-weight: 600; }
+    .on-dark { fill: #fff; font-weight: 600; }
     @media (prefers-color-scheme: dark) {
-      text { fill: #f1f7f5; }
-      .note { fill: #afc5bf; }
+      text { fill: #f0f8f6; }
+      .note, .sub { fill: #adc5bd; }
       .sheet { fill: #101d1c; stroke: #34504b; }
       .rule { stroke: #304843; }
     }
   </style>
-  <rect class="sheet" x="0.5" y="0.5" width="899" height="422" rx="14"/>
-  <text x="24" y="39" class="title" text-anchor="start">Time to finish a reply</text>
-  <text x="24" y="65" class="note" text-anchor="start">Seconds from sending a request to the last output. Shorter is faster.</text>
-  <path class="rule" d="M24 84L876 84"/>
-  <text x="415" y="111" class="label" text-anchor="middle">Writing</text>
-  <text x="545" y="111" class="label" text-anchor="middle">Math</text>
-  <text x="675" y="111" class="label" text-anchor="middle">Code</text>
-  <text x="805" y="111" class="label" text-anchor="middle">Summary</text>
-  <text x="24" y="111" class="note" text-anchor="start">Model</text>
-  <text x="212" y="111" class="note" text-anchor="start">B60s</text>
-  <text x="270" y="111" class="note" text-anchor="start">Draft</text>
-  <text x="24" y="163" class="label" text-anchor="start">Qwen4-35B-A3B</text>
-  <text x="24" y="184" class="note" text-anchor="start">UD-Q4_K_XL</text>
-  <text x="231" y="150" class="label" text-anchor="middle">1</text>
-  <text x="270" y="150" class="note" text-anchor="start">DFlash 2</text>
-  <rect fill="#c3dbd5" x="352" y="130" width="126.0" height="29" rx="3"/>
-  <text x="415" y="150" class="cell" text-anchor="middle">1.31</text>
-  <rect fill="#d3e6e0" x="482" y="130" width="126.0" height="29" rx="3"/>
-  <text x="545" y="150" class="cell" text-anchor="middle">0.80</text>
-  <rect fill="#d2e5df" x="612" y="130" width="126.0" height="29" rx="3"/>
-  <text x="675" y="150" class="cell" text-anchor="middle">0.83</text>
-  <rect fill="#c4dcd6" x="742" y="130" width="126.0" height="29" rx="3"/>
-  <text x="805" y="150" class="cell" text-anchor="middle">1.26</text>
-  <text x="231" y="183" class="label" text-anchor="middle">2</text>
-  <text x="270" y="183" class="note" text-anchor="start">DFlash 2</text>
-  <rect fill="#cee3dd" x="352" y="163" width="126.0" height="29" rx="3"/>
-  <text x="415" y="183" class="cell" text-anchor="middle">0.95</text>
-  <rect fill="#dbebe6" x="482" y="163" width="126.0" height="29" rx="3"/>
-  <text x="545" y="183" class="cell" text-anchor="middle">0.55</text>
-  <rect fill="#dbebe6" x="612" y="163" width="126.0" height="29" rx="3"/>
-  <text x="675" y="183" class="cell" text-anchor="middle">0.55</text>
-  <rect fill="#cfe3dd" x="742" y="163" width="126.0" height="29" rx="3"/>
-  <text x="805" y="183" class="cell" text-anchor="middle">0.92</text>
-  <path class="rule" d="M24 200L876 200"/>
-  <text x="24" y="243" class="label" text-anchor="start">Qwen3.8-Flash-Next</text>
-  <text x="24" y="264" class="note" text-anchor="start">IQ3_S</text>
-  <text x="231" y="230" class="label" text-anchor="middle">1</text>
-  <text x="270" y="230" class="note" text-anchor="start">DFlash 2</text>
-  <rect fill="#8fb9b0" x="352" y="210" width="126.0" height="29" rx="3"/>
-  <text x="415" y="230" class="cell" text-anchor="middle">2.94</text>
-  <rect fill="#a6c8c0" x="482" y="210" width="126.0" height="29" rx="3"/>
-  <text x="545" y="230" class="cell" text-anchor="middle">2.21</text>
-  <rect fill="#a1c4bc" x="612" y="210" width="126.0" height="29" rx="3"/>
-  <text x="675" y="230" class="cell" text-anchor="middle">2.39</text>
-  <rect fill="#77a89e" x="742" y="210" width="126.0" height="29" rx="3"/>
-  <text x="805" y="230" class="cell" text-anchor="middle">3.73</text>
-  <text x="231" y="263" class="label" text-anchor="middle">2</text>
-  <text x="270" y="263" class="note" text-anchor="start">DFlash 2</text>
-  <rect fill="#bdd7d0" x="352" y="243" width="126.0" height="29" rx="3"/>
-  <text x="415" y="263" class="cell" text-anchor="middle">1.50</text>
-  <rect fill="#cde2dc" x="482" y="243" width="126.0" height="29" rx="3"/>
-  <text x="545" y="263" class="cell" text-anchor="middle">0.99</text>
-  <rect fill="#d0e4de" x="612" y="243" width="126.0" height="29" rx="3"/>
-  <text x="675" y="263" class="cell" text-anchor="middle">0.89</text>
-  <rect fill="#b3d0c9" x="742" y="243" width="126.0" height="29" rx="3"/>
-  <text x="805" y="263" class="cell" text-anchor="middle">1.83</text>
-  <path class="rule" d="M24 280L876 280"/>
-  <text x="24" y="323" class="label" text-anchor="start">NemoChonk Nano</text>
-  <text x="24" y="344" class="note" text-anchor="start">MXFP4</text>
-  <text x="231" y="310" class="label" text-anchor="middle">1</text>
-  <text x="270" y="310" class="note" text-anchor="start">Off</text>
-  <rect fill="#579387" x="352" y="290" width="126.0" height="29" rx="3"/>
-  <text x="415" y="310" class="cell" text-anchor="middle">4.75</text>
-  <rect fill="#407b70" x="482" y="290" width="126.0" height="29" rx="3"/>
-  <text x="545" y="310" class="light" text-anchor="middle">5.01</text>
-  <rect fill="#3d8175" x="612" y="290" width="126.0" height="29" rx="3"/>
-  <text x="675" y="310" class="light" text-anchor="middle">5.58</text>
-  <rect fill="#2e776b" x="742" y="290" width="126.0" height="29" rx="3"/>
-  <text x="805" y="310" class="light" text-anchor="middle">6.03</text>
-  <text x="231" y="343" class="label" text-anchor="middle">2</text>
-  <text x="270" y="343" class="note" text-anchor="start">MTP</text>
-  <rect fill="#b3d1ca" x="352" y="323" width="126.0" height="29" rx="3"/>
-  <text x="415" y="343" class="cell" text-anchor="middle">1.80</text>
-  <rect fill="#bad5ce" x="482" y="323" width="126.0" height="29" rx="3"/>
-  <text x="545" y="343" class="cell" text-anchor="middle">1.60</text>
-  <rect fill="#b0cfc7" x="612" y="323" width="126.0" height="29" rx="3"/>
-  <text x="675" y="343" class="cell" text-anchor="middle">1.91</text>
-  <rect fill="#a2c5bd" x="742" y="323" width="126.0" height="29" rx="3"/>
-  <text x="805" y="343" class="cell" text-anchor="middle">2.35</text>
-  <path class="rule" d="M24 360L876 360"/>
-  <text x="24" y="397" class="note" text-anchor="start">C0ven 0.38.8 · 25 replies per cell · up to 128 tokens each</text>
-  <text x="593" y="397" class="note" text-anchor="end">0 s</text>
-  <rect fill="#ecf7f2" x="605" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#e6f3ee" x="610" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#e1efea" x="615" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#dbece6" x="620" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#d5e8e2" x="625" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#d0e4de" x="630" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#cae0da" x="635" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#c5dcd6" x="640" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#bfd9d2" x="645" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#b9d5ce" x="650" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#b4d1ca" x="655" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#aecdc6" x="660" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#a8c9c2" x="665" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#a3c6be" x="670" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#9dc2ba" x="675" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#97beb6" x="680" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#92bab2" x="685" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#8cb6ae" x="690" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#86b3aa" x="695" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#81afa6" x="700" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#7baba1" x="705" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#76a79d" x="710" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#70a499" x="715" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#6aa095" x="720" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#659c91" x="725" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#5f988d" x="730" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#599489" x="735" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#549185" x="740" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#4e8d81" x="745" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#48897d" x="750" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#438579" x="755" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#3d8175" x="760" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#377e71" x="765" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#327a6d" x="770" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#2c7669" x="775" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#277265" x="780" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#216e61" x="785" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#1b6b5d" x="790" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#166759" x="795" y="386" width="5.1" height="11" rx="0"/>
-  <rect fill="#106355" x="800" y="386" width="5.1" height="11" rx="0"/>
-  <text x="815" y="397" class="note" text-anchor="start">7 s</text>
+  <rect class="sheet" x="0.5" y="0.5" width="919" height="538" rx="14"/>
+  <text x="24" y="40" class="title" text-anchor="start">Time to finish a reply on Intel Arc Pro B60</text>
+  <text x="895" y="38" class="sub" text-anchor="end">C0ven 0.60.4</text>
+  <text x="24" y="67" class="sub" text-anchor="start">Mean seconds from sending a request to the last output. Lower is faster.</text>
+  <path class="rule" d="M24 87L896 87"/>
+  <text x="24" y="144" class="label" text-anchor="start">Model</text>
+  <text x="260" y="144" class="label" text-anchor="end">Drafting</text>
+  <text x="430" y="113" class="label" text-anchor="middle">One card</text>
+  <text x="317" y="144" class="note" text-anchor="middle">Writing</text>
+  <text x="392" y="144" class="note" text-anchor="middle">Math</text>
+  <text x="467" y="144" class="note" text-anchor="middle">Code</text>
+  <text x="542" y="144" class="note" text-anchor="middle">Summary</text>
+  <text x="746" y="113" class="label" text-anchor="middle">Two cards</text>
+  <text x="633" y="144" class="note" text-anchor="middle">Writing</text>
+  <text x="708" y="144" class="note" text-anchor="middle">Math</text>
+  <text x="783" y="144" class="note" text-anchor="middle">Code</text>
+  <text x="858" y="144" class="note" text-anchor="middle">Summary</text>
+  <text x="24" y="213" class="label" text-anchor="start">Qwen4-35B-A3B</text>
+  <text x="24" y="234" class="note" text-anchor="start">UD-Q4_K_XL</text>
+  <text x="260" y="186" class="sub" text-anchor="end">Off</text>
+  <rect fill="#cce0da" x="280" y="166" width="72" height="30" rx="3"/>
+  <text x="316" y="186" class="on-light" text-anchor="middle">1.50</text>
+  <rect fill="#cbdfda" x="355" y="166" width="72" height="30" rx="3"/>
+  <text x="391" y="186" class="on-light" text-anchor="middle">1.51</text>
+  <rect fill="#cadfda" x="430" y="166" width="72" height="30" rx="3"/>
+  <text x="466" y="186" class="on-light" text-anchor="middle">1.55</text>
+  <rect fill="#c6dcd6" x="505" y="166" width="72" height="30" rx="3"/>
+  <text x="541" y="186" class="on-light" text-anchor="middle">1.75</text>
+  <rect fill="#d3e5e0" x="596" y="166" width="72" height="30" rx="3"/>
+  <text x="632" y="186" class="on-light" text-anchor="middle">1.15</text>
+  <rect fill="#d3e5e0" x="671" y="166" width="72" height="30" rx="3"/>
+  <text x="707" y="186" class="on-light" text-anchor="middle">1.15</text>
+  <rect fill="#d3e5e0" x="746" y="166" width="72" height="30" rx="3"/>
+  <text x="782" y="186" class="on-light" text-anchor="middle">1.17</text>
+  <rect fill="#cfe2dd" x="821" y="166" width="72" height="30" rx="3"/>
+  <text x="857" y="186" class="on-light" text-anchor="middle">1.33</text>
+  <text x="260" y="219" class="sub" text-anchor="end">MTP</text>
+  <rect fill="#cfe2dd" x="280" y="199" width="72" height="30" rx="3"/>
+  <text x="316" y="219" class="on-light" text-anchor="middle">1.33</text>
+  <rect fill="#d4e6e1" x="355" y="199" width="72" height="30" rx="3"/>
+  <text x="391" y="219" class="on-light" text-anchor="middle">1.11</text>
+  <rect fill="#d7e8e3" x="430" y="199" width="72" height="30" rx="3"/>
+  <text x="466" y="219" class="on-light" text-anchor="middle">0.98</text>
+  <rect fill="#cce0db" x="505" y="199" width="72" height="30" rx="3"/>
+  <text x="541" y="219" class="on-light" text-anchor="middle">1.48</text>
+  <rect fill="#d8e8e3" x="596" y="199" width="72" height="30" rx="3"/>
+  <text x="632" y="219" class="on-light" text-anchor="middle">0.95</text>
+  <rect fill="#dcebe7" x="671" y="199" width="72" height="30" rx="3"/>
+  <text x="707" y="219" class="on-light" text-anchor="middle">0.75</text>
+  <rect fill="#ddece7" x="746" y="199" width="72" height="30" rx="3"/>
+  <text x="782" y="219" class="on-light" text-anchor="middle">0.72</text>
+  <rect fill="#d6e7e2" x="821" y="199" width="72" height="30" rx="3"/>
+  <text x="857" y="219" class="on-light" text-anchor="middle">1.03</text>
+  <text x="260" y="252" class="sub" text-anchor="end">DFlash 2</text>
+  <rect fill="#d1e4df" x="280" y="232" width="72" height="30" rx="3"/>
+  <text x="316" y="252" class="on-light" text-anchor="middle">1.24</text>
+  <rect fill="#ddece7" x="355" y="232" width="72" height="30" rx="3"/>
+  <text x="391" y="252" class="on-light" text-anchor="middle">0.73</text>
+  <rect fill="#ddece7" x="430" y="232" width="72" height="30" rx="3"/>
+  <text x="466" y="252" class="on-light" text-anchor="middle">0.72</text>
+  <rect fill="#d2e4df" x="505" y="232" width="72" height="30" rx="3"/>
+  <text x="541" y="252" class="on-light" text-anchor="middle">1.22</text>
+  <rect fill="#dae9e5" x="596" y="232" width="72" height="30" rx="3"/>
+  <text x="632" y="252" class="on-light" text-anchor="middle">0.87</text>
+  <rect fill="#e2efeb" x="671" y="232" width="72" height="30" rx="3"/>
+  <text x="707" y="252" class="on-light" text-anchor="middle">0.51</text>
+  <rect fill="#e1efea" x="746" y="232" width="72" height="30" rx="3"/>
+  <text x="782" y="252" class="on-light" text-anchor="middle">0.52</text>
+  <rect fill="#daeae5" x="821" y="232" width="72" height="30" rx="3"/>
+  <text x="857" y="252" class="on-light" text-anchor="middle">0.86</text>
+  <text x="24" y="329" class="label" text-anchor="start">Qwen3.8-Flash-Next</text>
+  <text x="24" y="350" class="note" text-anchor="start">IQ3_S</text>
+  <text x="260" y="302" class="sub" text-anchor="end">Off</text>
+  <rect fill="#95bab3" x="280" y="282" width="72" height="30" rx="3"/>
+  <text x="316" y="302" class="on-light" text-anchor="middle">3.93</text>
+  <rect fill="#96bab3" x="355" y="282" width="72" height="30" rx="3"/>
+  <text x="391" y="302" class="on-light" text-anchor="middle">3.90</text>
+  <rect fill="#89b1aa" x="430" y="282" width="72" height="30" rx="3"/>
+  <text x="466" y="302" class="on-light" text-anchor="middle">4.48</text>
+  <rect fill="#7da9a1" x="505" y="282" width="72" height="30" rx="3"/>
+  <text x="541" y="302" class="on-light" text-anchor="middle">5.02</text>
+  <rect fill="#c2d9d3" x="596" y="282" width="72" height="30" rx="3"/>
+  <text x="632" y="302" class="on-light" text-anchor="middle">1.95</text>
+  <rect fill="#c2d9d3" x="671" y="282" width="72" height="30" rx="3"/>
+  <text x="707" y="302" class="on-light" text-anchor="middle">1.93</text>
+  <rect fill="#c0d7d2" x="746" y="282" width="72" height="30" rx="3"/>
+  <text x="782" y="302" class="on-light" text-anchor="middle">2.03</text>
+  <rect fill="#b9d2cc" x="821" y="282" width="72" height="30" rx="3"/>
+  <text x="857" y="302" class="on-light" text-anchor="middle">2.35</text>
+  <text x="260" y="335" class="sub" text-anchor="end">MTP</text>
+  <rect fill="#98bbb4" x="280" y="315" width="72" height="30" rx="3"/>
+  <text x="316" y="335" class="on-light" text-anchor="middle">3.82</text>
+  <rect fill="#a4c4bd" x="355" y="315" width="72" height="30" rx="3"/>
+  <text x="391" y="335" class="on-light" text-anchor="middle">3.28</text>
+  <rect fill="#97bbb4" x="430" y="315" width="72" height="30" rx="3"/>
+  <text x="466" y="335" class="on-light" text-anchor="middle">3.86</text>
+  <rect fill="#82aca4" x="505" y="315" width="72" height="30" rx="3"/>
+  <text x="541" y="335" class="on-light" text-anchor="middle">4.81</text>
+  <rect fill="#c6dcd7" x="596" y="315" width="72" height="30" rx="3"/>
+  <text x="632" y="335" class="on-light" text-anchor="middle">1.73</text>
+  <rect fill="#d1e3de" x="671" y="315" width="72" height="30" rx="3"/>
+  <text x="707" y="335" class="on-light" text-anchor="middle">1.26</text>
+  <rect fill="#d3e5e0" x="746" y="315" width="72" height="30" rx="3"/>
+  <text x="782" y="335" class="on-light" text-anchor="middle">1.16</text>
+  <rect fill="#c1d9d3" x="821" y="315" width="72" height="30" rx="3"/>
+  <text x="857" y="335" class="on-light" text-anchor="middle">1.95</text>
+  <text x="260" y="368" class="sub" text-anchor="end">DFlash 2</text>
+  <rect fill="#adcac4" x="280" y="348" width="72" height="30" rx="3"/>
+  <text x="316" y="368" class="on-light" text-anchor="middle">2.85</text>
+  <rect fill="#bdd6d0" x="355" y="348" width="72" height="30" rx="3"/>
+  <text x="391" y="368" class="on-light" text-anchor="middle">2.15</text>
+  <rect fill="#b9d3cd" x="430" y="348" width="72" height="30" rx="3"/>
+  <text x="466" y="368" class="on-light" text-anchor="middle">2.33</text>
+  <rect fill="#9abdb6" x="505" y="348" width="72" height="30" rx="3"/>
+  <text x="541" y="368" class="on-light" text-anchor="middle">3.70</text>
+  <rect fill="#cde1db" x="596" y="348" width="72" height="30" rx="3"/>
+  <text x="632" y="368" class="on-light" text-anchor="middle">1.44</text>
+  <rect fill="#d9e9e4" x="671" y="348" width="72" height="30" rx="3"/>
+  <text x="707" y="368" class="on-light" text-anchor="middle">0.90</text>
+  <rect fill="#daeae5" x="746" y="348" width="72" height="30" rx="3"/>
+  <text x="782" y="368" class="on-light" text-anchor="middle">0.84</text>
+  <rect fill="#c6dbd6" x="821" y="348" width="72" height="30" rx="3"/>
+  <text x="857" y="368" class="on-light" text-anchor="middle">1.77</text>
+  <text x="24" y="435" class="label" text-anchor="start">NemoChonk Nano</text>
+  <text x="24" y="456" class="note" text-anchor="start">MXFP4</text>
+  <text x="24" y="477" class="note" text-anchor="start">Two cards: via host RAM</text>
+  <text x="260" y="418" class="sub" text-anchor="end">Off</text>
+  <rect fill="#81aba4" x="280" y="398" width="72" height="30" rx="3"/>
+  <text x="316" y="418" class="on-light" text-anchor="middle">4.84</text>
+  <rect fill="#74a29a" x="355" y="398" width="72" height="30" rx="3"/>
+  <text x="391" y="418" class="on-light" text-anchor="middle">5.44</text>
+  <rect fill="#64978e" x="430" y="398" width="72" height="30" rx="3"/>
+  <text x="466" y="418" class="on-light" text-anchor="middle">6.14</text>
+  <rect fill="#3d7c71" x="505" y="398" width="72" height="30" rx="3"/>
+  <text x="541" y="418" class="on-dark" text-anchor="middle">7.90</text>
+  <rect fill="#bdd5d0" x="596" y="398" width="72" height="30" rx="3"/>
+  <text x="632" y="418" class="on-light" text-anchor="middle">2.16</text>
+  <rect fill="#b4cfc9" x="671" y="398" width="72" height="30" rx="3"/>
+  <text x="707" y="418" class="on-light" text-anchor="middle">2.57</text>
+  <rect fill="#b2cec7" x="746" y="398" width="72" height="30" rx="3"/>
+  <text x="782" y="418" class="on-light" text-anchor="middle">2.66</text>
+  <rect fill="#a6c5bf" x="821" y="398" width="72" height="30" rx="3"/>
+  <text x="857" y="418" class="on-light" text-anchor="middle">3.18</text>
+  <text x="260" y="451" class="sub" text-anchor="end">MTP</text>
+  <rect fill="#5d9289" x="280" y="431" width="72" height="30" rx="3"/>
+  <text x="316" y="451" class="on-light" text-anchor="middle">6.47</text>
+  <rect fill="#548c82" x="355" y="431" width="72" height="30" rx="3"/>
+  <text x="391" y="451" class="on-light" text-anchor="middle">6.88</text>
+  <rect fill="#518a80" x="430" y="431" width="72" height="30" rx="3"/>
+  <text x="466" y="451" class="on-light" text-anchor="middle">6.99</text>
+  <rect fill="#156054" x="505" y="431" width="72" height="30" rx="3"/>
+  <text x="541" y="451" class="on-dark" text-anchor="middle">9.68</text>
+  <rect fill="#c4dad5" x="596" y="431" width="72" height="30" rx="3"/>
+  <text x="632" y="451" class="on-light" text-anchor="middle">1.85</text>
+  <rect fill="#c8ddd8" x="671" y="431" width="72" height="30" rx="3"/>
+  <text x="707" y="451" class="on-light" text-anchor="middle">1.66</text>
+  <rect fill="#cce0db" x="746" y="431" width="72" height="30" rx="3"/>
+  <text x="782" y="451" class="on-light" text-anchor="middle">1.47</text>
+  <rect fill="#b3cec8" x="821" y="431" width="72" height="30" rx="3"/>
+  <text x="857" y="451" class="on-light" text-anchor="middle">2.60</text>
+  <text x="260" y="484" class="sub" text-anchor="end">DFlash 2</text>
+  <rect fill="#72a198" x="280" y="464" width="72" height="30" rx="3"/>
+  <text x="316" y="484" class="on-light" text-anchor="middle">5.52</text>
+  <rect fill="#61958c" x="355" y="464" width="72" height="30" rx="3"/>
+  <text x="391" y="484" class="on-light" text-anchor="middle">6.29</text>
+  <rect fill="#65988f" x="430" y="464" width="72" height="30" rx="3"/>
+  <text x="466" y="484" class="on-light" text-anchor="middle">6.09</text>
+  <rect fill="#36776c" x="505" y="464" width="72" height="30" rx="3"/>
+  <text x="541" y="484" class="on-dark" text-anchor="middle">8.21</text>
+  <rect fill="#c2d9d4" x="596" y="464" width="72" height="30" rx="3"/>
+  <text x="632" y="484" class="on-light" text-anchor="middle">1.91</text>
+  <rect fill="#cce0db" x="671" y="464" width="72" height="30" rx="3"/>
+  <text x="707" y="484" class="on-light" text-anchor="middle">1.46</text>
+  <rect fill="#cee1dc" x="746" y="464" width="72" height="30" rx="3"/>
+  <text x="782" y="484" class="on-light" text-anchor="middle">1.39</text>
+  <rect fill="#b2cdc7" x="821" y="464" width="72" height="30" rx="3"/>
+  <text x="857" y="484" class="on-light" text-anchor="middle">2.66</text>
+  <path class="rule" d="M24 272L896 272"/>
+  <path class="rule" d="M24 388L896 388"/>
+  <path class="rule" d="M24 505L896 505"/>
+  <text x="24" y="527" class="note" text-anchor="start">25 replies per cell · up to 128 tokens each</text>
+  <text x="626" y="527" class="note" text-anchor="end">0 s</text>
+  <defs>
+    <linearGradient id="scale">
+      <stop stop-color="#edf7f3"/>
+      <stop offset="1" stop-color="#0e5b4f"/>
+    </linearGradient>
+  </defs>
+  <rect fill="url(#scale)" x="638" y="516" width="216" height="11" rx="3"/>
+  <text x="866" y="527" class="note" text-anchor="start">10 s</text>
 </svg>

@@ -37,43 +37,107 @@ The prompts `long-4k` to `long-256k`, `s512`, `s1024` and `s4352` are separate i
 
 ### Single-user benchmark on B60s
 
-C0ven 0.38.8 ([`868f8275`](https://github.com/avra-m3/c0ven/commit/868f82757c15b99ab246bef62a385f0909ca2a35)),
-Release for `zen4` and `bmg-g21`, Linux 7.0.0-44. Each row uses one fresh server, an empty engine cache,
-one slot, 8,192 tokens of context, reserved huge pages and no prompt checkpoints. One card means card 0.
-The client runs on the same machine. The [workload](../BENCHMARKS.md#workload) gives each server four
-warm-ups and five passes of 20 requests. Of 600 timed replies, 591 reach the 128-token limit.
-There are no request errors or prompt cache hits.
+C0ven 0.60.4 ([`f98396f7`](https://github.com/avra-m3/c0ven/commit/f98396f75c7c79be541aa0eb1009f6ef0f9d7295)), Release for
+`zen4` and `bmg-g21`, on [the test machine](#the-test-machine) with Linux 7.0.0-56. Each row uses
+a fresh server and an empty engine cache. The server has one slot, 8,192 tokens of context, reserved
+huge pages and no prompt checkpoints. One card means card 0.
+[Server and client commands](../BENCHMARKS.md#compare-drafting-settings).
 
-The files are [Qwen4 UD-Q4_K_XL](../MODEL_FILES.md#qwen4-35b-a3b), Flash-Next IQ3_S with
-[DFlash 2](../MODEL_FILES.md#the-dflash-2-drafter) and [Nano's indexed MXFP4 checkpoint](../MODEL_FILES.md#nemochonk-nano).
-Automatic placement gives Flash-Next a 21 GiB n-gram cache on two cards and none on one.
-Nano changes drafting as well as card count.
+The files are [Qwen4 UD-Q4_K_XL](../MODEL_FILES.md#qwen4-35b-a3b), Flash-Next IQ3_S and
+[Nano's indexed MXFP4 checkpoint](../MODEL_FILES.md#nemochonk-nano). MTP uses the
+[raw BF16 weights](../MODEL_FILES.md#the-mtp-layer) for each Qwen and the built-in layer for Nano.
+The DFlash 2 runs use [model-specific weights](../BENCHMARKS.md#compare-drafting-settings).
 
-Throughput counts output tokens over the whole pass, including prompt time. The table gives the mean of
-five passes ± the [approximate 95% confidence interval half-width](../BENCHMARKS.md#how-much-to-trust-a-number).
-Other times and rates are means over timed requests. The client times first and last output from the send.
-The engine reports prompt and decode rates separately. Draft counts include lookup drafts and exclude warm-ups.
+On two cards, Nano uses `ENGINE_NO_P2P=1` for every setting. The cards exchange data through host
+memory. With direct transfers on this machine, Nano with DFlash 2 rejects the first prompt.
+Both Qwen models use direct transfers between cards.
 
-| Model | B60s | Drafter | Throughput (tokens/s) | First (ms) | Last (s) | Prompt (tokens/s) | Decode (tokens/s) | Drafts accepted / verified | Measured |
-| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| Qwen4-35B-A3B | 1 | DFlash 2 | 121.6 ± 1.5 | 164 | 1.05 | 1,756 | 155.5 | 8,547/12,872 | <a id="2026-12-27-b60-baselines"></a>[2026-12-27](#2026-12-27-b60-baselines) |
-| Qwen4-35B-A3B | 2 | DFlash 2 | 172.1 ± 5.9 | 109 | 0.74 | 2,686 | 221.8 | 8,435/13,207 | [2026-12-27](#2026-12-27-b60-baselines) |
-| Qwen3.8-Flash-Next | 1 | DFlash 2 | 45.3 ± 1.4 | 645 | 2.82 | 415 | 60.9 | 8,959/12,682 | [2026-12-27](#2026-12-27-b60-baselines) |
-| Qwen3.8-Flash-Next | 2 | DFlash 2 | 98.1 ± 2.3 | 259 | 1.30 | 1,046 | 133.2 | 8,983/12,847 | [2026-12-27](#2026-12-27-b60-baselines) |
-| NemoChonk Nano | 1 | Off | 23.9 ± 0.1 | 1,013 | 5.34 | 288 | 28.9 | — | [2026-12-27](#2026-12-27-b60-baselines) |
-| NemoChonk Nano | 2 | MTP | 66.8 ± 0.6 | 379 | 1.92 | 797 | 80.9 | 6,600/10,630 | [2026-12-27](#2026-12-27-b60-baselines) |
+The engine places experts and n-grams automatically. With one card, Flash-Next caches 1 GiB of
+n-grams in host RAM with drafting off and none with either drafter. With two cards it caches
+22 GiB with drafting off, 20 GiB with MTP and 21 GiB with DFlash 2.
+The host is shared. System-wide swap writes reach 1,489 MiB in one run, including warm-ups.
 
-Mean time from send to last output in seconds, 25 requests per task in the
-[2026-12-27 runs](#2026-12-27-b60-baselines):
+The client runs on the same machine. Four warm-ups precede five passes of
+[20 prompts](../BENCHMARKS.md#workload). Of 1,800 timed replies, 1,704 contain the full 128 tokens.
+No timed request fails or reuses cached prompt tokens.
 
-| Model | B60s | Drafter | Writing | Math | Code | Summary |
+Throughput counts output tokens per second over a whole pass, including prompt time. The table gives the
+mean and [approximate 95% confidence interval](../BENCHMARKS.md#how-much-to-trust-a-number).
+The median comes with the lowest and highest pass rates. First and last are mean times from
+sending a request to its first and last output. Warm-ups do not count in any table.
+
+| Model | B60s | Drafting | Mean (tokens/s) | Median (range) | First (ms) | Last (s) | Measured |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | --- |
+| Qwen4-35B-A3B | 1 | Off | 81.1 ± 0.1 | 81.1 (80.9–81.1) | 163 | 1.58 | <a id="2027-01-01-b60-baselines"></a>[2027-01-01](#2027-01-01-b60-baselines) |
+| Qwen4-35B-A3B | 1 | MTP | 104.4 ± 2.5 | 104.2 (101.8–106.7) | 167 | 1.22 | [2027-01-01](#2027-01-01-b60-baselines) |
+| Qwen4-35B-A3B | 1 | DFlash 2 | 130.8 ± 2.5 | 131.3 (128.1–132.8) | 165 | 0.98 | [2027-01-01](#2027-01-01-b60-baselines) |
+| Qwen4-35B-A3B | 2 | Off | 106.5 ± 0.6 | 106.8 (105.6–106.9) | 109 | 1.20 | [2027-01-01](#2027-01-01-b60-baselines) |
+| Qwen4-35B-A3B | 2 | MTP | 148.5 ± 0.5 | 148.3 (148.1–149.0) | 111 | 0.86 | [2027-01-01](#2027-01-01-b60-baselines) |
+| Qwen4-35B-A3B | 2 | DFlash 2 | 185.6 ± 0.1 | 185.6 (185.5–185.7) | 110 | 0.69 | [2027-01-01](#2027-01-01-b60-baselines) |
+| Qwen3.8-Flash-Next | 1 | Off | 29.5 ± 1.3 | 29.7 (28.2–30.6) | 687 | 4.33 | [2027-01-01](#2027-01-01-b60-baselines) |
+| Qwen3.8-Flash-Next | 1 | MTP | 32.5 ± 2.8 | 32.5 (29.3–35.1) | 884 | 3.94 | [2027-01-01](#2027-01-01-b60-baselines) |
+| Qwen3.8-Flash-Next | 1 | DFlash 2 | 46.3 ± 0.8 | 46.4 (45.6–47.3) | 666 | 2.76 | [2027-01-01](#2027-01-01-b60-baselines) |
+| Qwen3.8-Flash-Next | 2 | Off | 61.9 ± 1.4 | 62.3 (59.9–62.5) | 249 | 2.06 | [2027-01-01](#2027-01-01-b60-baselines) |
+| Qwen3.8-Flash-Next | 2 | MTP | 83.9 ± 4.3 | 85.7 (79.4–87.4) | 283 | 1.52 | [2027-01-01](#2027-01-01-b60-baselines) |
+| Qwen3.8-Flash-Next | 2 | DFlash 2 | 103.3 ± 2.4 | 103.8 (100.2–105.1) | 266 | 1.24 | [2027-01-01](#2027-01-01-b60-baselines) |
+| NemoChonk Nano | 1 | Off | 20.5 ± 1.4 | 20.4 (19.3–22.0) | 1,442 | 6.08 | <a id="2027-01-01-b60-baselines-nano"></a>[2027-01-01](#2027-01-01-b60-baselines) |
+| NemoChonk Nano | 1 | MTP | 16.5 ± 0.4 | 16.3 (16.2–16.9) | 1,609 | 7.50 | [2027-01-01](#2027-01-01-b60-baselines) |
+| NemoChonk Nano | 1 | DFlash 2 | 19.1 ± 0.8 | 19.3 (18.3–19.7) | 1,226 | 6.53 | [2027-01-01](#2027-01-01-b60-baselines) |
+| NemoChonk Nano | 2 | Off | 47.0 ± 1.7 | 47.5 (44.7–48.0) | 414 | 2.64 | [2027-01-01](#2027-01-01-b60-baselines) |
+| NemoChonk Nano | 2 | MTP | 65.5 ± 1.6 | 65.5 (64.0–67.5) | 489 | 1.90 | [2027-01-01](#2027-01-01-b60-baselines) |
+| NemoChonk Nano | 2 | DFlash 2 | 67.1 ± 4.4 | 66.9 (62.7–72.2) | 488 | 1.85 | [2027-01-01](#2027-01-01-b60-baselines) |
+
+Prompt and decode rates are the means of the engine's per-request rates. The drafter and
+[lookup](../DESIGN.md#lookup) columns give accepted tokens over verified tokens for model proposals
+and copies of earlier text. “Different” counts replies out of 100 whose text hash differs from the
+reply with drafting off for the same prompt, pass, model and card count.
+
+The [runs](#2027-01-01-b60-baselines) measure complete configurations. Models can split the same text into
+different numbers of tokens. The benchmark does not test answer quality.
+
+| Model | B60s | Drafting | Prompt (tokens/s) | Decode (tokens/s) | Drafter | Lookup | Output tokens | Different |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| <a id="2027-01-01-b60-baselines-engine"></a>Qwen4-35B-A3B | 1 | Off | 1,769 | 89.7 | — | — | 12,799 | — |
+| Qwen4-35B-A3B | 1 | MTP | 1,739 | 127.4 | 5,749/8,080 | 1,062/1,094 | 12,792 | 82 |
+| Qwen4-35B-A3B | 1 | DFlash 2 | 1,747 | 173.3 | 7,766/12,460 | 945/951 | 12,800 | 81 |
+| Qwen4-35B-A3B | 2 | Off | 2,676 | 116.3 | — | — | 12,800 | — |
+| Qwen4-35B-A3B | 2 | MTP | 2,651 | 177.5 | 5,935/8,340 | 690/695 | 12,800 | 0 |
+| Qwen4-35B-A3B | 2 | DFlash 2 | 2,655 | 241.1 | 7,965/13,157 | 665/665 | 12,800 | 0 |
+| Qwen3.8-Flash-Next | 1 | Off | 391 | 35.1 | — | — | 12,781 | — |
+| Qwen3.8-Flash-Next | 1 | MTP | 311 | 42.7 | 6,267/8,953 | 1,992/2,092 | 12,769 | 42 |
+| Qwen3.8-Flash-Next | 1 | DFlash 2 | 403 | 63.3 | 7,119/12,292 | 2,237/2,331 | 12,783 | 47 |
+| Qwen3.8-Flash-Next | 2 | Off | 1,083 | 69.9 | — | — | 12,781 | — |
+| Qwen3.8-Flash-Next | 2 | MTP | 967 | 108.3 | 6,199/8,922 | 2,251/2,404 | 12,780 | 46 |
+| Qwen3.8-Flash-Next | 2 | DFlash 2 | 1,017 | 144.6 | 7,210/12,468 | 2,230/2,330 | 12,779 | 46 |
+| NemoChonk Nano | 1 | Off | 186 | 26.7 | — | — | 12,429 | — |
+| NemoChonk Nano | 1 | MTP | 166 | 21.0 | 5,669/8,725 | 1,443/1,449 | 12,433 | 62 |
+| NemoChonk Nano | 1 | DFlash 2 | 218 | 23.5 | 5,752/8,110 | 1,731/1,744 | 12,445 | 70 |
+| NemoChonk Nano | 2 | Off | 638 | 55.7 | — | — | 12,435 | — |
+| NemoChonk Nano | 2 | MTP | 540 | 94.9 | 5,601/8,685 | 1,852/1,890 | 12,446 | 53 |
+| NemoChonk Nano | 2 | DFlash 2 | 552 | 102.5 | 5,953/9,344 | 1,768/1,813 | 12,441 | 51 |
+
+Mean seconds from send to last output, 25 requests per task in the [same runs](#2027-01-01-b60-baselines):
+
+| Model | B60s | Drafting | Writing | Math | Code | Summary |
 | --- | ---: | --- | ---: | ---: | ---: | ---: |
-| <a id="2026-12-27-b60-tasks"></a>Qwen4-35B-A3B | 1 | DFlash 2 | 1.31 | 0.80 | 0.83 | 1.26 |
-| Qwen4-35B-A3B | 2 | DFlash 2 | 0.95 | 0.55 | 0.55 | 0.92 |
-| Qwen3.8-Flash-Next | 1 | DFlash 2 | 2.94 | 2.21 | 2.39 | 3.73 |
-| Qwen3.8-Flash-Next | 2 | DFlash 2 | 1.50 | 0.99 | 0.89 | 1.83 |
-| NemoChonk Nano | 1 | Off | 4.75 | 5.01 | 5.58 | 6.03 |
-| NemoChonk Nano | 2 | MTP | 1.80 | 1.60 | 1.91 | 2.35 |
+| <a id="2027-01-01-b60-baselines-tasks"></a>Qwen4-35B-A3B | 1 | Off | 1.50 | 1.51 | 1.55 | 1.75 |
+| Qwen4-35B-A3B | 1 | MTP | 1.33 | 1.11 | 0.98 | 1.48 |
+| Qwen4-35B-A3B | 1 | DFlash 2 | 1.24 | 0.73 | 0.72 | 1.22 |
+| Qwen4-35B-A3B | 2 | Off | 1.15 | 1.15 | 1.17 | 1.33 |
+| Qwen4-35B-A3B | 2 | MTP | 0.95 | 0.75 | 0.72 | 1.03 |
+| Qwen4-35B-A3B | 2 | DFlash 2 | 0.87 | 0.51 | 0.52 | 0.86 |
+| Qwen3.8-Flash-Next | 1 | Off | 3.93 | 3.90 | 4.48 | 5.02 |
+| Qwen3.8-Flash-Next | 1 | MTP | 3.82 | 3.28 | 3.86 | 4.81 |
+| Qwen3.8-Flash-Next | 1 | DFlash 2 | 2.85 | 2.15 | 2.33 | 3.70 |
+| Qwen3.8-Flash-Next | 2 | Off | 1.95 | 1.93 | 2.03 | 2.35 |
+| Qwen3.8-Flash-Next | 2 | MTP | 1.73 | 1.26 | 1.16 | 1.95 |
+| Qwen3.8-Flash-Next | 2 | DFlash 2 | 1.44 | 0.90 | 0.84 | 1.77 |
+| NemoChonk Nano | 1 | Off | 4.84 | 5.44 | 6.14 | 7.90 |
+| NemoChonk Nano | 1 | MTP | 6.47 | 6.88 | 6.99 | 9.68 |
+| NemoChonk Nano | 1 | DFlash 2 | 5.52 | 6.29 | 6.09 | 8.21 |
+| NemoChonk Nano | 2 | Off | 2.16 | 2.57 | 2.66 | 3.18 |
+| NemoChonk Nano | 2 | MTP | 1.85 | 1.66 | 1.47 | 2.60 |
+| NemoChonk Nano | 2 | DFlash 2 | 1.91 | 1.46 | 1.39 | 2.66 |
 
 ### Flash-Next on one and two B60s
 
