@@ -780,6 +780,19 @@ accepted matches per pass. A match counts only if its token was emitted.
 The draft pass and both target widths need two timings each for a cost comparison. Charge a
 different target width at least its observed mean time, even if the miss adjustment predicts less.
 
+Each new timing gives earlier samples at that width 15/16 of their weight. A rise in the cost
+of long drafts can favor a shorter request. A rise shared by all request lengths need not.
+For verification, the fitted price of a width cannot exceed a wider one. A wider check last
+seen on other text can therefore hide a rise in the cost of checking the current proposal.
+
+Only when pricing the uncut check against a cut, `RoundTimes::cut_ms` allows for this difference.
+Once the sample weights sum to at least four, take the mean time after clipping spikes and
+subtracting the cost of each sample's misses. Subtract the weighted standard deviation of
+those times divided by the square root of the weight sum minus one, `σ / √(W − 1)`.
+If all earlier times are equal, this cancels the increase from one slow sample. Restore the
+expected miss cost. A price above the fit cannot exceed the observed mean at this width.
+The price of an alternative still includes its observed delays.
+
 The chance of matching through the first omitted pick must be at most 5%. The core does not cut
 the first four checks with known outcomes or every eighth such check. A matching omitted pick
 keeps verification at the proposed depth on the next eight attempts.

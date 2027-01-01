@@ -641,6 +641,85 @@ int main() {
     }
   }
   {
+    // The same two drafts reach the verifier from either request, and only the first matches.
+    const auto odds = placed(1, {1, 0}).front();
+    RoundTimes target, block;
+    engine::SingleDrafts s;
+    auto short_requests = [&](double full_ms, double short_ms) {
+      uint32_t shorter = 0;
+      for (int i = 0; i < 128; ++i) {
+        const uint32_t d = s.request(odds, target, block);
+        EXPECT(d == 3 || d == 7, "unexpected request depth %u", d);
+        shorter += d == 3;
+        block.add_solo(d + 1, d == 7 ? full_ms : short_ms, 0);
+        target.add_solo(3, 10, 0);
+        s.add(2, 1, 2, -1, d, block.ms(d + 1));
+      }
+      return shorter;
+    };
+    EXPECT(short_requests(1, .9) < 32, "shortened a cheap full request");
+    EXPECT(short_requests(4, .9) > 96, "did not shorten after full requests became expensive");
+    EXPECT(short_requests(4, 5) < 32, "kept shortening after short requests became expensive");
+  }
+  {
+    // Four drafts keep the first likely picks. The discarded tail never matches.
+    const double proposal[] = {1, .2, .6, .6, 0, 0, 0};
+    constexpr double block_ms = 2;
+    RoundTimes target;
+    engine::SingleDrafts s;
+    auto prefix_checks = [&](double wide_ms, double prefix_ms) {
+      uint32_t cuts = 0;
+      for (int i = 0; i < 128; ++i) {
+        const uint32_t k = s.choose(proposal, target, block_ms);
+        EXPECT(k == 4 || k == 7, "unexpected verification depth %u", k);
+        cuts += k == 4;
+        const bool cheaper = target.add_solo(k + 1, k > 4 ? wide_ms : prefix_ms, 0);
+        s.add(k, 1, 2, -1, 7, block_ms, cheaper);
+      }
+      return cuts;
+    };
+    EXPECT(prefix_checks(3, 3) < 32, "cut a cheap wide check");
+    EXPECT(prefix_checks(8, 3) > 96, "did not cut after wide checks became expensive");
+    EXPECT(prefix_checks(8, 10) < 32, "kept cutting after prefix checks became expensive");
+  }
+  for (bool wider : {false, true}) {
+    // A wider proposal last seen on different text must not hide a rise at the current width.
+    const double proposal[] = {.95, .02};
+    RoundTimes target;
+    engine::SingleDrafts s;
+    for (int i = 0; i < 64; ++i) {
+      for (uint32_t rows = 2; rows <= (wider ? 4u : 3u); ++rows) target.add_solo(rows, 10, 0);
+      s.add(2, 1);
+    }
+    auto cuts = [&](double price) {
+      uint32_t shorter = 0;
+      for (int i = 0; i < 64; ++i) {
+        const uint32_t k = s.choose(proposal, target, 2);
+        shorter += k == 1;
+        const bool cheaper = target.add_solo(k + 1, k == 2 ? price : 10, 0);
+        s.add(k, 1, 2, k == 1 ? 0 : -1, 7, 2, cheaper);
+      }
+      return shorter;
+    };
+    for (double spike : {18., 200.}) {
+      target.add_solo(3, spike, 0);
+      EXPECT(cuts(10) <= 2, "a single delay bought repeated cuts");
+    }
+    EXPECT(cuts(30) > 40, "an old wider price hid the cost of the current check");
+    EXPECT(cuts(10) < 24, "kept cutting after the current price recovered");
+  }
+  {
+    RoundTimes target;
+    for (int i = 0; i < 64; ++i) {
+      const uint32_t misses = (i % 2) * 4;
+      target.add_solo(3, 10 + misses, misses);
+      target.add_solo(4, 10, 0);
+    }
+    EXPECT(target.miss_ms() > .99 && std::abs(target.cut_ms(3) - target.ms(3)) < 1e-5,
+           "charged the current width twice for its misses: miss %g, cut %g vs fit %g",
+           target.miss_ms(), target.cut_ms(3), target.ms(3));
+  }
+  {
     // A fitted cost per miss can make a narrower window look cheaper even when its own runs cost more.
     RoundTimes slow, fast;
     engine::SingleDrafts s;

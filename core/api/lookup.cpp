@@ -134,6 +134,20 @@ bool RoundTimes::add_solo(uint32_t rows, double ms, uint32_t misses) {
   return timed(rows) && w_[rows].cheaper;
 }
 
+double RoundTimes::cut_ms(uint32_t rows) const {
+  const double fitted = ms(rows);
+  if (!timed(rows)) return fitted;
+  const Sums &s = w_[rows];
+  if (s.n < 4) return fitted;
+  const double mean = (s.t - miss_ms_ * s.m) / s.n;
+  // With otherwise equal samples this discount cancels the rise from one slow observation of unit weight.
+  const double second = (s.tt - 2 * miss_ms_ * s.mt + miss_ms_ * miss_ms_ * s.mm) / s.n;
+  const double margin = std::sqrt(std::max(0., second - mean * mean) / (s.n - 1));
+  const double current = std::max(1e-3, mean - margin) + miss_ms_ * misses_row() * rows;
+  // A rise above the fitted price must also show up in the actual time at this width.
+  return std::min(current, std::max(fitted, observed_ms(rows)));
+}
+
 void RoundTimes::refresh() {
   double num = 0, den = 0, tt = 0, dof = -1;
   seen_ = 0;
@@ -572,7 +586,7 @@ uint32_t SingleDrafts::choose(std::span<const double> proposal, const RoundTimes
   // at the recent delivery rate, with a margin on the whole next round.
   uint32_t take = n;
   bool retry[2] = {};
-  const double full = window.ms(n + 1);
+  const double full = window.cut_ms(n + 1);
   double best = 0;
   bool priced = false;
   auto consider = [&](uint32_t k, double loss) {

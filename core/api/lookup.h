@@ -87,6 +87,8 @@ class RoundTimes {
   double misses_row() const { return misses_row_ < 0 ? 0 : misses_row_; }
   // A window of rows' time with the misses a row of the rounds lately; 0 while no width has been seen.
   double ms(uint32_t rows) const { return seen_ ? net(rows) + miss_ms_ * misses_row() * rows : 0; }
+  // Price the uncut solo check against a shorter prefix, allowing for stale wider timings and isolated spikes.
+  double cut_ms(uint32_t rows) const;
   // A width is timed after two observations. A probe can finish a width with just one.
   uint32_t seen() const { return seen_; }
   bool timed(uint32_t rows) const { return rows > 0 && rows < kWidths && w_[rows].rounds >= 2; }
