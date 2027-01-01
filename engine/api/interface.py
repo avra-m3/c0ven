@@ -171,7 +171,9 @@ class OpenConfig:
     deterministic: bool = False
     """ADR-0016's switches: no PCIe share of the misses, no adaptive swaps, no prefetching."""
     fixed_work: bool = False
-    """Use fixed costs and swap intervals, disable adaptive DFlash depth and report the plan hash for one request."""
+    """Use fixed costs and swap intervals and report the plan hash for one request.
+    Disable early lookup and adaptive DFlash verification.
+    """
     draft_dir: str = ""
     """The drafter, a directory or a file as the model's setup finds it (models/<arch>/setup.py); empty: no
     drafting."""
@@ -211,8 +213,8 @@ class OpenConfig:
     routing_profile: bytes = b""
     """Model-specific placement data consumed at native open. Empty lets the core choose its profile."""
     draft_max: int = 0
-    """Draft layer's proposal limit per slot per round, 1-7. Zero uses the default (MTP: 3, DFlash 2: up to 7).
-    For DFlash 2 a nonzero limit disables early lookup and adaptive drafting and verification for a lone writer.
+    """Draft layer's proposal limit per slot per round, 1-7. Zero uses the default (MTP: 3, DFlash 2: 7 for one writer).
+    For DFlash 2 a nonzero limit disables early lookup and adaptive verification for a lone writer.
     Ordinary lookup may still offer up to 7 drafts (ADR-0041). Shared rounds then pool timings across writer counts,
     price CPU expert misses per row and can skip drafting without two plain-step timings or a predicted 2% speed gain.
     Values outside 0 to 7 raise EngineError at native open."""
@@ -537,8 +539,8 @@ class EngineStats:
     layer_stop_max: int = 0
     """Layer runs that reached `draft_max`, including by verifying a below-floor pick at that limit.
     `layer_stop_share` counts runs limited by their share of rows. `layer_stop_p` counts probability stops.
-    `layer_stop_choice` counts runs that reached a shorter request or verification limit chosen by the core,
-    or verified a below-floor pick before `draft_max`. Plain steps are not layer runs."""
+    `layer_stop_choice` counts runs cut below the slot's share, shortened by the solo verifier or with a
+    below-floor pick verified before `draft_max`. Plain steps are not layer runs."""
     layer_stop_share: int = 0
     layer_stop_p: int = 0
     layer_stop_choice: int = 0

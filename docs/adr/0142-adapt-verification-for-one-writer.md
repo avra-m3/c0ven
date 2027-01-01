@@ -1,16 +1,17 @@
-# ADR-0142: price the draft request and its verification separately
+# ADR-0142: adapt verification for one writer
 
 **Status:** draft, 2027-01-01. Extends [ADR-0050](0050-dflash-2-drafts.md) item 3 for a lone writer.
 Supersedes [ADR-0075](0075-counters-for-the-draft-pass-draft-depth-and-checkpoint-evictions.md)
 item 1 in part for lone-writer stop reasons.
-**Revisit when:** a drafter guarantees the same prefix at every requested length, or the target can
-verify a tail without checking its prefix again.
+**Revisit when:** the target can verify a tail without checking its prefix again, or a shorter
+draft request saves enough time to offset changes in matches.
 
 ## Context
 
 [DFlash 2](0131-dflash-window.md) computes a block in one pass. Its mask rows can attend to each
 other. [Requesting fewer predictions](../measurements/MEASUREMENTS.md#2027-01-01-dflash-request-prefix)
-can change the first one. Checking fewer predictions after the block is made leaves the prefix unchanged.
+can change even the first pick. Checking fewer predictions after the block is made leaves its
+prefix unchanged.
 
 The target verifies one more row than the number of drafts. Only the matches up to the first
 mismatch save work. A plain step also yields one token. The relative costs depend on the
@@ -18,9 +19,9 @@ placement, the routed experts missing from the cards and the text.
 
 ## Decision
 
-1. Before requesting a block, compare expected output per unit of time. Measure real shorter
-   requests and keep full requests as a control. Do not assume a shorter request keeps the
-   full block's matches.
+1. With default depth and one writer, ask DFlash 2 for seven predictions unless early lookup
+   can supply the drafts. Skip the block only when matching passages agree on seven tokens
+   and lookup beats every possible length of the DFlash proposal.
 2. When the proposal survives lookup, count its cost as spent. Compare the time saved by
    checking a shorter prefix with the time needed to replace the lost output. A plain step
    requires a measured price of its own.

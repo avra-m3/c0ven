@@ -111,7 +111,7 @@ struct Slot {
   engine::SingleDrafts single;
   std::array<double, kDepths> confidence{}, match{};  // sampler probabilities and estimated matches
   bool single_block = false;    // the held proposal came from a lone decode pass
-  double block_ms = 0;          // price at proposal time, zero until the requested width is timed
+  double block_ms = 0;          // full block and preceding confirmation, zero until timed
   int32_t stopped = kNoToken;   // the first pick below the default stop, outside drafts
   uint32_t asked = 0;           // the drafts asked of the draft layer for drafts, which may hold fewer
   uint64_t choice = 0;          // the trial's choice that shared out drafts (TrialPick); 0 for drafts made otherwise
@@ -220,7 +220,7 @@ struct engine_ctx {
   engine::RoundTimes single_windows;  // lone verification, by rows actually checked and expert misses
   // The draft pass includes confirmation. A plain step has no pending window commit.
   bool after_round = false;
-  engine::RoundTimes single_blocks[2];  // by rows requested including the anchor, after a step or a round
+  engine::RoundTimes single_blocks[2];  // full block after a plain step or after a round
   // Equal row counts can cost different amounts when split between different numbers of writers.
   // The providers without adaptive depth share the original timing history at index zero.
   struct SharedTimes {
@@ -468,8 +468,6 @@ struct engine_ctx {
 
   void request_draft(DraftSequence seq, uint32_t most, std::vector<int32_t> hist) {
     Slot &sl = slots[seq.slot];
-    engine::DraftRequest request{seq, sl.fed, sl.next, most};
-    const bool solo = adaptive_depth && single_block(request) && !penalised(sl.settings) && alone();
     if (adaptive_depth && most == STEP_MAX_RUN - 1 && writers <= 1 &&
         !penalised(sl.settings) && sl.settings.max_tokens - sl.generated > most &&
         sl.fed + most < std::min(info.max_ctx, mapped_cells(seq.slot)) && writing_slots() == 1 && !reading()) {
@@ -479,13 +477,12 @@ struct engine_ctx {
         sl.lookup_round = true;
         return;  // advance_drafts still sends the confirmed rows, without a proposal request.
       }
-      if (solo) request.max_tokens = sl.single.request(sl.odds, single_windows, single_blocks[after_round]);
     }
-    requests.push_back(request);
+    requests.push_back({seq, sl.fed, sl.next, most});
     if (audit_picks && writers == 1)
       std::fprintf(stderr, "DEPTH %u %u %u\n", seq.slot, sl.generated, requests.back().max_tokens);
     sampling.push_back({sl.settings, std::move(hist)});
-    if (solo) {
+    if (adaptive_depth && single_block(requests.back()) && !penalised(sl.settings) && alone()) {
       sampling.back().agreement = sl.single.agreement();
       sampling.back().keep_stop = adaptive_stop;
     }
@@ -571,7 +568,7 @@ struct engine_ctx {
     }
     if (!adaptive_depth || !single_fits(s, fed_before)) return;
     const bool cheaper = single_windows.add_solo(1 + verified, ns * 1e-6, misses);
-    sl.single.add(verified, accepted, emitted, omitted_match, sl.asked, sl.block_ms, cheaper);
+    sl.single.add(verified, accepted, emitted, omitted_match, sl.block_ms, cheaper);
     // With no extra row the last emitted token is the bonus, including on a plain step.
     const size_t n = sl.drafts.size();
     if (n && emitted && (verified || omitted_match >= 0))

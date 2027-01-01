@@ -220,17 +220,15 @@ SharedChoice choose_shared_drafts(const std::vector<DraftOdds> &slots, uint32_t 
                                   const std::function<bool(const std::vector<uint32_t> &)> &fits = nullptr,
                                   bool guard_skip = false);
 
-// The two decisions of a lone DFlash writer. Outcomes belong to the slot, timings to its placement.
+// A lone DFlash writer requests the full block. Choose how much of it to verify.
 class SingleDrafts {
  public:
   // When the bonus reveals the first omitted pick, omitted is its match (0 or 1), else -1.
   // block_ms is the estimated cost of this proposal and its preceding confirmation, if timed.
   // cheaper is the result of add_solo for the target, not the proposal.
   void add(uint32_t verified, uint32_t accepted, uint32_t emitted = ~0u, int omitted = -1,
-           uint32_t asked = STEP_MAX_RUN - 1, double block_ms = 0, bool cheaper = false);
+           double block_ms = 0, bool cheaper = false);
   double agreement() const;
-  // Before drafting: price extra predictions against the cost of a round on the recent text.
-  uint32_t request(const DraftOdds &odds, const RoundTimes &window, const RoundTimes &blocks);
   // The first pick at or above the floor, including when only the plain step checked it.
   void first(bool match);
   // The bonus or an extra row reveals the first pick below the default threshold, if reached.
@@ -248,16 +246,11 @@ class SingleDrafts {
     uint32_t verified = 0, accepted = 0;
     bool recover = false;
     double block_ms = 0;
-    bool shorter = false;
   };
   Outcome recent_[kSharedCheck];
   Pass passes_[kSharedCheck];  // empty proposals cost a step but supply no agreement sample
   uint32_t attempts_ = 0;
   uint32_t checks_ = 0;
-  // Full requests can stay good even when shorter ones change the first prediction.
-  double short_hits_ = 0, short_samples_ = 0;
-  double short_widths_[STEP_MAX_RUN] = {};  // decayed counts by drafts actually verified
-  uint32_t last_short_ = 0;
   uint32_t first_misses_ = 0;
   double error_ = 0, reached_ = 0;  // sum of actual minus estimated matches at the implicit floor
   uint32_t since_hit_ = kSharedCheck;  // attempts, including ones that never reached the stop
@@ -270,12 +263,7 @@ class SingleDrafts {
   } prices_[STEP_MAX_RUN];
   uint32_t price_trial_ = STEP_MAX_RUN;
   bool recheck(uint32_t drafts);
-  static constexpr uint32_t kProbePeriod = 4 * kSharedCheck;
-  // Charge a probe when chosen, even if a join or a lookup later displaces the proposal.
-  struct Probes {
-    uint32_t count = 0, next = 0;
-    bool try_at(uint32_t i);
-  } requests_, prefixes_;
+  uint32_t probes_ = 0, next_probe_ = 0;
   uint32_t probe(uint32_t n, const double *prefix, const RoundTimes &window, double block_ms, bool priced);
 };
 

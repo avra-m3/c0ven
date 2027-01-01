@@ -514,154 +514,6 @@ int main() {
     EXPECT(engine::SingleDrafts{}.choose(weak, w, 4) == 7, "learned from another request");
   }
   {
-    // Before the pass, a cheap full block buys insurance against a change in the text.
-    RoundTimes window, blocks, cheap;
-    DraftOdds hard, easy;
-    for (int i = 0; i < 100; ++i) {
-      hard.layer_round(0, 1, 7, 1);
-      easy.layer_round(7, 7, 7, 7);
-    }
-    for (int i = 0; i < 2; ++i) {
-      window.add(2, 10, 0);
-      blocks.add(8, 6, 0);
-      cheap.add(8, 2.1, 0);
-      cheap.add(4, 2, 0);
-    }
-    engine::SingleDrafts s;
-    for (uint32_t i = 0; i < engine::kSharedCheck; ++i) {
-      EXPECT(s.request(hard, window, blocks) == 7, "short request before calibration");
-      s.add(1, 0);
-    }
-    EXPECT(s.request(hard, window, cheap) == 7, "bought too little insurance for a cheap block");
-    EXPECT(s.request(easy, window, blocks) == 7, "ignored a likely tail");
-    RoundTimes marginal;
-    for (int i = 0; i < 2; ++i) marginal.add(8, 1.5, 0);
-    auto cautious = s;
-    EXPECT(cautious.request(hard, window, marginal) == 7, "the optimistic saving did not cover a probe");
-    for (int i = 0; i < 2; ++i) marginal.add(4, .75, 0);
-    EXPECT(cautious.request(hard, window, marginal) == 3, "charged the probe reserve on a measured choice");
-    auto safe = s;
-    EXPECT(safe.request(placed(1, {1, 1, .5, .5, 0}).front(), window, blocks) == 4,
-           "a likely fourth draft ruled out a safe trial of four");
-    EXPECT(s.request(hard, window, blocks) == 3, "no trial of a smaller block");
-    EXPECT(s.request(hard, window, blocks) == 7, "retried an unobserved request");
-    blocks.add(4, 1, 0);
-    s.add(1, 0);
-    EXPECT(s.request(hard, window, blocks) == 3, "did not finish measuring");
-    s.add(1, 0);
-    EXPECT(s.request(hard, window, blocks) == 7, "used a single timing after two attempts");
-    blocks.add(4, 1, 0);
-    EXPECT(s.request(hard, window, blocks) == 3, "ignored a measured saving");
-    auto saturated = s;
-    saturated.add(3, 3, 4, -1, 3);
-    EXPECT(saturated.request(hard, window, blocks) == 7, "short block hid a longer run of matches");
-    for (int i = 0; i < 5; ++i) s.add(0, 0);
-    EXPECT(s.request(hard, window, blocks) == 7, "missed the periodic full request");
-    s.add(0, 0);
-    EXPECT(s.request(hard, window, blocks) == 3, "empty proposals stopped adaptation");
-  }
-  {
-    // Two matches leave room to try four drafts, but never three. No other request has priced three.
-    const auto odds = placed(1, {1, 1, 0}).front();
-    RoundTimes target, block;
-    engine::SingleDrafts s;
-    for (uint32_t i = 0; i < engine::kSharedCheck; ++i) {
-      target.add(4, 10, 0);
-      block.add(8, 8, 0);
-      s.add(3, 2);
-    }
-    auto stale = s;
-    auto priced = block;
-    for (int i = 0; i < 2; ++i) priced.add(4, 8, 0);
-    EXPECT(stale.request(odds, target, priced) == 7, "ignored the recent price of three drafts");
-    for (uint32_t i = 0; i < engine::kSharedCheck * engine::kSharedCheck; ++i) stale.add(3, 2);
-    EXPECT(stale.request(odds, target, priced) == 4, "a stale price for three drafts ruled out four forever");
-
-    for (int i = 0; i < 2; ++i) {
-      EXPECT(s.request(odds, target, block) == 4, "could not probe four drafts without a price for three");
-      block.add(5, 5, 0);
-      s.add(3, 2, 3, -1, 4);
-    }
-    EXPECT(s.request(odds, target, block) == 4, "ignored a measured saving at four drafts");
-  }
-  {
-    // Both blocks match once. The shorter one can still cost more if it sends extra rows to the verifier.
-    const auto odds = placed(1, {1, 0}).front();
-    RoundTimes target, block;
-    for (int i = 0; i < 2; ++i) {
-      target.add(2, 10, 0);
-      target.add(4, 16, 0);
-      block.add(8, 5, 0);
-      block.add(4, 3, 0);
-    }
-    engine::SingleDrafts s;
-    for (uint32_t i = 0; i < engine::kSharedCheck; ++i) s.add(1, 1, 2, -1, 7, 5);
-    EXPECT(s.request(odds, target, block) == 3, "missed a cheaper draft with the same yield");
-    for (int i = 0; i < 4; ++i) s.add(3, 1, 2, -1, 3, 3);
-    EXPECT(s.request(odds, target, block) == 7, "extra verification cost more than the shorter draft saved");
-  }
-  {
-    // Only the first pick is ever made. A short request need not keep even that prediction.
-    DraftOdds odds;
-    odds.place_checked[0] = odds.place_tried[1] = 1;
-    odds.place_accepted[0] = 0.5;
-    RoundTimes target, block, flat;
-    for (int i = 0; i < 2; ++i) {
-      target.add(2, 10, 0);
-      block.add(8, 5, 0);
-      block.add(4, 4.5, 0);
-      flat.add(8, 0.3, 0);
-    }
-    engine::SingleDrafts s;
-    for (uint32_t i = 0; i < engine::kSharedCheck; ++i) s.add(1, i % 2);
-    EXPECT(s.request(odds, target, flat) == 7, "probed a saving too small even at half cost");
-    EXPECT(s.request(odds, target, block) == 3, "ignored a cheaper pass with the same expected yield");
-    s.add(1, 0, 1, -1, 3);
-    EXPECT(s.request(odds, target, block) == 7, "credited a shortened block for the full block's yield");
-    for (uint32_t i = 1; i < engine::kSharedCheck * engine::kSharedCheck; ++i) {
-      EXPECT(s.request(odds, target, block) == 7, "a full request erased evidence against a shorter block");
-      s.add(1, i % 2);
-    }
-    EXPECT(s.request(odds, target, block) == 3, "a stale loss kept the full width forever");
-  }
-  {
-    // A shift where only the full block matches must be visible despite repeated short misses.
-    DraftOdds odds;
-    RoundTimes target, block;
-    engine::SingleDrafts s;
-    for (int i = 0; i < 256; ++i) {
-      const uint32_t d = s.request(odds, target, block);
-      const uint32_t hit = i >= 128 && d == 7;
-      block.add(1 + d, d == 7 ? 5 : 2.5, 0);
-      target.add(2, 10, 0);
-      odds.layer_round(hit, 1, d, 1);
-      s.add(1, hit, hit + 1, -1, d);
-      if (i == 125) EXPECT(d == 3, "ignored the cheap short request");
-      if (i >= 144 && i < 180) EXPECT(d == 7, "a short miss devalued the full request");
-    }
-  }
-  {
-    // The same two drafts reach the verifier from either request, and only the first matches.
-    const auto odds = placed(1, {1, 0}).front();
-    RoundTimes target, block;
-    engine::SingleDrafts s;
-    auto short_requests = [&](double full_ms, double short_ms) {
-      uint32_t shorter = 0;
-      for (int i = 0; i < 128; ++i) {
-        const uint32_t d = s.request(odds, target, block);
-        EXPECT(d == 3 || d == 7, "unexpected request depth %u", d);
-        shorter += d == 3;
-        block.add_solo(d + 1, d == 7 ? full_ms : short_ms, 0);
-        target.add_solo(3, 10, 0);
-        s.add(2, 1, 2, -1, d, block.ms(d + 1));
-      }
-      return shorter;
-    };
-    EXPECT(short_requests(1, .9) < 32, "shortened a cheap full request");
-    EXPECT(short_requests(4, .9) > 96, "did not shorten after full requests became expensive");
-    EXPECT(short_requests(4, 5) < 32, "kept shortening after short requests became expensive");
-  }
-  {
     // Four drafts keep the first likely picks. The discarded tail never matches.
     const double proposal[] = {1, .2, .6, .6, 0, 0, 0};
     constexpr double block_ms = 2;
@@ -674,7 +526,7 @@ int main() {
         EXPECT(k == 4 || k == 7, "unexpected verification depth %u", k);
         cuts += k == 4;
         const bool cheaper = target.add_solo(k + 1, k > 4 ? wide_ms : prefix_ms, 0);
-        s.add(k, 1, 2, -1, 7, block_ms, cheaper);
+        s.add(k, 1, 2, -1, block_ms, cheaper);
       }
       return cuts;
     };
@@ -697,7 +549,7 @@ int main() {
         const uint32_t k = s.choose(proposal, target, 2);
         shorter += k == 1;
         const bool cheaper = target.add_solo(k + 1, k == 2 ? price : 10, 0);
-        s.add(k, 1, 2, k == 1 ? 0 : -1, 7, 2, cheaper);
+        s.add(k, 1, 2, k == 1 ? 0 : -1, 2, cheaper);
       }
       return shorter;
     };
@@ -777,7 +629,7 @@ int main() {
       RoundTimes w;
       auto observe = [&](uint32_t k, double ms) {
         const bool cheaper = w.add_solo(k + 1, ms, 0);
-        s.add(k, keep, keep + 1, k == keep ? 0 : -1, STEP_MAX_RUN - 1, 2, cheaper);
+        s.add(k, keep, keep + 1, k == keep ? 0 : -1, 2, cheaper);
         s.first(keep != 0);
       };
       for (uint32_t i = 0; i < engine::kSharedCheck; ++i) {
@@ -843,7 +695,7 @@ int main() {
     constexpr uint32_t refresh = engine::kSharedCheck * engine::kSharedCheck;
     auto observe = [&](engine::SingleDrafts &s, RoundTimes &w, uint32_t depth, double ms) {
       const bool cheaper = w.add_solo(depth + 1, ms, 0);
-      s.add(depth, depth, depth + 1, -1, STEP_MAX_RUN - 1, block, cheaper);
+      s.add(depth, depth, depth + 1, -1, block, cheaper);
       s.boundary(chance, true);
       return cheaper;
     };

@@ -433,7 +433,7 @@ SharedChoice choose_shared_drafts(const std::vector<DraftOdds> &slots, uint32_t 
   return c;
 }
 
-void SingleDrafts::add(uint32_t verified, uint32_t accepted, uint32_t emitted, int omitted, uint32_t asked,
+void SingleDrafts::add(uint32_t verified, uint32_t accepted, uint32_t emitted, int omitted,
                        double block_ms, bool cheaper) {
   if (verified < STEP_MAX_RUN) prices_[verified] = {.confirm = cheaper && price_trial_ == verified};
   price_trial_ = STEP_MAX_RUN;
@@ -441,17 +441,8 @@ void SingleDrafts::add(uint32_t verified, uint32_t accepted, uint32_t emitted, i
   uint32_t checked = std::min({verified, accepted + 1, emitted});
   uint32_t matched = std::min(accepted, checked);
   const bool bonus = omitted >= 0 && accepted == verified && emitted > verified;
-  const bool exhausted = asked && asked < STEP_MAX_RUN - 1 && matched == asked;
-  const bool recover = exhausted || (bonus && omitted == 1);
-  const bool shorter = asked && asked < STEP_MAX_RUN - 1;
-  passes_[attempts_++ % kSharedCheck] = {verified, matched, recover, block_ms, shorter};
+  passes_[attempts_++ % kSharedCheck] = {verified, matched, bonus && omitted == 1, block_ms};
   since_hit_ = std::min(kSharedCheck, since_hit_ + 1);
-  if (shorter && !recover) {
-    short_hits_ = 0.9 * short_hits_ + matched;
-    short_samples_ = 0.9 * short_samples_ + 1;
-    for (double &count : short_widths_) count *= 0.9;
-    short_widths_[verified]++;
-  }
   if (bonus) checked++, matched += omitted == 1;
   if (checked) recent_[checks_++ % kSharedCheck] = {checked, matched};
 }
@@ -464,68 +455,6 @@ double SingleDrafts::agreement() const {
     checked += r.checked;
   }
   return matched / checked;
-}
-
-bool SingleDrafts::Probes::try_at(uint32_t i) {
-  if (i < next) return false;
-  next = i + (++count % 2 ? 1 : kProbePeriod - 1);
-  return true;
-}
-
-uint32_t SingleDrafts::request(const DraftOdds &odds, const RoundTimes &window, const RoundTimes &blocks) {
-  constexpr uint32_t full = STEP_MAX_RUN - 1;
-  if (attempts_ < kSharedCheck || (attempts_ + 1) % kSharedCheck == 0 || !blocks.timed(full + 1) || !window.seen())
-    return full;
-
-  // Leave room beyond recent matches. A short block that matched to its limit is censored.
-  constexpr uint32_t half = STEP_MAX_RUN / 2 - 1;
-  uint32_t floor = half;
-  double target = 0, full_hits = 0, full_samples = 0;
-  for (const auto &p : passes_) {
-    if (p.recover) return full;
-    floor = std::max(floor, p.accepted + 2);
-    if (!p.shorter) {
-      target += window.ms(p.verified + 1);
-      full_hits += p.accepted;
-      full_samples++;
-    }
-  }
-  if (floor >= full || !full_samples) return full;
-  target /= full_samples;
-
-  // Fewer masks may change even the first prediction. A shorter block can leave more
-  // drafts to verify. Charge that cost, but let the verifier claim any saving from a cut.
-  double short_target = 0;
-  for (uint32_t k = 0; k <= full; k++) short_target += short_widths_[k] * window.guarded_ms(k + 1);
-  if (short_samples_ > 0) short_target /= short_samples_;
-  short_target = std::max(target, short_target);
-  uint32_t ask = full, probe = full;
-  double expected = odds.place_expected(full);
-  const double full_estimate = std::max(expected, full_hits / full_samples);
-  const double baseline = (1 + full_estimate) / (target + blocks.ms(full + 1));
-  double best = 1.02 * baseline;
-  for (uint32_t d = full - 1; d >= floor; d--) {
-    const double prefix = odds.place_expected(d);
-    if (expected - prefix > kTailRisk) break;
-    expected = prefix;
-    probe = d;
-    // Start the shorter requests at the prefix estimate. Only their own results can lower it.
-    const double tokens = 1 + std::min(expected, (short_hits_ + expected) / (short_samples_ + 1));
-    if (blocks.timed(d + 1)) {
-      const double rate = tokens / (short_target + blocks.observed_ms(d + 1));
-      if (rate > best) best = rate, ask = d;
-    }
-  }
-  // The row-proportional price is optimistic. Reserve one lost match per trial in a pair
-  // before taking a chance on the shortest safe block. Measured choices need no such reserve.
-  const bool stale = attempts_ - last_short_ >= kRefresh;
-  if (ask == full && probe < full && (!blocks.timed(probe + 1) || stale)) {
-    double cost = blocks.ms(full + 1) * (probe + 1) / (full + 1);
-    if (!stale && probe > half) cost = std::max(cost, blocks.observed_ms(half + 1));
-    if (1 + expected > best * (target + cost) + 2.0 / kProbePeriod && requests_.try_at(attempts_)) ask = probe;
-  }
-  if (ask < full) last_short_ = attempts_;
-  return ask;
 }
 
 void SingleDrafts::first(bool match) {
@@ -620,6 +549,7 @@ uint32_t SingleDrafts::choose(std::span<const double> proposal, const RoundTimes
 
 uint32_t SingleDrafts::probe(uint32_t n, const double *prefix, const RoundTimes &window, double block_ms,
                              bool priced) {
+  if (checks_ < next_probe_) return n;
   uint32_t take = n;
   for (uint32_t k = 2; k < n; k++) {
     // A narrower width on a flat fitted curve rules out a saving even before this prefix is timed.
@@ -634,7 +564,9 @@ uint32_t SingleDrafts::probe(uint32_t n, const double *prefix, const RoundTimes 
       break;
     }
   }
-  return take < n && prefixes_.try_at(checks_) ? take : n;
+  // Charge the attempt even when a later change of writers discards the timing.
+  if (take < n) next_probe_ = checks_ + (++probes_ % 2 ? 1 : 4 * kSharedCheck - 1);
+  return take;
 }
 
 std::vector<uint32_t> window_drafts(const std::vector<uint32_t> &made, uint32_t rows, uint32_t first) {

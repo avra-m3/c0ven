@@ -47,6 +47,7 @@ struct RoundModel : test::FakeModel, shared::MtpPasses, shared::DflashPasses {
   }
   bool fixed_drafts = false, lookup_prompt = false, any_window_target = false;
   uint32_t confidence_depth = 0, stop_after = 0;
+  int32_t window_pick = 12;
   bool timed = false, slow_windows = false;
   Drafter *drafter() override { return provider.get(); }
   std::vector<std::vector<int32_t>> guesses;
@@ -71,7 +72,7 @@ struct RoundModel : test::FakeModel, shared::MtpPasses, shared::DflashPasses {
     if (window) {
       if (confidence_depth) advance_clock_ms(n == 8 ? 30 : 5 + 2 * n);
       else advance_clock_ms(5 + n);
-      if (any_window_target) return std::vector<Logits>(n, {{12, 1}});
+      if (any_window_target) return std::vector<Logits>(n, {{window_pick, 1}});
       EXPECT(n == target.size(), "window has %u rows, expected %zu", n, target.size());
       return target;
     }
@@ -262,8 +263,8 @@ void single_depth(uint32_t limit, uint32_t length = 56, uint32_t flags = 0) {
   engine_close(e);
 }
 
-// With no probability stops, verify a prefix first. A cheaper block can then replace the full request.
-void cold_start() {
+// A verifier cut does not change the next DFlash request.
+void fixed_request_adaptive_verification() {
   engine_ctx *e = open(1, 0);
   model->full_surcharge = 20;
   model->proposal.assign(7, {{10, 1}, {11, 1}});
@@ -275,14 +276,19 @@ void cold_start() {
   settings.max_tokens = 48;
   EXPECT(engine_admit(e, 0, &settings, &prompt, 1) == ENGINE_OK, "admit");
   run_plan(e, {0}, 16);
-  for (uint32_t i = 0; i < 8; i++) run_plan(e, {0});
-  EXPECT(model->requested == std::vector<uint32_t>(9, 7) && stats(e).layer_stop_choice >= 3,
-         "shortened the request before timing shorter verification");
-  for (uint32_t i = 0; i < 4; i++) run_plan(e, {0});
-  const auto st = stats(e);
-  EXPECT(std::count(model->requested.begin(), model->requested.end(), 3u) >= 3, "did not reuse the short block");
-  EXPECT(st.layer_stop_p == 0 && st.layer_stop_choice >= 4, "cold start never adapted: choice=%llu p=%llu",
-         (unsigned long long)st.layer_stop_choice, (unsigned long long)st.layer_stop_p);
+  uint32_t trimmed = 0, full = 0;
+  constexpr uint32_t rounds = 40;
+  for (uint32_t i = 0; i < rounds; i++) {
+    model->window_pick = (int32_t)i + 12;  // Distinct picks keep prompt lookup out of this test.
+    EXPECT((run_plan(e, {0}) == std::vector<Row>{{0, i + 2, model->window_pick}}), "wrong target pick at round %u", i);
+    if (i >= rounds / 2) {
+      trimmed += model->inputs.size() > 1 && model->inputs.size() < STEP_MAX_RUN;
+      full += model->inputs.size() == STEP_MAX_RUN;
+    }
+  }
+  EXPECT(model->requested == std::vector<uint32_t>(rounds + 1, 7), "DFlash did not always request seven drafts");
+  EXPECT(trimmed > rounds / 4 && full > 0, "expected prefix and full checks, got %u and %u", trimmed, full);
+  EXPECT(stats(e).layer_stop_p == 0, "provider stopped at the probability floor");
   engine_close(e);
 }
 
@@ -409,11 +415,11 @@ void join_and_leave(uint32_t limit) {
   engine_close(e);
 }
 
-// A short block survives a slot admission, but must not train the lone policy beside that slot.
+// A proposal that stops at the probability floor is still usable when another slot joins.
 void short_proposal_join(bool join) {
   engine_ctx *e = open(2, 0);
-  model->full_surcharge = 20;
-  model->proposal.assign(7, {{10, 1}, {11, 1}});
+  constexpr uint32_t depth = 3;
+  model->proposal.assign(depth, {{10, 1}, {11, 1}});
   model->confidence_depth = 7;
   model->any_window_target = true;
   const int32_t prompt[] = {6, 7};
@@ -422,26 +428,23 @@ void short_proposal_join(bool join) {
   settings.max_tokens = 48;
   EXPECT(engine_admit(e, 0, &settings, prompt, 1) == ENGINE_OK, "admit first writer");
   EXPECT((run_plan(e, {0}, 16) == std::vector<Row>{{0, 1, 1}}), "first prompt");
-  uint32_t anchor = 1;
-  while (anchor < 20 && model->requested.back() == 7) {
-    ++anchor;
-    EXPECT((run_plan(e, {0}) == std::vector<Row>{{0, anchor, 12}}), "train the first writer");
-  }
-  const auto depth = model->requested.back();
-  EXPECT(depth && depth < 7, "no short proposal was held at admission");
+  constexpr uint32_t anchor = 2;
+  EXPECT((run_plan(e, {0}) == std::vector<Row>{{0, anchor, 12}}), "first writer did not advance");
+  EXPECT(model->inputs.size() == depth + 1 && model->requested.back() == 7,
+         "expected a short proposal from a full request");
 
   EXPECT(engine_admit(e, 1, &settings, prompt, join ? 1 : 2) == ENGINE_OK, "admit second slot");
   if (join) {
     EXPECT((run_plan(e, {1}, 16) == std::vector<Row>{{1, 1, 7}}), "second prompt");
     EXPECT((run_plan(e, {1}) == std::vector<Row>{{1, 2, 12}}), "second writer did not advance");
-    EXPECT(model->requested.back() == 7, "lone request policy leaked into the second writer");
+    EXPECT(model->requested.back() == 7, "second writer did not request seven drafts");
     EXPECT((run_plan(e, {0, 1}) == std::vector<Row>{{0, anchor + 1, 12}, {1, 3, 12}}),
            "joining changed a slot's target pick");
     const auto first = std::find_if(model->inputs.begin(), model->inputs.end(),
                                     [](const Row &r) { return std::get<0>(r) == 1; });
     const auto split = (uint32_t)(first - model->inputs.begin());
     EXPECT(split > 1 && split <= depth + 1 && first != model->inputs.end(),
-           "shared window did not respect the held short block");
+           "shared window did not respect the held short proposal");
     EXPECT((model->commits == std::vector<Run>{{0, anchor, 0, 1}, {1, 2, split, 1}} &&
             model->successors == std::vector<Row>{{0, anchor, 12}, {1, 2, 12}}),
            "shared commit or confirmation crossed slots");
@@ -450,7 +453,7 @@ void short_proposal_join(bool join) {
     EXPECT((run_plan(e, {0}) == std::vector<Row>{{0, anchor + 1, 12}}),
            "reader changed the writer's target pick");
     EXPECT(model->inputs.size() == depth + 1 && model->requested.back() == 7,
-           "reader changed the held verification width or inherited the short request");
+           "reader changed the held verification width or the next draft request");
     EXPECT((model->commits == std::vector<Run>{{0, anchor, 0, 1}} &&
             model->successors == std::vector<Row>{{0, anchor, 12}}),
            "reader changed the writer's commit or confirmation");
@@ -638,7 +641,7 @@ int main() {
     single_depth(0, 56, ENGINE_CONFIG_FIXED_WORK);
     single_depth(7);
     single_depth(4);
-    cold_start();
+    fixed_request_adaptive_verification();
     skip_verification();
     stop_pick(true);
     stop_pick(false);

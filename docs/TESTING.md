@@ -429,7 +429,8 @@ when the change does not need paired timings for them.
 | `long-two` | deployed | two near-full prompts at once, 512 tokens out each |
 | `one-card` | one-card | gpqa-1 alone, then gpqa-1 and edit-py at once on the first selected device |
 
-The `fixed` scenario disables adaptive DFlash depth. Judge adaptive depth changes in a deployed comparison.
+The `fixed` scenario disables [adaptive DFlash verification](DESIGN.md#one-writer) and
+[early lookup](DESIGN.md#lookup). Judge changes to these policies in a deployed comparison.
 
 `--claim decode`, `prompt` or `near-full` records the objective and makes the scenario that judges it mandatory.
 `--rounding` records that paired KL is required. `--skip SCENARIO=REASON` leaves a scenario out and records the
@@ -1055,9 +1056,9 @@ ends the request. Use the emitted count to bound acceptance: the target may scor
 Match records by slot and generation count. A `DEPTH` need not have a `VERIFY`: lookup can replace
 the proposal, for example, or another writer can join before verification.
 
-For a fixed requested depth, set `engine_config.draft_max` to seven. This disables the lone writer's
-adaptive requests, adaptive verification and early lookup. Probability stops and ordinary lookup
-still apply. Time runs with diagnostics off.
+To check the whole DFlash proposal for a lone writer, set `engine_config.draft_max` to seven.
+This disables adaptive verification and early lookup. Probability stops and ordinary lookup still
+apply. Time runs with diagnostics off.
 
 [`tools.verify_live`](../tools/verify_live.py) records a live `Engine` tape as `RunEvidence` and converts measured
 image requests to `ImageSample`. Pass timing samples and the binary hash to `verify_costs.OverheadSample` directly.

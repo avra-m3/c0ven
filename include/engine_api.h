@@ -63,10 +63,10 @@ typedef struct {
   uint32_t checkpoints;        /* slot checkpoints held in host memory, each a slot's fixed state; 0: none */
   const char *routing_profile; /* the profile that chooses the cached experts; null: the engine's own */
   const char *mtp_dir;         /* drafter file or directory (docs/MODEL_FILES.md); null or empty: no drafting */
-  /* Draft layer's proposal limit per slot per round, 1-7; 0: default (MTP 3, DFlash 2 up to 7). For DFlash 2 a
-     nonzero limit disables early lookup and adaptive drafting and verification for a lone writer. Ordinary lookup
-     may still offer up to 7 drafts (ADR-0041). Shared rounds then pool timings across writer counts, price CPU expert
-     misses per row and can skip drafting without two plain-step timings or a predicted 2% speed gain. */
+  /* Draft layer's proposal limit per slot per round, 1-7; 0: default (MTP 3, DFlash 2 requests 7 for a lone writer).
+     For DFlash 2 a nonzero limit disables early lookup and adaptive verification for a lone writer. Ordinary
+     lookup may still offer up to 7 drafts (ADR-0041). Shared rounds then pool timings across writer counts, price CPU
+     expert misses per row and can skip drafting without two plain-step timings or a predicted 2% speed gain. */
   uint32_t draft_max;
   /* A pick below this sampler probability stops the proposal. A positive value is strict. Nonpositive values
      use the provider's default. Only with zero can a lone full-vocabulary DFlash writer adaptively verify
@@ -114,7 +114,7 @@ typedef struct {
 /* With ENGINE_STREAM_VISION_WEIGHTS, allow spare reserved pages for image weights (Qwen up to 1 GiB,
    Nano up to 4 GiB). Without the slab Qwen pins its stages; Nano uses ordinary host memory. */
 #define ENGINE_CONFIG_HUGETLB_VISION 128u
-/* Single-request checks: fixed window costs and swap intervals, no idle swaps or adaptive DFlash depth. */
+/* Single-request checks: fixed window costs and swap intervals, no idle swaps, early lookup or adaptive verification. */
 #define ENGINE_CONFIG_FIXED_WORK 256u
 
 /* One active rank. Layer and tensor ranges are half-open, in logical order. Layers are
@@ -394,8 +394,8 @@ typedef struct {
   uint64_t layer_stop_share;   /* those that reached the fewer rows the round's share gave the slot, or whose window
                                   held fewer rows than its drafts */
   uint64_t layer_stop_p;       /* those that stopped at a pick below the probability floor */
-  uint64_t layer_stop_choice;  /* those that reached a shorter request or verification limit chosen by the core,
-                                  or verified a below-floor pick before draft_max; plain steps are not layer runs */
+  uint64_t layer_stop_choice;  /* runs cut below the slot's share or shortened by the solo verifier,
+                                  or with a below-floor pick before draft_max; plain steps are not layer runs */
   uint64_t plan_hash;          /* FIXED_WORK only: ordered timing records since open, without their times; else 0 */
 } engine_stats;
 
