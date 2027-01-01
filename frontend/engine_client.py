@@ -378,13 +378,18 @@ class EngineClient:
             except EngineUnavailable, ConnectionError, TimeoutError:
                 return {}
 
-    async def _send(self, line: str) -> None:
+    async def _send(self, line: str, *, gen: int | None = None) -> None:
         process = self._process
-        if process is None or process.stdin is None or not self.alive:
-            raise EngineUnavailable("the engine is not running")
         async with self._write_lock:
+            if gen is not None and self._asleep:
+                raise EngineUnavailable("the engine is asleep")
+            if process is None or process is not self._process or process.stdin is None or not self.alive:
+                raise EngineUnavailable("the engine is not running")
             self._check_child()
             process.stdin.write(line.encode() + b"\n")
+            # A cancelled drain still leaves GEN in the pipe. Before write, STOP would get no reply.
+            if gen is not None:
+                self._queues[gen] = asyncio.Queue()
             await process.stdin.drain()
 
     async def generate(
@@ -399,14 +404,11 @@ class EngineClient:
         if self._asleep:
             raise EngineUnavailable("the engine is asleep")
         await self.start()
-        if self._asleep:
-            raise EngineUnavailable("the engine is asleep")
         rid = next(self._ids)
-        q: asyncio.Queue[protocol.Event] = asyncio.Queue()
-        self._queues[rid] = q
         self.state.running[rid] = 0
         finished = False
         fds: list[int] = []
+        headers: list[str] = []
         try:
             for im in images:
                 fd = os.memfd_create(f"image-{rid}", os.MFD_CLOEXEC)
@@ -415,8 +417,12 @@ class EngineClient:
                 while view:
                     view = view[os.write(fd, view) :]
                 path = f"/proc/{os.getpid()}/fd/{fd}"
-                await self._send(protocol.Img(rid, im.first, im.grid_h, im.grid_w, path, im.frames).encode())
-            await self._send(protocol.Gen(rid, max_new, tuple(prompt), settings).encode())
+                headers.append(protocol.Img(rid, im.first, im.grid_h, im.grid_w, path, im.frames).encode())
+            # Submit IMG and GEN together so cancellation cannot strand images in the child.
+            await self._send(
+                "\n".join([*headers, protocol.Gen(rid, max_new, tuple(prompt), settings).encode()]), gen=rid
+            )
+            q = self._queues[rid]
             while True:
                 event = await q.get()
                 if isinstance(event, protocol.Tokens):
@@ -427,19 +433,23 @@ class EngineClient:
                 if finished:
                     return
         finally:
-            for fd in fds:
-                os.close(fd)
             self.state.running.pop(rid, None)
-            if finished:
-                self._queues.pop(rid, None)
+            if finished or rid not in self._queues:
+                self._forget(rid, fds)
             else:
-                task = asyncio.get_running_loop().create_task(self._stop(rid, q))
+                task = asyncio.get_running_loop().create_task(self._stop(rid, fds))
                 self._stopping.add(task)
                 task.add_done_callback(self._stopping.discard)
 
-    async def _stop(self, rid: int, q: asyncio.Queue[protocol.Event]) -> None:
+    def _forget(self, rid: int, fds: list[int]) -> None:
+        self._queues.pop(rid, None)
+        for fd in fds:
+            os.close(fd)
+
+    async def _stop(self, rid: int, fds: list[int]) -> None:
+        q = self._queues[rid]
         try:
-            with contextlib.suppress(EngineUnavailable):
+            with contextlib.suppress(EngineUnavailable, ConnectionError):
                 await self._send(protocol.Stop(rid).encode())
             async with asyncio.timeout(60):
                 while not isinstance(await q.get(), (protocol.Done, protocol.Error)):
@@ -447,7 +457,7 @@ class EngineClient:
         except TimeoutError:
             log.error("request %d did not finish after STOP", rid)
         finally:
-            self._queues.pop(rid, None)
+            self._forget(rid, fds)
 
     async def close(self) -> None:
         if self._process is None:
