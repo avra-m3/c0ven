@@ -137,8 +137,10 @@ int main() try {
     L.synchronize();
     double maxerr = 0.0, maxref = 0.0;
     for (size_t i = 0; i < expected.size(); ++i) {
+      const double err = std::fabs(double(d_y[i]) - expected[i]);
+      EXPECT(std::isfinite(err), "mxfp4_test %s: non-finite error at %zu", label, i);
       maxref = std::max(maxref, std::fabs(expected[i]));
-      maxerr = std::max(maxerr, std::fabs(double(d_y[i]) - expected[i]));
+      maxerr = std::max(maxerr, err);
     }
     if (!(maxref > 0.0) || maxerr / maxref > 1e-3) {
       std::fprintf(stderr, "mxfp4_test %s FAIL: maxerr=%.3e maxref=%.3e rel=%.3e\n",

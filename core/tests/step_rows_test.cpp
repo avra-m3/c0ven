@@ -148,9 +148,16 @@ void check_matvec_bf16(ze::Runtime &rt, ze::Library &lib, ze::List &L, uint32_t 
       L.synchronize();
       EXPECT(!std::memcmp(ref, got, out_n * sizeof(float)), "matvec_bf16 single-SG mismatch lpr=%u ntok=%u", lpr,
              ntok);
-      for (uint32_t t = 0; t < ntok; t++)
-        for (uint32_t r = rows; r < stride; r++)
-          EXPECT(got[t * stride + r] == sentinel, "matvec_bf16 wrote padding t=%u r=%u", t, r);
+      for (uint32_t t = 0; t < max_t; t++) {
+        for (uint32_t r = 0; r < stride; r++) {
+          const float v = got[t * stride + r];
+          if (t < ntok && r < rows)
+            EXPECT(std::isfinite(v) && v != sentinel, "matvec_bf16 missing or invalid output lpr=%u t=%u r=%u",
+                   lpr, t, r);
+          else
+            EXPECT(v == sentinel, "matvec_bf16 wrote inactive output t=%u r=%u", t, r);
+        }
+      }
     }
   }
   rt.free(got);
@@ -209,11 +216,13 @@ void check_hpg_bf16(ze::Runtime &rt, ze::Library &lib, ze::List &L, uint32_t car
             if (s.mode == 1) ref = ref / (1.0 + std::exp(-ref));
             if (s.mode == 2) ref = 1.0 / (1.0 + std::exp(-ref));
           }
+          const float got = dY[(size_t)t * s.stride + r];
+          const double err = std::abs(ref - got);
+          EXPECT(std::isfinite(err), "%s non-finite error at t=%u r=%u", mv.entry, t, r);
           big = std::max(big, std::abs(ref));
-          worst = std::max(worst, std::abs(ref - dY[(size_t)t * s.stride + r]));
+          worst = std::max(worst, err);
           if (s.yb && r < s.post_rows)
-            EXPECT(dYb[(size_t)t * s.post_rows + r] == test::to_bf16(dY[(size_t)t * s.stride + r]),
-                   "%s yb mismatch", mv.entry);
+            EXPECT(dYb[(size_t)t * s.post_rows + r] == test::to_bf16(got), "%s yb mismatch", mv.entry);
         }
         for (uint32_t r = s.rows; r < s.stride; r++)
           EXPECT(dY[(size_t)t * s.stride + r] == sentinel, "%s wrote stride padding", mv.entry);
@@ -250,6 +259,8 @@ void check_hpg_bf16(ze::Runtime &rt, ze::Library &lib, ze::List &L, uint32_t car
     const auto up = kernel_layout::select_hc_up_mix(lib.arch(card));
     for (uint32_t ntok : {1u, 6u, 8u, 12u}) {
       plan->nrows = ntok;
+      std::fill_n(dX, (size_t)STEP_MAX_ROWS * uc.embd, NAN);
+      std::fill_n(dXb, (size_t)STEP_MAX_ROWS * uc.embd, 0x7fc0);
       L.launch(lib.get(card, uc.mod, up.entry), {dW, dLrb, dN, plan, dX, dXa, dXb},
                up.groups_x(hc_dim), 1, 1, up.local_x);
       L.synchronize();
@@ -303,6 +314,7 @@ int main() {
     auto *out = static_cast<float *>(rt.alloc_host((size_t)W * H * sizeof(float)));
     std::fill_n(hidden, (size_t)W * H, 0.0f);
     std::fill_n(scale, H, 1.0f);
+    std::fill_n(out, (size_t)W * H, NAN);
     uint64_t map = 0;
     for (uint32_t r = 0; r < W; r++) {
       hidden[(size_t)r * H + r] = 1;
@@ -314,8 +326,12 @@ int main() {
     plan->pad2[0] = (uint32_t)(map >> 32);
     L.launch(lib.get(card, "qwen4exp", "mtp_norm_h"), {hidden, scale, 1u, plan, out}, W, 1, 1, 256);
     L.synchronize();
+    const double norm = 1.0 / std::sqrt(1.0 / H + Q_EPS);
     for (uint32_t r = 0; r < W; r++)
-      EXPECT(out[(size_t)r * H + W - 1 - r] > 0, "wrong hidden input for MTP row %u", r);
+      for (uint32_t i = 0; i < H; i++) {
+        const double want = i == W - 1 - r ? norm : 0;
+        EXPECT(std::abs(out[(size_t)r * H + i] - want) <= 1e-5 * norm, "wrong MTP norm at row %u i=%u", r, i);
+      }
   }
 
   // moe_group: expert slot 5 in every row, slot 7 in the first 12 rows, the rest distinct, every other row's last a
@@ -404,7 +420,7 @@ int main() {
       auto run = [&](const char *module, uint32_t n, bool compact) {
         *ntok = n;
         std::fill_n(y, size + N, NAN);
-        std::fill_n(peer, size + N, NAN);
+        if (compact) std::fill_n(peer, size + N, NAN);
         std::fill_n(yb, size + N, 0x7fc0);
         const auto kernel = lib.get(card, module, compact ? "mv_xmx_bf16_ks" : "mv_xmx_bf16");
         if (compact)
@@ -417,12 +433,15 @@ int main() {
           worst = std::max(worst, std::abs(ref[i] - y[i]));
         }
         for (size_t i = n * N; i < size + N; ++i)
-          EXPECT(std::isnan(y[i]) && std::isnan(peer[i]) && yb[i] == 0x7fc0, "wrote past %u rows at %zu", n, i);
+          EXPECT(std::isnan(y[i]) && (!compact || std::isnan(peer[i])) && yb[i] == 0x7fc0,
+                 "wrote past %u rows at %zu", n, i);
         const auto bytes = size_t(n) * N * sizeof(float);
         if (compact) EXPECT(!std::memcmp(y, peer, bytes), "second destination differs at %u rows", n);
         auto &prefix = compact ? compact_full : full;
-        if (prefix.empty()) prefix.assign(y, y + n * N);
-        EXPECT(!std::memcmp(prefix.data(), y, bytes), "%s compact=%d split=%u rows=%u", module, compact, ks, n);
+        if (prefix.empty())
+          prefix.assign(y, y + n * N);
+        else
+          EXPECT(!std::memcmp(prefix.data(), y, bytes), "%s compact=%d split=%u rows=%u", module, compact, ks, n);
       };
       for (uint32_t n = STEP_MAX_ROWS; n > 0; --n) {
         run("common", n, false);

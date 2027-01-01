@@ -83,15 +83,15 @@ int main() {
     for (const Case &cs : cases) {
       pp->n = cs.n;
       std::fill_n(d_out, (size_t)T * embd, kSentinel);
-      std::fill_n(d_out2, (size_t)T * embd, kSentinel);
       uint16_t *p2 = cs.use_out2 ? d_out2 : nullptr;
+      if (p2) std::fill_n(p2, (size_t)T * embd, kSentinel);
       list.launch(lib.get(card, module, "p_moe_combine"),
                   {d_y, d_inv, d_w, d_s, d_rl, pp, d_out, p2, cs.r0, cs.r1, cs.y2_r0, cs.y2_r1, kExperts}, embd / 512, T, 1,
                   64);
       list.synchronize();
       for (uint32_t t = 0; t < T; t++) {
         const bool want_out = t < cs.n && t >= cs.r0 && t < cs.r1;
-        const bool want_out2 = cs.use_out2 && t < cs.n && t >= cs.y2_r0 && t < cs.y2_r1;
+        const bool want_out2 = t < cs.n && t >= cs.y2_r0 && t < cs.y2_r1;
         for (uint32_t i = 0; i < embd; i++) {
           const size_t idx = (size_t)t * embd + i;
           if (want_out) {
@@ -103,14 +103,15 @@ int main() {
             EXPECT(d_out[idx] == kSentinel, "p_moe_combine out overwritten outside [%u,%u) at t=%u i=%u", cs.r0,
                    std::min(cs.r1, cs.n), t, i);
           }
+          if (!p2) continue;
           if (want_out2) {
-            const float got = ggml_fp16_to_fp32(d_out2[idx]);
+            const float got = ggml_fp16_to_fp32(p2[idx]);
             const float want = ref_val(t, i);
             EXPECT(std::fabs(got - want) <= 2e-3f, "p_moe_combine out2 mismatch at t=%u i=%u: %g vs %g", t, i, got,
                    want);
-            if (want_out) EXPECT(d_out2[idx] == d_out[idx], "p_moe_combine mirror bits differ at t=%u i=%u", t, i);
+            if (want_out) EXPECT(p2[idx] == d_out[idx], "p_moe_combine mirror bits differ at t=%u i=%u", t, i);
           } else {
-            EXPECT(d_out2[idx] == kSentinel, "p_moe_combine out2 overwritten at t=%u i=%u", t, i);
+            EXPECT(p2[idx] == kSentinel, "p_moe_combine out2 overwritten at t=%u i=%u", t, i);
           }
         }
       }
@@ -168,10 +169,12 @@ int main() {
       pp->n = 5;
       std::fill_n(d_x16, (size_t)T * Q_EMBD, kSentinel);
       std::fill_n(d_xb, (size_t)T * Q_EMBD, kSentinel);
-      std::fill_n(d_x16p, (size_t)T * Q_EMBD, kSentinel);
-      std::fill_n(d_xbp, (size_t)T * Q_EMBD, kSentinel);
       uint16_t *xbp = with_peer ? d_xbp : nullptr;
       uint16_t *x16p = with_peer ? d_x16p : nullptr;
+      if (with_peer) {
+        std::fill_n(x16p, (size_t)T * Q_EMBD, kSentinel);
+        std::fill_n(xbp, (size_t)T * Q_EMBD, kSentinel);
+      }
       list.launch(lib.get(card, "qwen4_35b_prompt", "p_hc_mix"),
                   {d_R, d_rr, d_gamma, d_a, pp, d_x16, d_xb, r0, r1, x16p, xbp}, Q_EMBD / 256, r1 - r0, 1, 64);
       list.synchronize();
@@ -189,13 +192,17 @@ int main() {
             EXPECT(std::fabs(got16 - want16) <= 2e-3f, "p_hc_mix x16 mismatch at t=%u i=%u", t, i);
             EXPECT(std::fabs(gotb - wantb) <= 2e-2f, "p_hc_mix xb mismatch at t=%u i=%u", t, i);
             if (i == 0) EXPECT(d_xb[idx] == test::to_bf16(1.004f), "p_hc_mix double rounding at t=%u", t);
-            if (with_peer) EXPECT(d_xbp[idx] == d_xb[idx], "p_hc_mix xbp mirror mismatch at t=%u i=%u", t, i);
-            if (with_peer) EXPECT(d_x16p[idx] == d_x16[idx], "p_hc_mix x16p mirror mismatch at t=%u i=%u", t, i);
+            if (with_peer) {
+              EXPECT(xbp[idx] == d_xb[idx], "p_hc_mix xbp mirror mismatch at t=%u i=%u", t, i);
+              EXPECT(x16p[idx] == d_x16[idx], "p_hc_mix x16p mirror mismatch at t=%u i=%u", t, i);
+            }
           } else {
             EXPECT(d_x16[idx] == kSentinel, "p_hc_mix x16 wrote out of bounds at t=%u i=%u", t, i);
             EXPECT(d_xb[idx] == kSentinel, "p_hc_mix xb wrote out of bounds at t=%u i=%u", t, i);
-            EXPECT(d_xbp[idx] == kSentinel, "p_hc_mix xbp wrote out of bounds at t=%u i=%u", t, i);
-            if (with_peer) EXPECT(d_x16p[idx] == kSentinel, "p_hc_mix x16p wrote out of bounds at t=%u i=%u", t, i);
+            if (with_peer) {
+              EXPECT(xbp[idx] == kSentinel, "p_hc_mix xbp wrote out of bounds at t=%u i=%u", t, i);
+              EXPECT(x16p[idx] == kSentinel, "p_hc_mix x16p wrote out of bounds at t=%u i=%u", t, i);
+            }
           }
         }
       }
