@@ -129,6 +129,7 @@ uint8_t *HostPool::map_ngram_ram(size_t ram_bytes, size_t huge_bytes, size_t *ou
   if (out_ordinary_bytes) *out_ordinary_bytes = 0;
   const int anon = MAP_PRIVATE | MAP_ANONYMOUS;
   if (huge_bytes == 0) {
+    mappings_.reserve(mappings_.size() + 1);
     void *m = do_map(nullptr, ram_bytes, PROT_READ | PROT_WRITE, anon);
     if (m == MAP_FAILED) throw std::runtime_error("cannot map " + std::to_string(ram_bytes) + " B for the n-gram table");
     if (!hooks_.map) madvise(m, ram_bytes, MADV_HUGEPAGE);
@@ -139,6 +140,7 @@ uint8_t *HostPool::map_ngram_ram(size_t ram_bytes, size_t huge_bytes, size_t *ou
   // A range aligned to 1 GiB, the largest huge page, then the two parts mapped over it.
   constexpr size_t kAlignHuge = 1ull << 30;
   const size_t huge = huge_bytes, rest = huge >= ram_bytes ? 0 : ram_bytes - huge, span = huge + rest;
+  mappings_.reserve(mappings_.size() + (rest ? 2 : 1));
   void *r = do_map(nullptr, span + kAlignHuge, PROT_NONE, anon | MAP_NORESERVE);
   if (r == MAP_FAILED) throw std::runtime_error("cannot reserve addresses for the n-gram table");
   uint8_t *base = reinterpret_cast<uint8_t *>((reinterpret_cast<uintptr_t>(r) + kAlignHuge - 1) & ~(kAlignHuge - 1));
@@ -154,22 +156,24 @@ uint8_t *HostPool::map_ngram_ram(size_t ram_bytes, size_t huge_bytes, size_t *ou
                  huge / double(1ull << 30), std::strerror(e));
     return nullptr;
   }
-  mappings_.push_back({base, huge, std::min(ram_bytes, huge), HostPoolTag::ngram, true});
   if (rest) {
     void *o = do_map(base + huge, rest, PROT_READ | PROT_WRITE, anon | MAP_FIXED);
     if (o == MAP_FAILED) {
-      remove_tag_mappings(HostPoolTag::ngram);
+      do_unmap(base + huge, rest);
+      do_unmap(base, huge);
       throw std::runtime_error("cannot map " + std::to_string(rest) + " B for the n-gram table");
     }
     if (!hooks_.map) madvise(o, rest, MADV_HUGEPAGE);
-    mappings_.push_back({static_cast<uint8_t *>(o), rest, rest, HostPoolTag::ngram, false});
     if (out_ordinary_bytes) *out_ordinary_bytes = rest;
   }
+  mappings_.push_back({base, huge, std::min(ram_bytes, huge), HostPoolTag::ngram, true});
+  if (rest) mappings_.push_back({base + huge, rest, rest, HostPoolTag::ngram, false});
   return base;
 }
 
 uint8_t *HostPool::map_ngram_cache(size_t huge_bytes) {
   if (huge_bytes == 0) return nullptr;
+  mappings_.reserve(mappings_.size() + 1);
   void *m = do_map(nullptr, huge_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_POPULATE);
   if (m == MAP_FAILED) {
     const int e = errno;

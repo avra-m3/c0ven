@@ -1,7 +1,6 @@
 // Each batched or speculative row must match all 64 candidates of its single-row run bit for bit.
 // Draft windows commit independently, up to the first wrong token in each sequence (docs/TESTING.md).
 #include <algorithm>
-#include <cstring>
 #include <fstream>
 
 #include "models/qwen4exp/model.h"
@@ -42,13 +41,24 @@ int main(int argc, char **argv) {
     const auto &q = seqs[s];
     return StepIn{s, i, q[i], i ? q[i - 1] : kNoToken, i > 1 ? q[i - 2] : kNoToken};
   };
+  auto step = [&](const StepIn *rows, uint32_t n, bool window = false, StepInput input = StepInput::decode) {
+    auto out = model.step(rows, n, window, input);
+    EXPECT(out.size() == n, "expected %u rows, got %zu", n, out.size());
+    for (uint32_t r = 0; r < n; r++) {
+      const bool scored = input == StepInput::decode || (input == StepInput::prompt_last && r + 1 == n);
+      const uint32_t want = scored ? opt.candidates : 0;
+      EXPECT(out[r].size() == want, "slot %u position %u: expected %u candidates, got %zu",
+             rows[r].slot, rows[r].pos, want, out[r].size());
+    }
+    return out;
+  };
   // Alone.
   std::vector<std::vector<std::vector<Candidate>>> alone(S);
   for (uint32_t s = 0; s < S; s++) {
     model.reset_slot(s);
     for (uint32_t i = 0; i < N; i++) {
       auto r = row(s, i);
-      alone[s].push_back(model.step(&r, 1)[0]);
+      alone[s].push_back(step(&r, 1)[0]);
     }
   }
   if (events) {
@@ -62,9 +72,9 @@ int main(int argc, char **argv) {
   for (uint32_t i : {0u, (uint32_t)STEP_MAX_RUN}) {
     std::vector<StepIn> rows;
     for (uint32_t j = 0; j < STEP_MAX_RUN; j++) rows.push_back(row(0, i + j));
-    auto out = model.step(rows.data(), STEP_MAX_RUN, true, i ? StepInput::prompt_last : StepInput::prompt_prefix);
-    for (uint32_t j = 0; j < STEP_MAX_RUN; j++)
-      EXPECT(i && j + 1 == STEP_MAX_RUN ? test::same_candidates(out[j], alone[0][i + j]) : out[j].empty(), "prompt row %u", i + j);
+    auto out = step(rows.data(), STEP_MAX_RUN, true, i ? StepInput::prompt_last : StepInput::prompt_prefix);
+    if (i)
+      EXPECT(test::same_candidates(out.back(), alone[0][i + STEP_MAX_RUN - 1]), "prompt row %u", i + STEP_MAX_RUN - 1);
     model.commit(0, i, STEP_MAX_RUN);
   }
   // Rows of several sequences.
@@ -74,7 +84,7 @@ int main(int argc, char **argv) {
     for (uint32_t i = 0; i < N; i++) {
       std::vector<StepIn> rows;
       for (uint32_t s = 0; s < width; s++) rows.push_back(row(s, i));
-      auto out = model.step(rows.data(), width);
+      auto out = step(rows.data(), width);
       for (uint32_t s = 0; s < width; s++) bad += !test::same_candidates(out[s], alone[s][i]);
     }
     std::printf("%u sequences per step: %u of %u rows differ from alone\n", width, bad, width * N);
@@ -87,7 +97,7 @@ int main(int argc, char **argv) {
     for (uint32_t i = 0; i < N; i += 4) {
       std::vector<StepIn> rows;
       for (uint32_t k = 0; k < 4; k++) rows.push_back(row(3, i + k));
-      auto out = model.step(rows.data(), 4);
+      auto out = step(rows.data(), 4);
       for (uint32_t k = 0; k < 4; k++) bad += !test::same_candidates(out[k], alone[3][i + k]);
     }
     std::printf("windows of 4 positions: %u of %u rows differ from alone\n", bad, N);
@@ -112,7 +122,7 @@ int main(int argc, char **argv) {
         if (k > 0) r.p1 = rows[k - 1].token, r.p2 = k > 1 ? rows[k - 2].token : r.p2;
         rows.push_back(r);
       }
-      auto out = model.step(rows.data(), w, true);
+      auto out = step(rows.data(), w, true);
       for (uint32_t k = 0; k < accept; k++) bad += !test::same_candidates(out[k], alone[5][i + k]);
       model.commit(5, i, accept);
       i += accept;
@@ -145,7 +155,7 @@ int main(int argc, char **argv) {
         }
         runs.push_back(run);
       }
-      auto out = model.step(rows.data(), (uint32_t)rows.size(), true);
+      auto out = step(rows.data(), (uint32_t)rows.size(), true);
       for (const CommitRun &run : runs) {
         const uint32_t k = run.slot - seq[0];
         for (uint32_t j = 0; j < run.n; j++) bad += !test::same_candidates(out[run.row0 + j], alone[run.slot][run.pos0 + j]);

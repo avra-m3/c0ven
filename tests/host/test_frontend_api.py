@@ -5,10 +5,10 @@ from __future__ import annotations
 import asyncio
 import io
 import json
-import time
 from collections.abc import AsyncGenerator, Iterator
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, TextIO, cast
 
 import pytest
@@ -21,6 +21,7 @@ from engine.api.mock import MockEngine
 from engine.process import SwapWatch, serve
 from engine.scheduler import SchedulerOptions, every_16k
 from frontend import anthropic_api, openai_api, responses_api
+from frontend import app as app_module
 from frontend import generate as generate_module
 from frontend.app import KEEPALIVE, _kept_alive, create_app  # pyright: ignore[reportPrivateUsage]
 from frontend.model import Model
@@ -440,9 +441,9 @@ def test_openai_tool_calls(client: TestClient, engine: FakeEngine):
 
 
 def test_a_tool_call_cut_by_max_tokens_finishes_on_length(client: TestClient, engine: FakeEngine):
-    engine.output = "Let me look.\n" + CALL[:40]
-    engine.finish = protocol.Finish.LENGTH
-    body = chat(client, tools=[TOOL], chat_template_kwargs={"enable_thinking": False})
+    engine.output = "Let me look.\n" + CALL
+    limit = len(encode(engine.tokenizer, engine.output.split("Paris", 1)[0] + "Par"))
+    body = chat(client, tools=[TOOL], chat_template_kwargs={"enable_thinking": False}, max_completion_tokens=limit)
     choice = body["choices"][0]
     assert choice["finish_reason"] == "length"
     assert choice["message"]["content"] == "Let me look."
@@ -450,7 +451,7 @@ def test_a_tool_call_cut_by_max_tokens_finishes_on_length(client: TestClient, en
     r = client.post(
         "/v1/messages",
         json={
-            "max_tokens": 400,
+            "max_tokens": limit,
             "messages": [{"role": "user", "content": "weather?"}],
             "tools": [{"name": "get_weather", "input_schema": {"type": "object"}}],
             "thinking": {"type": "disabled"},
@@ -458,6 +459,7 @@ def test_a_tool_call_cut_by_max_tokens_finishes_on_length(client: TestClient, en
     )
     assert r.status_code == 200, r.text
     assert r.json()["stop_reason"] == "max_tokens"
+    assert r.json()["content"] == [{"type": "text", "text": "Let me look."}]
 
 
 def test_openai_assistant_tool_call_history_renders(client: TestClient, engine: FakeEngine, tokenizer: Tokenizer):
@@ -728,6 +730,13 @@ def test_openai_json_output_is_checked(client: TestClient, engine: FakeEngine, t
     engine.output = "not json"
     r = client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}], **fmt})
     assert r.status_code == 400
+
+
+def test_anthropic_rejects_overflowing_top_k(client: TestClient):
+    body = b'{"messages":[{"role":"user","content":"hi"}],"max_tokens":1,"top_k":1e999}'
+    reply = client.post("/v1/messages", content=body)
+    assert reply.status_code == 400
+    assert "top_k" in reply.json()["error"]["message"]
 
 
 def test_anthropic_message(client: TestClient, engine: FakeEngine, tokenizer: Tokenizer):
@@ -1092,14 +1101,33 @@ def test_the_default_limit_gives_way_to_the_context(model: Model, engine: FakeEn
 
 
 def test_metrics_log_each_request_and_the_counters_until_shutdown(
-    model: Model, engine: FakeEngine, caplog: pytest.LogCaptureFixture
+    model: Model, engine: FakeEngine, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ):
     caplog.set_level("INFO", logger="frontend.metrics")
+    waiting = asyncio.Queue[float]()
+    ticks = asyncio.Queue[None]()
+
+    async def wait_for_tick(interval: float) -> None:
+        waiting.put_nowait(interval)
+        await ticks.get()
+
+    async def wait_for_next_interval() -> None:
+        assert await asyncio.wait_for(waiting.get(), timeout=5) == 7
+
+    async def tick() -> None:
+        ticks.put_nowait(None)
+        await wait_for_next_interval()
+
+    # Drive only the snapshot timer; other tasks use the real event loop.
+    monkeypatch.setattr(app_module, "asyncio", SimpleNamespace(**(vars(asyncio) | {"sleep": wait_for_tick})))
 
     def logged() -> list[dict[str, Any]]:
         return [json.loads(r.getMessage()) for r in caplog.records if r.name == "frontend.metrics"]
 
-    with TestClient(create_app(model, engine, metrics_log_s=0.05)) as c:
+    with TestClient(create_app(model, engine, metrics_log_s=7)) as c:
+        portal = c.portal
+        assert portal is not None
+        portal.call(wait_for_next_interval)
         body = chat(c)
         (request,) = logged()
         assert request["event"] == "request"
@@ -1108,15 +1136,13 @@ def test_metrics_log_each_request_and_the_counters_until_shutdown(
             2,
             1,
         )
-        deadline = time.monotonic() + 5
-        while len(logged()) < 2 and time.monotonic() < deadline:
-            time.sleep(0.01)
-        snapshot = logged()[1]
+        portal.call(tick)
+        _, snapshot = logged()
         assert snapshot["event"] == "snapshot"
         assert snapshot["totals"]["requests"] == 1
         assert snapshot["core"] == {"plans": 4, "steps": 3, "step_ns": 30_000_000}
         assert snapshot["derived"]["step_ms"] == 10.0
-        time.sleep(0.2)
+        portal.call(tick)
         assert len(logged()) == 2, "an interval without a finished request logs no snapshot"
         chat(c)
     events = [e["event"] for e in logged()]

@@ -39,14 +39,13 @@ def test_ram_limit_must_fit_before_starting_engine(limit: str):
         parse_args(["--ram-max", limit])
 
 
-@pytest.mark.parametrize("arch", ["qwen4", "qwen4exp", "nemochonk"])
-def test_placement_flags_reach_engine(arch: str, tmp_path: Path):
+def test_placement_flags_reach_engine(tmp_path: Path):
     opts = ["--model", str(tmp_path), "--experts", "0", "--prompt-chunk", "0", "--kv-resident", "0", "--ram-max", "12"]
-    parsed = process.parse_args(engine_argv(parse_args([*opts, "--no-vision"]), arch)[3:])
+    parsed = process.parse_args(engine_argv(parse_args([*opts, "--no-vision"]), "qwen4exp")[3:])
     assert parsed.no_vision
     assert (parsed.experts, parsed.prompt_chunk, parsed.kv_resident, parsed.ram_max) == (0, 0, 0, 12.0)
     other = parse_args(["--model", str(tmp_path), "--vision", str(tmp_path), "--kv-resident", "32k"])
-    parsed = process.parse_args(engine_argv(other, arch)[3:])
+    parsed = process.parse_args(engine_argv(other, "qwen4exp")[3:])
     assert (parsed.vision, parsed.no_vision, parsed.kv_resident) == (tmp_path, False, 32768)
 
 

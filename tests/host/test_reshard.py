@@ -211,6 +211,28 @@ def test_restore_to_startup_shape_preserves_measured_working_per_card(monkeypatc
     assert restored.plan.options.working_per_card == measured
 
 
+@pytest.mark.parametrize(("context", "kv_tokens"), [(4100, 0), (4096, 4097)])
+def test_live_pair_aligns_an_odd_qwen_pool(context: int, kv_tokens: int):
+    cards = [host.Card("test", d, 24 * GIB, 0, 0, 0, -1, -1, -1) for d in (A, B)]
+    options = plan_options(cards=1, usable_vram=24 * GIB, slots=1, context=context, kv_tokens=kv_tokens)
+    config, plan = open_config(None, options)
+    config = replace(config, ranks=bind(cards[:1], plan))
+    assert config.pages == 1025
+    control = Controller(Inventory.read(cards, None), options, config, plan, False, facts_of(config))
+    pair = control.prepare(protocol.Reshard((A, B)))
+    assert not isinstance(pair, protocol.Placement)
+    state = SeqState(config.slots, config.pages, config.checkpoints, classes=plan.page_classes)
+    state.check_remap(pair.config.pages, pair.plan.page_classes)
+    _, commit = state.remap(pair.config.pages, pair.plan.page_classes)
+    commit()
+    assert pair.config.pages == pair.plan.pages == state.pool.size == 1026
+    assert state.pool.spare() == (513, 513)
+    assert config.replan is not None
+    exact = config.replan(replace(pair.plan.options, kv_tokens=4104))
+    assert pair.plan.working_per_card == exact.working_per_card
+    assert pair.plan.card_free == exact.card_free
+
+
 def test_overlap_reuses_selector_codebooks_but_not_projection_scratch():
     cards = [host.Card("test", d, 24 * GIB, 0, 0, 0, -1, -1, -1) for d in (A, B)]
     config, plan = open_config(None, plan_options(cards=2, usable_vram=24 * GIB, card_vram=(24 * GIB,) * 2))

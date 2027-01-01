@@ -497,9 +497,7 @@ def test_a_long_prompt_goes_in_pieces_of_the_core_chunk_and_never_token_by_token
     run.until_idle()
     assert run.tokens(1) == expected(prompt, 5)
     pieces = [n for plan_pieces, _ in run.core.log for _, n in plan_pieces]
-    assert sum(pieces) == 300
-    assert max(pieces) <= 64
-    assert all(len(p) <= abi.MAX_PROMPT_PIECES for p, _ in run.core.log)
+    assert pieces == [64, 64, 64, 64, 44]
 
 
 def test_two_requests_decode_in_the_same_steps():
@@ -628,9 +626,12 @@ def test_a_slot_without_pages_stalls_and_resumes():
 
 def test_pages_on_two_cards_alternate_by_logical_page():
     run = make()
-    run.add(1, prompt_of(50), 30)
+    prompt = prompt_of(50)
+    run.add(1, prompt, 30)
     run.until_idle()
-    assert all(page % 2 == logical % 2 for logical, page in enumerate(run.core.table[0]))
+    assert run.tokens(1) == expected(prompt, 30)
+    # FakeCore.submit checks parity for each mapping; both cards must receive pages.
+    assert {page % 2 for page in run.core.table[0]} == {0, 1}
 
 
 def test_step_done_carries_the_rows_and_the_time():

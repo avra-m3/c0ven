@@ -101,6 +101,8 @@ int main() {
       for (uint32_t h = 0; h < Q_IDX_H; h++) {
         const size_t at = (size_t)t * kRow + (size_t)h * Q_IDX_D;
         for (uint32_t d = 0; d < Q_IDX_D; d++) {
+          EXPECT(std::isfinite(scaled[at + d]) && std::isfinite(trained[at + d]),
+                 "%s: non-finite output at t=%u h=%u d=%u", prompt ? "p_idx_prep" : "idx_prep", t, h, d);
           const uint32_t i = d % (Q_ROT / 2);
           if (d >= Q_ROT) {
             err_rest = std::max(err_rest, std::fabs((double)scaled[at + d] - x[at + d]));

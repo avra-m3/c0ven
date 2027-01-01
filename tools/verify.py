@@ -1309,7 +1309,10 @@ def _standalone_guard(
             if not (previous / "piece.json").exists(follow_symlinks=False):
                 verify_pieces.record(previous, "", "interrupted", str(reconcile_reason))
         if end.exists(follow_symlinks=False):
-            prior = Boundary(**parse(raw(end)))
+            if piece is None:
+                prior, _ = verify_resume.read_standalone_end(end)
+            else:
+                prior = Boundary(**parse(raw(end)))
             if recovering:
                 for path in (previous / "start.json", *previous.glob("sample-*.json")):
                     sample_row = Boundary(**parse(raw(path))["boundary"])
@@ -1320,7 +1323,10 @@ def _standalone_guard(
         else:
             require(reconcile_reason is not None, "reservation missing end.json; use --reconcile REASON after a kill")
             prior = _recover_reservation(previous, tracker)
-            publish(end, encode(asdict(prior)))
+            row = asdict(prior)
+            if piece is None:
+                row["recovered"] = True
+            publish(end, encode(row))
         prior.check_totals(swap_limit, resume_cap)
         if recovering:
             verify_pieces.seal(previous, interruption=reconcile_reason)
@@ -1385,6 +1391,11 @@ def _standalone_guard(
                 # A guard can trip between the last sample and the final accounting write.
                 blocked = piece.get("check") and not end_boundary.eligible
                 verify_pieces.seal(directory, interruption="host guard" if blocked else None)
+        if piece is None:
+            # Reject a late guard failure without replacing any failure from the work itself.
+            end_boundary.check_totals(swap_limit, None)
+            if not end_boundary.eligible:
+                raise verify_resume.GuardStop("ineligible host boundary")
 
 
 def _build_files(tree: Path, *, mock: bool = False) -> tuple[Path, ...]:

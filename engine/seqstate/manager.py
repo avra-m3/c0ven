@@ -162,9 +162,9 @@ class SeqState:
         return mapping, commit
 
     def plan_admission(self, prompt: tuple[int, ...], max_new: int, ahead: int = 0) -> Admission | None:
-        """Whether a request fits now, evicting checkpoints for room if it must (`_make_room`), never the one it
-        resumes from. None if it does not fit. It reserves the prompt and the first `ahead` cells after it, at most
-        `max_new`."""
+        """Plan space for the prompt and the first `min(ahead, max_new)` output cells, or return None if they
+        do not fit. It may evict checkpoints for room. It protects the matching checkpoint unless copying
+        its tail costs a page and evicting it can help the request fit."""
         if not self._free_slots:
             return None
         ck = self.checkpoints.longest_prefix(prompt)
@@ -172,8 +172,18 @@ class SeqState:
         end = pages_for(len(prompt) + min(ahead, max_new))
         need = self.pool.split(shared, end)
         if not self._make_room(need, keep=ck):
-            # Only give up reuse if the checkpoint can free a missing page, alone or with other checkpoints.
-            if not self.private_prefix_tail or ck is None or ck not in self._victims(self._lacking(need), None):
+            if ck is None or shared == len(ck.pages):
+                return None
+            # Going cold saves only the tail copy. Pages held elsewhere have to be replaced.
+            # Sharing is by prefix: pinning a full stripe already cancels the saving in every class.
+            k = self.pool.classes
+            pinned = {p for seq in self.sequences.values() for p in seq.pages[:k]}
+            pinned.update(p for c in self.checkpoints if c.users or not c.ready for p in c.pages[:k])
+            net = list(self.pool.split(len(ck.pages), end))
+            for p in ck.pages[:k]:
+                if p in pinned:
+                    net[p % k] += 1
+            if not self._make_room(net, keep=ck):
                 return None
             ck = None
             need = self.pool.split(0, end)

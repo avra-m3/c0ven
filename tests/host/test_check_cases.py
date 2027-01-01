@@ -1,12 +1,14 @@
 """Synthetic selections and resources for the offline check inventory."""
 
 import json
+import subprocess
 from dataclasses import replace
 from pathlib import Path
 from typing import Literal
 
 import pytest
 
+from engine.api import native
 from tools.check_cases import PROFILES, Available, Card, Served, Target, applicability, inventory, profile_for
 from tools.check_ctest import REQUIRED
 
@@ -19,6 +21,18 @@ Q6 = ("qwen4", "UD-Q6_K_XL")
 PLAIN = Served(drafter=None, projector=False)
 FLASH_CASES = {c.name: c for c in inventory(*FLASH, served=PLAIN)}
 QWEN_CASES = {c.name: c for c in inventory(*Q4, served=PLAIN)}
+
+
+def test_profiles_cover_the_native_gpu_suite(tmp_path: Path):
+    build = native.library_path().parent.parent
+    if not (build / "CTestTestfile.cmake").is_file():
+        pytest.skip("no configured CTest build")
+    # CTest writes a log even for discovery. Keep it out of the build, which can be read-only.
+    (tmp_path / "build").symlink_to(build.resolve(), target_is_directory=True)
+    (tmp_path / "CTestTestfile.cmake").write_text('subdirs("build")\n')
+    listing = subprocess.check_output(["ctest", "-L", "gpu", "--show-only=json-v1"], cwd=tmp_path)
+    registered = {test["name"] for test in json.loads(listing)["tests"]}
+    assert registered == {name for suites in REQUIRED.values() for names in suites.values() for name in names}
 
 
 def test_check_profiles_have_disjoint_identities_and_pinned_references():
@@ -279,9 +293,9 @@ def test_shared_kv_is_required_only_for_non_deterministic_serving():
     assert "checkpoints" in QWEN_CASES["short"].features
 
 
-def test_qwen4_gdn_kernel_is_required_without_a_model():
-    case = QWEN_CASES["qwen4_gdn_test"]
-    assert case.model is None
-    assert case.families == ("Xe2", "Xe-HPG")
-    assert case.paths == ("aot", "spirv")
-    assert applicability(case, PAIR, Available((FIRST, SECOND))).status == "required"
+def test_synthetic_kernels_are_required_without_a_model():
+    for case in (QWEN_CASES["qwen4_gdn_test"], QWEN_CASES["qwen_router_test"], FLASH_CASES["mxfp4_test"]):
+        assert case.model is None
+        assert case.families == ("Xe2", "Xe-HPG")
+        assert case.paths == ("aot", "spirv")
+        assert applicability(case, PAIR, Available((FIRST, SECOND))).status == "required", case.name

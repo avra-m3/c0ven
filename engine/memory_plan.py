@@ -1165,6 +1165,9 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
     pool_pages = -(-pages // classes) * classes
     if pool_pages <= 0 or pool_pages * PAGE_CELLS >= 2**32:
         raise PlanError("the aligned KV pool must fit a positive uint32 cell count")
+    if o.live and m.host_kv_only_if_streamed:
+        # Working buffers and live remap use the same physical pool as KV placement.
+        pages = pool_pages
 
     def uniform_working() -> int:
         return m.working_per_card + (m.working_of(o, pages * PAGE_CELLS) if m.working_of else 0)
@@ -1199,7 +1202,7 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
     if m.host_kv_only_if_streamed:
         cell = m.card_kv_cell or (m.kv_cell_per_card,) * m.cards
         # Separate the existing slot or pool estimate from non-KV reserves before choosing either layout.
-        included = pages * PAGE_CELLS if pool else o.slots * resident_cells
+        included = pool.pages * PAGE_CELLS if pool else o.slots * resident_cells
         fixed = tuple(r - included * k for r, k in zip(reserves, cell, strict=True))
         available = tuple(
             v - w - d - wk - r - m.prompt_staging_per_card

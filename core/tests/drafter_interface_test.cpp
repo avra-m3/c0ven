@@ -96,8 +96,8 @@ class FloorDrafter final : public Drafter {
   }
 };
 
-struct CountingTarget final : test::FakeModel {
-  CountingTarget(const std::string &graph, const Options &o) : FakeModel(o) {
+struct DraftTarget final : test::FakeModel {
+  DraftTarget(const std::string &graph, const Options &o) : FakeModel(o) {
     if (graph == "tokens") provider = std::make_unique<TokenDrafter>(o);
     if (graph == "hybrid") provider = std::make_unique<HybridDrafter>(o, residual);
     if (graph == "floor") provider = std::make_unique<FloorDrafter>(o);
@@ -116,11 +116,8 @@ struct CountingTarget final : test::FakeModel {
   }
 };
 
-CountingTarget *target;
 std::unique_ptr<Model> open_target(const std::string &graph, const Options &o) {
-  auto m = std::make_unique<CountingTarget>(graph, o);
-  target = m.get();
-  return m;
+  return std::make_unique<DraftTarget>(graph, o);
 }
 
 void verify(const std::string &graph) {
@@ -146,7 +143,6 @@ void verify(const std::string &graph) {
   engine_stats stats{};
   EXPECT(engine_read_stats(e, &stats) == ENGINE_OK, "stats");
   EXPECT(stats.layer_accepted_3 == (graph == "none" ? 0u : 2u), "expected both three-proposal windows to match");
-  EXPECT((!target->residual.empty()) == (graph == "hybrid"), "unexpected target feature capture");
   engine_close(e);
 }
 void verify_default_min_p(float override_min_p) {

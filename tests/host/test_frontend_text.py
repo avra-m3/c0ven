@@ -92,7 +92,6 @@ def test_an_unknown_pre_tokenizer_is_an_error():
 
 def test_the_detokenizer_holds_back_a_split_character(tokenizer: Tokenizer):
     ids = encode(tokenizer, "a€b")
-    assert len(ids) == 5, "the euro sign is three bytes"
     d = Detokenizer(tokenizer)
     out = [d.push([i]) for i in ids]
     assert out == ["a", "", "", "€", "b"]

@@ -136,7 +136,7 @@ class Residency {
   uint64_t vm_blk_ = 0;
   std::array<std::vector<shared::VmRegion<ze_physical_mem_handle_t>>, 2> vm_cache_floor_;
   uint32_t cards_ = 1;
-  uint64_t trunk_allocated_ = 0, gpu_bytes_ = 0, payload_bytes_ = 0;
+  uint64_t payload_bytes_ = 0;
   Weights metadata_;
   std::map<std::string, TrunkLayout> trunk_parts_;
   std::array<uint64_t, 4> expert_strides_{};

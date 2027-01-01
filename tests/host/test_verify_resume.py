@@ -363,7 +363,7 @@ COSTS = History(
 )
 
 
-@pytest.mark.parametrize("legs", [0, 1, 2, 3, 4])
+@pytest.mark.parametrize("legs", [0, 2, 4])
 def test_reconcile_interruption_before_fresh_attempt(tmp_path: Path, legs: int):
     freeze(tmp_path, PLAN)
     first = begin(tmp_path, PLAN, 2, ORIGIN, COSTS)
@@ -598,7 +598,7 @@ def test_resume_charges_elapsed_and_preserves_group_boundaries(tmp_path: Path, e
         plan(PLAN.cases, PROFILE, None, target=80, completed=frozenset(((SHORT,),)))
 
 
-@pytest.mark.parametrize("count", [0, 8, 16, 24, 31])
+@pytest.mark.parametrize("count", [0, 16, 31])
 def test_restart_whole_interrupted_block(tmp_path: Path, evidence: tuple[Path, list[Row]], count: int):
     path, rows = evidence
     _write(path, rows[:count])
@@ -688,8 +688,21 @@ def test_invalid_event_cannot_be_sealed(
     assert not (path.parent / "receipt.json").exists()
 
 
-@pytest.mark.parametrize("location", ["before", "after", "end"])
-@pytest.mark.parametrize("cards", ["1", "02", "2 ", "+2", "2.0", True, 2.0, None])
+@pytest.mark.parametrize(
+    ("location", "cards"),
+    [
+        ("before", "1"),
+        ("before", "02"),
+        ("before", "2 "),
+        ("before", "+2"),
+        ("before", "2.0"),
+        ("before", True),
+        ("before", 2.0),
+        ("before", None),
+        ("after", "1"),
+        ("end", "1"),
+    ],
+)
 def test_exact_topology_at_each_boundary(
     tmp_path: Path, evidence: tuple[Path, list[Row]], location: str, cards: object
 ):

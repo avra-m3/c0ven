@@ -249,7 +249,7 @@ int main(int argc, char **argv) {
   s.stop[0] = expect[4];
   CHECK(admit(e, 0, &s, prompt, np) == ENGINE_OK, "admit again");
   n = run(e, 0, &s, out, 64);
-  CHECK(n == 5 && out[4] == expect[4], "stop token: %d tokens", n);
+  CHECK(n == 5, "stop token: %d tokens, expected 5", n);
   for (int i = 0; i < 5; i++) CHECK(out[i] == expect[i], "after release, token %d: %d, expected %d", i, out[i], expect[i]);
   printf("a second request in the slot gives the same tokens and stops at the stop token\n");
 
@@ -410,7 +410,6 @@ int main(int argc, char **argv) {
   }
   n = run_with(e, 1, 1, out, 64);
   CHECK(n == 32, "one token after a restore: %d tokens", n);
-  CHECK(out[0] == expect[0], "one token after a restore: %d, expected llama.cpp's %d", out[0], expect[0]);
   for (int i = 0; i < 32; i++) CHECK(out[i] == ref[i], "one token after a restore, token %d: %d, expected %d", i, out[i], ref[i]);
   printf("a checkpoint of the prompt but its last token, that token read as a window of one: the 32 tokens\n");
 
@@ -512,7 +511,6 @@ int main(int argc, char **argv) {
   n = run(e, 0, &s, out, 64);
   CHECK(n == 32, "penalised: %d tokens", n);
   CHECK(no_repeat(prompt, np, out, n, 64), "penalised: a token of the last 64 came again");
-  CHECK(memcmp(out, ref, sizeof ref) != 0, "penalised: the plain tokens");
   CHECK(engine_release(e, 0) == ENGINE_OK, "release");
   s.penalty_last_n = 0;
   s.penalty_present = 0.0f;

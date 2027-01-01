@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "cpu/experts.h"
+#include "cpu/features.h"
 #include "ggml-cpu.h"
 #include "ggml.h"
 #include "test_util.h"
@@ -69,17 +70,8 @@ double rel_error(const std::vector<float> &a, const std::vector<float> &b) {
 }  // namespace
 
 int main() {
-#define NEEDS(f) \
-  if (!__builtin_cpu_supports(f)) return test::skip("the CPU lacks " f ", which the ggml build uses")
-  NEEDS("avx2");
-  NEEDS("fma");
-  NEEDS("f16c");
-  NEEDS("bmi2");
-  NEEDS("avx512f");
-  NEEDS("avx512vbmi");
-  NEEDS("avx512vnni");
-  NEEDS("avx512bf16");
-#undef NEEDS
+  if (auto missing = missing_cpu_features(ENGINE_CPU_FEATURES); !missing.empty())
+    return test::skip("CPU lacks " + missing);
   Pool pool(4);
   CpuExperts cpu(pool);
   std::mt19937 rng(11);

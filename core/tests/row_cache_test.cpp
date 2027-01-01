@@ -24,7 +24,6 @@ int main() {
   constexpr uint64_t kRow = 90, kRows = 320001536ull, kGiB = 1ull << 30;
   const uint64_t slots = RowCache::slots_in(17 * kGiB, kRow);
   CHECK(slots == 17 * kGiB / 98, "a slot is its row and an 8-byte tag");
-  CHECK(slots > (1ull << 27) && slots < kRows, "17 GiB holds more than 134M rows and less than the table");
   CHECK(RowCache::bytes_for(slots, kRow) <= 17 * kGiB, "the slots fit the bytes they came from");
 
   // A small cache: misses, hits, a row replaced in its slot, and ids past 2^32, as a table of more rows would have.

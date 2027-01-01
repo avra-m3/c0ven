@@ -52,6 +52,9 @@ class Ngram {
   double read_latency_us();
 
  private:
+  // Delegation lets the destructor release resources if initialization throws.
+  explicit Ngram(HostPool *host_pool) : host_pool_(host_pool) {}
+
   void read_rows(const std::vector<uint64_t> &ids, uint8_t *out);
   void fill(const std::vector<uint64_t> &ids, float *u, bool decode);
 

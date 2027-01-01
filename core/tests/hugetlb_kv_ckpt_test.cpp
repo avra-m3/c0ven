@@ -20,6 +20,7 @@ namespace tested = engine::qwen4;
 #include "models/qwen4exp/model.h"
 namespace tested = engine::qwen4exp;
 #endif
+#include "prompt_fixture.h"
 #include "test_util.h"
 
 using namespace engine;
@@ -74,14 +75,6 @@ void check_private_hugetlb(uint64_t mapped_bytes, uint64_t kv_bytes) {
   EXPECT(mapped >= mapped_bytes, "expected at least %lu private huge-page bytes, got %lu", mapped_bytes, mapped);
   // KV uses MAP_POPULATE. The arena may still have untouched pages.
   EXPECT((private_kib + shared_kib) * 1024 >= kv_bytes, "expected at least %lu bytes of huge-page backing", kv_bytes);
-}
-
-bool same_candidates(const std::vector<Candidate> &a, const std::vector<Candidate> &b) {
-  if (a.size() != b.size()) return false;
-  for (size_t i = 0; i < a.size(); i++) {
-    if (a[i].token != b[i].token || std::memcmp(&a[i].logit, &b[i].logit, 4) != 0) return false;
-  }
-  return true;
 }
 
 struct TraceResult {
@@ -146,18 +139,20 @@ TraceResult run_kv_trace(const std::string &path, uint64_t kv_huge_bytes) {
   res.snaps.push_back(packed[1]);
 
   // Decode steps on slot 1 (within idx_cells and kvs -> resident hit) and slot 0.
-  int32_t tok0 = packed[0][0].token, p1_0 = long_cont.back();
-  int32_t tok1 = packed[1][0].token, p1_1 = short_run.back();
+  int32_t tok0 = packed[0][0].token, p1_0 = long_cont.back(), p2_0 = long_cont[long_cont.size() - 2];
+  int32_t tok1 = packed[1][0].token, p1_1 = short_run.back(), p2_1 = short_run[short_run.size() - 2];
   for (uint32_t d = 0; d < 3; d++) {
     const StepIn batch[2] = {
-        {0, kSeedLen + (uint32_t)long_cont.size() + d, tok0, p1_0, long_cont[long_cont.size() - 2]},
-        {1, (uint32_t)short_run.size() + d, tok1, p1_1, short_run[short_run.size() - 2]},
+        {0, kSeedLen + (uint32_t)long_cont.size() + d, tok0, p1_0, p2_0},
+        {1, (uint32_t)short_run.size() + d, tok1, p1_1, p2_1},
     };
     auto step_out = model.step(batch, 2);
     res.snaps.push_back(step_out[0]);
     res.snaps.push_back(step_out[1]);
+    p2_0 = p1_0;
     p1_0 = tok0;
     tok0 = step_out[0][0].token;
+    p2_1 = p1_1;
     p1_1 = tok1;
     tok1 = step_out[1][0].token;
   }
@@ -168,7 +163,7 @@ TraceResult run_kv_trace(const std::string &path, uint64_t kv_huge_bytes) {
   const uint32_t spare_page = npp + 100;  // unused page on slot 1 with spare_page % page_classes == 2 % page_classes
   model.copy_cells(npp + 2, spare_page, 3);
   model.set_pages(1, 2, &spare_page, 1);
-  auto miss_step = model.step(1, (uint32_t)short_run.size() + 3, tok1, p1_1, tok1);
+  auto miss_step = model.step(1, (uint32_t)short_run.size() + 3, tok1, p1_1, p2_1);
   res.snaps.push_back(miss_step);
 
   // Test read_pages / write_pages roundtrip and decode after write_pages (also invalidates L.where).
@@ -252,8 +247,10 @@ void test_c_abi_checkpoints_and_sleep(const std::string &path) {
         EXPECT(engine_poll(e, ev, 16, &got) == ENGINE_OK, "poll");
         for (uint32_t i = 0; i < got; i++) {
           EXPECT(ev[i].kind != ENGINE_EVENT_ERROR, "engine error: %s", engine_last_error(e));
-          if (ev[i].kind == ENGINE_EVENT_TOKEN && ev[i].slot == slot && n_got < max_tok)
+          if (ev[i].kind == ENGINE_EVENT_TOKEN && ev[i].slot == slot) {
+            EXPECT(n_got < max_tok, "slot %u emitted more than %u tokens", slot, max_tok);
             tokens_out[n_got++] = (int32_t)ev[i].token;
+          }
           if (ev[i].kind == ENGINE_EVENT_DONE && ev[i].slot == slot) req_done = true;
           if (ev[i].kind == ENGINE_EVENT_STEP) step_done = true;
         }
@@ -332,7 +329,7 @@ int main() {
 
   EXPECT(ref.snaps.size() == staged.snaps.size(), "snapshot count mismatch");
   for (size_t i = 0; i < ref.snaps.size(); i++) {
-    EXPECT(same_candidates(ref.snaps[i], staged.snaps[i]),
+    EXPECT(test::same_candidates(ref.snaps[i], staged.snaps[i]),
            "snapshot %zu differs between ordinary pinned KV and staged huge-page KV", i);
   }
   EXPECT(ref.ckpt0_bytes == staged.ckpt0_bytes, "checkpoint state bytes differ");

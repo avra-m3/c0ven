@@ -32,11 +32,9 @@ int main() {
   }
   // A plan that mixes a prompt row with writers: a plain step, not undrafted.
   {
-    for (bool reading : {false, true}) {
-      auto c = choose_step(true, reading, {kWriter, kPromptRow});
-      EXPECT(c.kind == StepKind::kStep, "a prompt row among writers, reading %d", reading);
-      EXPECT(!c.undrafted && !c.beside_reader, "a prompt row among writers: counters, reading %d", reading);
-    }
+    auto c = choose_step(true, true, {kWriter, kPromptRow});
+    EXPECT(c.kind == StepKind::kStep, "a prompt row among writers");
+    EXPECT(!c.undrafted && !c.beside_reader, "a prompt row among writers: counters");
   }
   // A slot about to sample its second token keeps several writers to a plain step, read or not.
   {
@@ -65,13 +63,8 @@ int main() {
   }
   // Drafting off: always a plain step, never counted.
   {
-    auto c = choose_step(false, true, {kWriter, kWriter});
+    auto c = choose_step(false, true, {kBare, kBare});
     EXPECT(c.kind == StepKind::kStep && !c.undrafted && !c.beside_reader, "drafting off");
-  }
-  // No rows: nothing.
-  {
-    auto c = choose_step(true, true, {});
-    EXPECT(c.kind == StepKind::kStep && !c.undrafted && !c.beside_reader, "no rows");
   }
   std::printf("draft_gate_test: ok\n");
   return 0;

@@ -17,6 +17,7 @@
 #include "models/nemochonk/pair.h"
 #include "models/shared/checkpoints.h"
 #include "models/shared/kv_stream.h"
+#include "models/shared/scratch_layout.h"
 
 namespace engine::nemochonk {
 namespace {
@@ -40,46 +41,85 @@ struct Recurrent {
 constexpr size_t checkpoint = gdp_layers * sizeof(Recurrent<1>);
 static_assert(sizeof(Recurrent<1>) == 2 * sizeof(Recurrent<2>));
 
-// Ordered commands reuse one allocation across mixers and tiles. GDP's projection
-// dies at the BF16 cast, before convolution writes u. Wo runs after recurrence.
-template <unsigned cards>
-struct GdpTile {
-  static constexpr auto h = GDP::heads / cards, c = GDP::C / cards, v = GDP::V / cards;
-  static constexpr uint32_t wy_steps = gdp_tile * GDP::updates;
-  static constexpr uint32_t wy_chunks = (wy_steps + 63) / 64;
-  static constexpr uint32_t wy_nch = h * (2 * GDP::key + GDP::value);
-  float channels[gdp_tile * c], z[gdp_tile * v], a[gdp_tile * h], b[gdp_tile * h * GDP::updates];
-  float gb[gdp_tile * h * (1 + GDP::updates)], raw[gdp_tile * v];
-  alignas(64) uint16_t projected[gdp_tile * c], gated[gdp_tile * v];
-  alignas(64) uint16_t wy_u16[wy_steps * wy_nch];
-  alignas(64) uint16_t wy_w16[h * wy_steps * GDP::key];
-  alignas(64) uint16_t wy_u[h * wy_steps * GDP::value];
-  alignas(64) uint16_t wy_raw16[wy_steps * h * GDP::value];
-  alignas(64) uint16_t wy_kt16[h * wy_chunks * GDP::key * 64];
-  alignas(64) float wy_gb[wy_steps * 2 * h];
-  alignas(64) float wy_gam[h * wy_chunks * 128];
+// Ordered commands reuse one allocation across mixers and tiles via ScratchLayout.
+struct GdpScratch {
+  float *channels = nullptr, *z = nullptr, *a = nullptr, *b = nullptr, *gb = nullptr, *raw = nullptr;
+  uint16_t *projected = nullptr, *gated = nullptr;
+  uint16_t *wy_u16 = nullptr, *wy_w16 = nullptr, *wy_u = nullptr, *wy_raw16 = nullptr, *wy_kt16 = nullptr;
+  float *wy_gb = nullptr, *wy_gam = nullptr;
+  uint32_t wy_chunks = 0;
 
-  static_assert(c >= GDP::E);
-  GDP::Scratch scratch() {
+  GDP::Scratch scratch() const {
     return {channels, z, a, b, channels, gb, raw, channels, projected, gated,
             wy_u16, wy_w16, wy_u, wy_raw16, wy_kt16, wy_gb, wy_gam, wy_chunks};
   }
 };
 
 template <unsigned cards>
-struct MqaTile {
-  static constexpr auto q = MQA::Q / cards;
-  float part[(cards == 2 ? kRows : 1) * MQA::parts / cards];
-  uint16_t query[tile * q], key[tile * MQA::D], value[tile * MQA::D];
-  uint16_t qt[tile * q], context[tile * q];
-  uint32_t cells[tile * MQA::budget], count[tile];
-  alignas(64) uint16_t norm[tile * MQA::E];
-  alignas(64) uint16_t iq[tile * 4 * index_dim], ik[tile * index_dim], weights[tile * 4];
-  float best[tile * MQA::budget];
-  // The score matrix follows this struct. Its stride is the current prefix length.
-  MQA::IndexScratch index() { return {norm, iq, ik, weights, reinterpret_cast<float *>(this + 1), best}; }
-  MQA::Scratch scratch() { return {part, query, key, value, qt, context}; }
+void layout_gdp(shared::ScratchLayout &L, GdpScratch &g) {
+  constexpr auto h = GDP::heads / cards, c = GDP::C / cards, v = GDP::V / cards;
+  constexpr uint32_t wy_steps = gdp_tile * GDP::updates;
+  constexpr uint32_t wy_chunks = (wy_steps + 63) / 64;
+  constexpr uint32_t wy_nch = h * (2 * GDP::key + GDP::value);
+  static_assert(c >= GDP::E);
+  g.wy_chunks = wy_chunks;
+  L.take(g.z, size_t(gdp_tile) * v);
+  L.take(g.a, size_t(gdp_tile) * h);
+  L.take(g.b, size_t(gdp_tile) * h * GDP::updates);
+  L.take(g.gb, size_t(gdp_tile) * h * (1 + GDP::updates));
+  L.take(g.raw, size_t(gdp_tile) * v);
+  L.take(g.projected, size_t(gdp_tile) * c);
+  L.take(g.gated, size_t(gdp_tile) * v);
+  // The WY prompt path and the fallback/decode channel buffer are mutually exclusive.
+  // Wo writes the FP32 partial into channels only after either path finishes.
+  L.overlay(
+      [&](auto &s) { s.take(g.channels, size_t(gdp_tile) * c); },
+      [&](auto &s) {
+        s.take(g.wy_u16, size_t(wy_steps) * wy_nch);
+        s.take(g.wy_w16, size_t(h) * wy_steps * GDP::key);
+        s.take(g.wy_u, size_t(h) * wy_steps * GDP::value);
+        s.take(g.wy_raw16, size_t(wy_steps) * h * GDP::value);
+        s.take(g.wy_kt16, size_t(h) * wy_chunks * GDP::key * 64);
+        s.take(g.wy_gb, size_t(wy_steps) * 2 * h);
+        s.take(g.wy_gam, size_t(h) * wy_chunks * 128);
+      });
+}
+
+struct MqaScratch {
+  uint32_t *cells = nullptr, *count = nullptr;
+  uint16_t *norm = nullptr, *iq = nullptr, *ik = nullptr, *weights = nullptr;
+  float *best = nullptr, *scores = nullptr;
+  float *part = nullptr;
+  uint16_t *query = nullptr, *key = nullptr, *value = nullptr, *qt = nullptr, *context = nullptr;
+
+  MQA::IndexScratch index() const { return {norm, iq, ik, weights, scores, best}; }
+  MQA::Scratch scratch() const { return {part, query, key, value, qt, context}; }
 };
+
+template <unsigned cards>
+void layout_mqa(shared::ScratchLayout &L, MqaScratch &m, uint32_t context) {
+  constexpr auto q = MQA::Q / cards;
+  L.take(m.cells, size_t(tile) * MQA::budget);
+  L.take(m.count, tile);
+  // Index selection and merge finish before attention projects Q/K/V and attends.
+  L.overlay(
+      [&](auto &s) {
+        s.take(m.norm, size_t(tile) * MQA::E);
+        s.take(m.iq, size_t(tile) * 4 * index_dim);
+        s.take(m.ik, size_t(tile) * index_dim);
+        s.take(m.weights, size_t(tile) * 4);
+        s.take(m.best, size_t(tile) * MQA::budget);
+        s.take(m.scores, std::min<uint64_t>(uint64_t(tile) * context, score_floats));
+      },
+      [&](auto &s) {
+        s.take(m.part, size_t(cards == 2 ? kRows : 1) * MQA::parts / cards);
+        s.take(m.query, size_t(tile) * q);
+        s.take(m.key, size_t(tile) * MQA::D);
+        s.take(m.value, size_t(tile) * MQA::D);
+        s.take(m.qt, size_t(tile) * q);
+        s.take(m.context, size_t(tile) * q);
+      });
+}
 
 struct ExchangeTile {
   // Round k+1's peer signal follows consumption of round k, so k+2 may reuse its destination.
@@ -110,6 +150,8 @@ struct Card {
   MQA mqa;
   size_t ngdp, nattn;
   Allocation recurrent, snapshots, attention, workspace, table, local, exchange;
+  GdpScratch gdp_scratch{};
+  MqaScratch mqa_scratch{};
   // Admission can reset a free slot while the engine thread computes another.
   ze::List list, admission;
   struct Layer {
@@ -134,7 +176,11 @@ struct Card {
 
   template <unsigned cards>
   static size_t scratch_bytes(uint32_t context) {
-    return std::max(sizeof(GdpTile<cards>), sizeof(MqaTile<cards>) + sizeof(float) * std::min(tile * context, score_floats));
+    GdpScratch g;
+    MqaScratch m;
+    shared::ScratchLayout L;
+    L.overlay([&](auto &s) { layout_gdp<cards>(s, g); }, [&](auto &s) { layout_mqa<cards>(s, m, context); });
+    return L.bytes();
   }
 
   std::vector<shared::VmRegion<ze_physical_mem_handle_t>> kv_regions;
@@ -158,6 +204,15 @@ struct Card {
                                                        : rt.alloc_host(sizeof(ExchangeTile))},
         list(rt, id, ze::List::immediate),
         admission(rt, id, ze::List::immediate) {
+    {
+      shared::ScratchLayout L(static_cast<uint8_t *>(workspace.ptr));
+      if (rt.ncards() == 2)
+        L.overlay([&](auto &s) { layout_gdp<2>(s, gdp_scratch); },
+                  [&](auto &s) { layout_mqa<2>(s, mqa_scratch, context); });
+      else
+        L.overlay([&](auto &s) { layout_gdp<1>(s, gdp_scratch); },
+                  [&](auto &s) { layout_mqa<1>(s, mqa_scratch, context); });
+    }
     auto *pages = static_cast<uint32_t *>(table.ptr);
     size_t ng = 0, na = 0;
     for (size_t i = 0; i < layers.size(); ++i) {
@@ -754,7 +809,7 @@ void Mixers::store_history(uint32_t slot, uint32_t pos, uint32_t n, const uint16
     const auto &layer = card.layers[draft_layer];
     auto kv = layer.kv;
     kv.rebase(slot);
-    auto *s = static_cast<MqaTile<1> *>(card.workspace.ptr);
+    auto *s = &card.mqa_scratch;
     for (uint32_t r = 0; r < n; r += tile, ++plan) {
       const auto rows = std::min(tile, n - r);
       plan->prompt = {rows, pos + r, 0, 0};
@@ -778,7 +833,7 @@ void Mixers::store_history(uint32_t slot, uint32_t pos, uint32_t n, const uint16
       const auto &layer = card.layers[draft_layer];
       auto kv = layer.kv;
       kv.rebase(slot);
-      auto *s = static_cast<MqaTile<2> *>(card.workspace.ptr);
+      auto *s = &card.mqa_scratch;
       auto &list = m.pair->list(c);
       const auto *input = (c ? second : first) + size_t(r) * MQA::E;
       card.mqa.store_index(list, draft_layer, rows, plan->counts, pos + r, 0, input, kv, layer.index,
@@ -812,7 +867,7 @@ void Mixers::store_history_batch(const StepPlan &batch, const uint16_t *first, c
   for (uint32_t c = 0; c < 2; ++c) {
     auto &card = *m.cards[c];
     const auto &layer = card.layers[draft_layer];
-    auto *s = static_cast<MqaTile<2> *>(card.workspace.ptr);
+    auto *s = &card.mqa_scratch;
     auto &list = m.pair->list(c);
     const auto *input = c ? second : first;
     card.mqa.store_index(list, draft_layer, batch.nrows, plan->counts, 0, 0, input, layer.kv, layer.index,
@@ -911,7 +966,7 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
       const auto sum = round + sparse;
       bool used_y2 = false;
       if (!layer.is_mqa()) {
-        auto *s = static_cast<GdpTile<count> *>(card.workspace.ptr);
+        auto *s = &card.gdp_scratch;
         auto *cache = card.state<count>(batch ? 0 : slot) + layer.gdp;
         GDP::Cache target{cache->history, cache->state, multi, card.ngdp * sizeof(Recurrent<count>)};
         if (batch && batch->window) {
@@ -934,7 +989,7 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
       } else {
         auto kv = layer.kv;
         if (!batch) kv.rebase(slot);
-        auto *s = static_cast<MqaTile<count> *>(card.workspace.ptr);
+        auto *s = &card.mqa_scratch;
         auto index = s->index();
         MQA::Selection selected{s->cells, s->count};
         if (pair) index.candidates = card.local.ptr;

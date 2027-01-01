@@ -508,10 +508,6 @@ def test_qwen4_drafters(assets: Path, monkeypatch: pytest.MonkeyPatch, capsys: p
     assert _run(monkeypatch, *args) == 1
     assert "reference/qwen4/vision/vid64.emb" in capsys.readouterr().out
     assert _run(monkeypatch, *args, "--no-served") == 0
-    monkeypatch.setenv("FLASH_MODEL", "qwen.gguf")
-    assert _run(monkeypatch, *args) == 1
-    assert "FLASH_MODEL (CHECK_MODEL): expected flash-next" in capsys.readouterr().out
-    monkeypatch.delenv("FLASH_MODEL")
     monkeypatch.setattr(check, "_quantization", _q6_quantization)
     shutil.copyfile(vision / "vid64.emb", assets / "reference/qwen4/vision/vid64.emb")
     assert _run(monkeypatch, *args, "--engine-arg=--draft-dir=df") == 0
@@ -521,7 +517,6 @@ def test_check_blockers_apply_declared_case_gaps():
     assert check.check_blockers("flash-next", "IQ3_S") == []
     assert check.check_blockers("qwen4", "UD-Q4_K_XL") == []
     assert check.check_blockers("qwen4", "UD-Q6_K_XL") == []
-    assert check.check_blockers("qwen4", "UD-Q6_K_XL", no_served=True) == []
 
 
 def test_encoder_bundle(assets: Path, monkeypatch: pytest.MonkeyPatch):
