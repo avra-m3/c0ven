@@ -14,6 +14,7 @@ from engine.api.interface import EngineFacts
 from engine.api.mock import MockEngine
 from engine.scheduler import CheckpointRule, Scheduler, SchedulerOptions
 from engine.seqstate.disk import BLOCK, BLOCK_PAGES, MIN_TOKENS, DiskTier, chain_of, entry_name, storable
+from engine.seqstate.manager import pages_for
 from tests.helpers import open_config
 
 
@@ -92,7 +93,7 @@ def fresh_tokens() -> list[int]:
 
 
 def test_a_checkpoint_evicted_for_pages_comes_back_from_disk(tmp_path: Path):
-    run = make(tmp_path, rule=marks_at(1200), pages=512)
+    run = make(tmp_path, rule=marks_at(1200), context=2048, pages=512)
     run.add(1, A, 1)
     run.until_idle()
     run.add(2, prompt(200), 1500)  # its pages need the checkpoint's
@@ -147,7 +148,7 @@ def test_a_conversations_checkpoints_share_their_blocks(tmp_path: Path):
 
 
 def test_idle_time_writes_ahead_so_an_eviction_writes_nothing(tmp_path: Path):
-    run = make(tmp_path, rule=marks_at(1200), pages=512)
+    run = make(tmp_path, rule=marks_at(1200), context=2048, pages=512)
     run.add(1, A, 1)
     run.until_idle()
     assert run.scheduler.write_ahead() == 1
@@ -232,7 +233,7 @@ def test_spread_evictions_within_a_long_prompt_do_not_spill_to_disk(tmp_path: Pa
 
 
 def test_read_back_waits_until_the_whole_request_fits(tmp_path: Path):
-    seed = make(tmp_path, rule=marks_at(1200))
+    seed = make(tmp_path, rule=marks_at(1200), context=2800)
     seed.add(1, A, 1)
     seed.until_idle()
     assert seed.scheduler.write_all() == 1
@@ -242,7 +243,7 @@ def test_read_back_waits_until_the_whole_request_fits(tmp_path: Path):
     ref.add(9, long_prompt, 20)
     ref.until_idle()
 
-    again = make(tmp_path, rule=marks_at(1200), slots=2, pages=700)
+    again = make(tmp_path, rule=marks_at(1200), slots=2, context=2800, pages=700)
     again.add(2, prompt(800, start=10), 100)  # holds 225 of 700 pages, leaving 475 (> 300, < 555)
     again.add(3, long_prompt, 20)  # needs 555 pages total; disk entry is 300 pages
     again.until_idle()
@@ -260,7 +261,7 @@ def test_read_back_shares_whole_blocks_with_an_in_memory_checkpoint(tmp_path: Pa
     ref.add(9, follow, 10)
     ref.until_idle()
 
-    run = make(tmp_path, rule=marks_at(1200, 2200), pages=600)
+    run = make(tmp_path, rule=marks_at(1200, 2200), context=2400, pages=600)
     run.add(1, p2200, 1)
     run.until_idle()
     assert run.scheduler.write_all() == 2
@@ -288,13 +289,13 @@ def test_a_preempted_short_request_refreshes_its_chain_and_finds_disk_entries(tm
     expected_tokens = ref.tokens(1)
 
     full = (*short_prompt, *expected_tokens[:310])
-    seed = make(tmp_path, rule=marks_at(1200))
+    seed = make(tmp_path, rule=marks_at(1200), context=1680)
     seed.add(1, full, 1)
     seed.until_idle()
     assert seed.scheduler.write_all() == 1
 
     small = SchedulerOptions(decode_lookahead=8, decode_batch=32)
-    again = make(tmp_path, rule=marks_at(1200), slots=2, pages=420, options=small)
+    again = make(tmp_path, rule=marks_at(1200), slots=2, context=1680, pages=420, options=small)
     again.scheduler.add(protocol.Gen(2, 400, short_prompt, protocol.Settings(temperature=0.0)), priority=0)
     again.scheduler.add(protocol.Gen(3, 500, prompt(10, start=900), protocol.Settings(temperature=0.0)), priority=1)
     again.until_idle()
@@ -413,7 +414,10 @@ def test_private_tail_blocks_distinguish_successors(tmp_path: Path):
     assert len(DiskTier(tmp_path, "t", 2**30, facts=replace(run.scheduler.facts, private_prefix_tail=False))) == 0
 
 
-def test_removing_an_entry_twice_leaves_the_blocks_it_shares(tmp_path: Path):
+def test_removing_an_entry_twice_leaves_the_blocks_it_shares(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    def unexpected_read(*_args: object) -> None:
+        pytest.fail("read pages of a removed entry")
+
     short, long, facts = two_entries(tmp_path)
     tier = DiskTier(tmp_path, "t", 2**30, facts=facts)
     entry = tier.find(short)
@@ -423,7 +427,9 @@ def test_removing_an_entry_twice_leaves_the_blocks_it_shares(tmp_path: Path):
     block0 = tmp_path / "t" / f"b-{chain_of(long)[0].hex()}.kv"
     assert block0.exists()
     assert tier.find(long) is not None
-    assert not tier.load(MockEngine(history), entry, 0, list(range(300))), "an entry already gone is not read"
+    engine = MockEngine(history)
+    monkeypatch.setattr(engine, "load_pages", unexpected_read)
+    assert not tier.load(engine, entry, 0, range(pages_for(entry.length)))
     again = DiskTier(tmp_path, "t", 2**30, facts=facts)
     assert again.find(long) is not None
     assert again.find(short) is None
@@ -513,14 +519,14 @@ def test_write_all_writes_what_write_ahead_could_not(tmp_path: Path):
 
 
 def test_room_for_a_read_back_writes_another_checkpoint_without_losing_the_entry(tmp_path: Path):
-    seed = make(tmp_path, rule=marks_at(1200))
+    seed = make(tmp_path, rule=marks_at(1200), context=2048)
     seed.add(1, A, 1)
     seed.until_idle()
     assert seed.scheduler.write_all() == 1
     assert seed.scheduler.disk is not None
     one = seed.scheduler.disk.total
 
-    run = make(tmp_path, rule=marks_at(1200), pages=512, cap=one + one // 2)
+    run = make(tmp_path, rule=marks_at(1200), context=2048, pages=512, cap=one + one // 2)
     run.add(2, prompt(1300, start=97), 1)  # an in-memory checkpoint the read-back must evict for its pages
     run.until_idle()
     run.add(3, follow_up(), 20)
