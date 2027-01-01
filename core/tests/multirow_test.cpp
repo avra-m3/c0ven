@@ -12,19 +12,23 @@
 
 using namespace engine;
 
-static void check_decoder(ggml_type type, int width) {
+static void check_decoder(ggml_type type, int width, bool packed_decoder) {
   const auto *tr = ggml_get_type_traits(type);
   const auto decode = row_decoder_for(type);
+  EXPECT(decode && (decode != tr->to_float) == packed_decoder, "%s: wrong decoder", ggml_type_name(type));
   const size_t bytes = ggml_row_size(type, width);
   std::vector<uint8_t> packed(bytes + 2);
-  std::vector<float> want(width + 2, -1), got(width + 2, -1);
   std::mt19937 rng(13);
-  for (unsigned i = 0; i < 256; ++i) {
-    for (auto &b : packed) b = rng();
-    tr->to_float(packed.data() + 2, want.data() + 1, width);
-    decode(packed.data() + 2, got.data() + 1, width);
-    EXPECT(!std::memcmp(want.data(), got.data(), want.size() * sizeof(float)),
-           "%s, width %d: row %u differs from to_float", ggml_type_name(type), width, i);
+  for (auto &b : packed) b = rng();
+  if (packed_decoder) {
+    std::vector<float> want(width + 2, -1), got(width + 2, -1);
+    for (unsigned i = 0; i < 256; ++i) {
+      tr->to_float(packed.data() + 2, want.data() + 1, width);
+      decode(packed.data() + 2, got.data() + 1, width);
+      EXPECT(!std::memcmp(want.data(), got.data(), want.size() * sizeof(float)),
+             "%s, width %d: row %u differs from to_float", ggml_type_name(type), width, i);
+      for (auto &b : packed) b = rng();
+    }
   }
   Pool pool(2);
   const size_t rows = 65536 / width + 3;
@@ -43,11 +47,17 @@ int main() {
   if (const std::string missing = missing_cpu_features(ENGINE_CPU_FEATURES); !missing.empty())
     return test::skip("the CPU lacks " + missing + ", which the tests' ggml build uses");
   ggml_cpu_init();
-  check_decoder(GGML_TYPE_IQ4_NL, 160);
-  check_decoder(GGML_TYPE_IQ4_XS, 2560);
-  check_decoder(GGML_TYPE_Q8_0, 128);
-  check_decoder(GGML_TYPE_Q4_0, 32);
-  if (!dot_rows_for(GGML_TYPE_IQ2_S)) return test::skip("no AVX2, FMA or F16C");
+  const std::string missing = missing_cpu_features("avx2,fma,f16c");
+  const bool packed = missing.empty();
+  check_decoder(GGML_TYPE_IQ4_NL, 160, packed);
+  check_decoder(GGML_TYPE_IQ4_XS, 2560, packed);
+  check_decoder(GGML_TYPE_Q8_0, 128, packed);
+  check_decoder(GGML_TYPE_Q4_0, 32, false);
+  EXPECT(dot_rows_for(GGML_TYPE_Q8_0) == nullptr, "a type without a multi-row path returned a function");
+  if (!packed) {
+    EXPECT(dot_rows_for(GGML_TYPE_IQ2_S) == nullptr, "multi-row function without its CPU features");
+    return test::skip("the packed dot products require " + missing);
+  }
   std::mt19937 rng(7);
   std::normal_distribution<float> normal(0.0f, 1.0f);
   // Gate and up types are rows of 2,560 values; down's IQ4_NL and Q2_0 are 320 or 640, a card's half of K or all of it.
@@ -90,7 +100,6 @@ int main() {
     EXPECT(wrong == 0, "%s, K %d: %u sums differ from vec_dot", ggml_type_name(c.type), c.K, wrong);
     std::printf("%s, K %d: 1 to %d rows, same bits as vec_dot\n", ggml_type_name(c.type), c.K, RMAX);
   }
-  EXPECT(dot_rows_for(GGML_TYPE_Q8_0) == nullptr, "a type without a multi-row path returned a function");
   std::printf("multirow_test: ok\n");
   return 0;
 }
