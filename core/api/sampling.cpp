@@ -95,7 +95,16 @@ int32_t SampleProposals::pick(uint32_t request, uint32_t position, const std::ve
   if (request >= requests_.size() || candidates.empty()) throw std::invalid_argument("invalid proposal sampler input");
   DraftSampling &s = requests_[request];
   const auto [token, probability] = sample_p(candidates, s.settings, position, s.history);
-  if (!(probability >= min_probability_)) return kNoToken;
+  if (!(probability >= min_probability_)) {
+    if (s.keep_stop && s.count < s.confidence.size()) {
+      // A sampled pick may not be the logit leader. Temper the leader's score with the pick's own probability.
+      const double q = match_chance(candidates, s.agreement, token == s.previous);
+      s.stopped = token;
+      s.confidence[s.count] = probability;
+      s.match[s.count] = std::sqrt(probability * q);
+    }
+    return kNoToken;
+  }
   if (s.count < s.confidence.size()) {
     if (s.agreement >= 0) s.match[s.count] = match_chance(candidates, s.agreement, token == s.previous);
     s.previous = token;

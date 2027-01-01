@@ -40,6 +40,7 @@ void Runtime::init_dflash(shared::DfFeature feature, Transition *tx) {
   dfc_ = tx ? tx->source.dfc_ : read_df_config(opt_.draft_dir, feature);
   if (tx) tx->move.drain.host(tx->source.df_vocab_.ids.size() * sizeof(uint32_t));
   df_vocab_ = tx ? tx->source.df_vocab_ : shared::DraftVocab::read(opt_.draft_dir, shape_.vocab);
+  full_vocabulary = df_vocab_.ids.empty();
   if (shape_.embd != dfc_.shape.embd)
     throw std::runtime_error("DFlash 2 reads hidden states of " + std::to_string(dfc_.shape.embd) +
                              " values; the model's are " + std::to_string(shape_.embd));

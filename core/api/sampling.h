@@ -34,6 +34,8 @@ struct DraftSampling {
   double agreement = -1;  // negative unless a lone writer may choose a verification prefix
   std::array<double, STEP_MAX_RUN - 1> match{};  // conditional on all earlier picks matching
   int32_t previous = kNoToken;
+  bool keep_stop = false;
+  int32_t stopped = kNoToken;  // not part of the proposal; its scores, if kept, are at count
 };
 
 class SampleProposals final : public ProposalSampler {

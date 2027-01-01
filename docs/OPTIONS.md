@@ -59,7 +59,8 @@ n-gram table in RAM or leaves it in the file. By default it is in RAM when the h
 `python -m engine --help` lists the engine flags.
 
 `--engine-arg=--fixed-work` is for the [single-request speed check](TESTING.md#reading-a-comparison).
-It keeps expert swaps on their fixed schedule and ignores measured window and scheduler costs.
+It keeps expert swaps on their fixed schedule, ignores measured window and scheduler costs
+and disables [adaptive DFlash depth](DESIGN.md#one-writer).
 It does not guarantee identical tokens. Use `--deterministic` for token checks.
 
 <a id="qwen-card-groups"></a>

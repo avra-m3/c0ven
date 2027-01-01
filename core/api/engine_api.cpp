@@ -76,7 +76,7 @@ enum DraftStop : uint8_t {
   kStopMax,    // reached draft_max
   kStopShare,  // reached the fewer drafts the round's share of the window's rows gave it
   kStopP,      // a draft fell below draft_min_p
-  kStopChoice, // reached the shorter length chosen by the scheduler, below its share of the rows
+  kStopChoice, // the core chose this length below draft_max, including a pick past the default floor
 };
 
 // engine_stats' counters by a draft's position in its slot's run, 1 to kDepths (a run holds STEP_MAX_RUN rows).
@@ -111,6 +111,8 @@ struct Slot {
   engine::SingleDrafts single;
   std::array<double, kDepths> confidence{}, match{};  // sampler probabilities and estimated matches
   bool single_block = false;    // the held proposal came from a lone decode pass
+  double block_ms = 0;          // price at proposal time, zero until the requested width is timed
+  int32_t stopped = kNoToken;   // the first pick below the default stop, outside drafts
   uint32_t asked = 0;           // the drafts asked of the draft layer for drafts, which may hold fewer
   uint64_t choice = 0;          // the trial's choice that shared out drafts (TrialPick); 0 for drafts made otherwise
   bool lookup_round = false;    // drafts holds the lookup's drafts
@@ -214,8 +216,11 @@ struct engine_ctx {
   uint32_t shared_turns = 0;    // its choices by choose_shared_drafts, whose close slots take turns; under mu
   engine::WindowTimes window_times;  // decode steps of one slot and rounds of any number, by their rows
   bool adaptive_depth = false;
+  bool adaptive_stop = false;
   engine::RoundTimes single_windows;  // lone verification, by rows actually checked and expert misses
-  engine::WindowTimes single_blocks;  // lone proposal passes, by rows requested including the anchor
+  // The draft pass includes confirmation. A plain step has no pending window commit.
+  bool after_round = false;
+  engine::RoundTimes single_blocks[2];  // by rows requested including the anchor, after a step or a round
   // Equal row counts can cost different amounts when split between different numbers of writers.
   // The providers without adaptive depth share the original timing history at index zero.
   struct SharedTimes {
@@ -254,7 +259,10 @@ struct engine_ctx {
     }
     if (timing.size() == kTimingRing) timing.pop_front();
     timing.push_back(t);
-    if (t.kind == ENGINE_TIMING_DECODE || t.kind == ENGINE_TIMING_ROUND) step_end_ns = t.end_ns;
+    if (t.kind == ENGINE_TIMING_DECODE || t.kind == ENGINE_TIMING_ROUND) {
+      step_end_ns = t.end_ns;
+      after_round = t.kind == ENGINE_TIMING_ROUND;
+    }
   }
 
   bool media(int32_t tok) const { return engine::is_media(image_shape, tok); }
@@ -456,9 +464,12 @@ struct engine_ctx {
            (adaptive_depth || (audit_picks && drafter->adaptive_block_depth()));
   }
 
+  bool alone() const { return writing_at_start == 1 && writing_slots() == 1 && !reading(); }
+
   void request_draft(DraftSequence seq, uint32_t most, std::vector<int32_t> hist) {
     Slot &sl = slots[seq.slot];
     engine::DraftRequest request{seq, sl.fed, sl.next, most};
+    const bool solo = adaptive_depth && single_block(request) && !penalised(sl.settings) && alone();
     if (adaptive_depth && most == STEP_MAX_RUN - 1 && writers <= 1 &&
         !penalised(sl.settings) && sl.settings.max_tokens - sl.generated > most &&
         sl.fed + most < std::min(info.max_ctx, mapped_cells(seq.slot)) && writing_slots() == 1 && !reading()) {
@@ -468,13 +479,16 @@ struct engine_ctx {
         sl.lookup_round = true;
         return;  // advance_drafts still sends the confirmed rows, without a proposal request.
       }
+      if (solo) request.max_tokens = sl.single.request(sl.odds, single_windows, single_blocks[after_round]);
     }
     requests.push_back(request);
     if (audit_picks && writers == 1)
       std::fprintf(stderr, "DEPTH %u %u %u\n", seq.slot, sl.generated, requests.back().max_tokens);
     sampling.push_back({sl.settings, std::move(hist)});
-    if (adaptive_depth && single_block(requests.back()) && !penalised(sl.settings))
+    if (solo) {
       sampling.back().agreement = sl.single.agreement();
+      sampling.back().keep_stop = adaptive_stop;
+    }
   }
 
   std::vector<engine::Proposal> advance_drafts(engine::TargetRows target) {
@@ -500,10 +514,21 @@ struct engine_ctx {
         stop = reached(p.tokens.size(), r.max_tokens, share_limit((uint32_t)requests.size(), r.max_tokens));
       sl.set_drafts(std::move(p.tokens), r.max_tokens, stop, choice_id);
       if (single_block(r) && stop != kStopNone && sampling[i].count == sl.drafts.size()) {
-        sl.single_block = true;
+        sl.single_block = !adaptive_depth || (sampling[i].agreement >= 0 && alone());
         sl.confidence = sampling[i].confidence;
         sl.match = sampling[i].match;
-        if (adaptive_depth) single_blocks.add(1 + r.max_tokens, (now_ns() - step_end_ns) * 1e-6);
+        // This pick did not go through the provider's proposal checks.
+        const int32_t pick = sampling[i].stopped;
+        sl.stopped = stop == kStopP && sl.drafts.size() < sl.asked && pick >= 0 && (uint32_t)pick < info.vocab
+                         ? pick
+                         : kNoToken;
+        sl.block_ms = 0;
+        if (adaptive_depth && sl.single_block && single_fits(r.sequence.slot, r.anchor_pos)) {
+          auto &blocks = single_blocks[after_round];
+          const uint32_t rows = 1 + r.max_tokens;
+          blocks.add_solo(rows, (now_ns() - step_end_ns) * 1e-6, 0);
+          if (blocks.timed(rows)) sl.block_ms = blocks.ms(rows);
+        }
       }
     }
   }
@@ -513,6 +538,25 @@ struct engine_ctx {
     return pos + slots[s].asked < std::min(info.max_ctx, mapped_cells(s));
   }
 
+  // Only decide after lookup has declined and the writing slots are known. Leave the proposal
+  // intact: even a plain step can tell us whether its first omitted prediction would have matched.
+  uint32_t verify_depth(uint32_t s) {
+    Slot &sl = slots[s];
+    const uint32_t n = (uint32_t)sl.drafts.size();
+    if (!adaptive_depth || !sl.single_block) return n;
+    if (!alone() || !single_fits(s, sl.fed)) {
+      sl.single_block = false;
+      return n;
+    }
+    const uint32_t room = sl.settings.max_tokens - sl.generated - 1;
+    if (n > room) return n;
+    const double next = n < room && sl.stopped != kNoToken ? sl.match[n] : 0;
+    double commit_ms = 0;
+    if (!n && next && single_blocks[0].timed(STEP_MAX_RUN) && single_blocks[1].timed(STEP_MAX_RUN))
+      commit_ms = std::max(0.0, single_blocks[1].ms(STEP_MAX_RUN) - single_blocks[0].ms(STEP_MAX_RUN));
+    return sl.single.choose(std::span(sl.match).first(n), single_windows, sl.block_ms, next, commit_ms);
+  }
+
   // Only a lone pass followed by its own verification measures a depth. A page boundary is not a rejection.
   void observe_single(uint32_t s, uint32_t verified, uint32_t accepted, uint64_t ns, uint32_t misses,
                       uint32_t fed_before, uint32_t gen_before, uint32_t emitted, int omitted_match = -1) {
@@ -520,13 +564,20 @@ struct engine_ctx {
     if (!sl.single_block) return;
     if (audit_picks) {
       std::fprintf(stderr, "VERIFY %u %u %u %u", s, gen_before, verified, accepted);
-      for (size_t i = 0; i < sl.drafts.size(); i++) std::fprintf(stderr, " %.9g", sl.confidence[i]);
+      for (size_t i = 0; i < std::max<size_t>(verified, sl.drafts.size()); i++)
+        std::fprintf(stderr, " %.9g", sl.confidence[i]);
       std::fprintf(stderr, "\n");
       std::fprintf(stderr, "OUTCOME %u %u %u %d\n", s, gen_before, emitted, omitted_match);
     }
     if (!adaptive_depth || !single_fits(s, fed_before)) return;
-    single_windows.add(1 + verified, ns * 1e-6, misses);
-    sl.single.add(verified, accepted, emitted);
+    const bool cheaper = single_windows.add_solo(1 + verified, ns * 1e-6, misses);
+    sl.single.add(verified, accepted, emitted, omitted_match, sl.asked, sl.block_ms, cheaper);
+    // With no extra row the last emitted token is the bonus, including on a plain step.
+    const size_t n = sl.drafts.size();
+    if (n && emitted && (verified || omitted_match >= 0))
+      sl.single.first(verified ? accepted > 0 : omitted_match == 1);
+    if (sl.stopped != kNoToken && emitted > n)
+      sl.single.boundary(sl.match[n], verified > n ? accepted > n : sl.next == sl.stopped);
   }
 
   // The drafts each row's slot of a step or round of several slots may make for the next: kSharedDrafts each of
@@ -930,17 +981,19 @@ struct engine_ctx {
       // gives more tokens in it (api/draft_gate.h, docs/adr/0071-writers-draft-while-a-slot-reads-its-prompt.md).
       std::vector<engine::GateRow> gate;
       std::vector<std::vector<int32_t>> ds;
+      const uint32_t verify = rows.size() == 1 ? verify_depth(who[0]) : 0;
       for (uint32_t s : who) {
         const Slot &w = slots[s];
-        gate.push_back({w.fed >= w.prompt.size(), w.generated, !w.drafts.empty()});
+        gate.push_back({w.fed >= w.prompt.size(), w.generated, rows.size() == 1 ? verify > 0 : !w.drafts.empty()});
         ds.push_back(w.drafts);
       }
       choice = engine::choose_step(drafter != nullptr, reading(), gate);
       if (choice.kind != engine::StepKind::kStep) {
         stats.reading_rounds += choice.beside_reader;
-        if (choice.kind == engine::StepKind::kRound)
-          round(std::move(lk), plan, seq[0], rows[0], ds[0]);
-        else
+        if (choice.kind == engine::StepKind::kRound) {
+          if (verify > ds[0].size()) ds[0].push_back(sl.stopped);
+          round(std::move(lk), plan, seq[0], rows[0], ds[0], verify);
+        } else
           rounds(std::move(lk), plan, std::span(seq.data(), rows.size()), rows, ds);
         return;
       }
@@ -970,9 +1023,6 @@ struct engine_ctx {
         uint32_t s = who[i];
         Slot &sl = slots[s];
         if (!current(seq[i])) continue;
-        // A probability stop before the first draft still costs a one-row decode.
-        if (rows.size() == 1 && choice.undrafted)
-          observe_single(s, 0, 0, t1 - t0, misses, sl.fed, sl.generated, 1);
         if (choice.undrafted && sl.drafts.empty() && sl.draft_stop == kStopP && sl.asked > 0)
           sl.odds.layer_round(0, 0, sl.asked, 0, true);
         sl.tokens.push_back(rows[i].token);
@@ -985,6 +1035,12 @@ struct engine_ctx {
         if (sl.fed == sl.prompt.size()) emit({ENGINE_EVENT_PROMPT, s, kNoToken, sl.fed});
         if (sl.fed > sl.prompt.size()) sl.stats.steps++;  // the row was one of its own tokens
         produce(s, out[i]);
+        if (rows.size() == 1 && choice.undrafted) {
+          const int match = sl.drafts.empty() ? -1 : int(sl.drafts.front() == sl.next);
+          if (!sl.drafts.empty())
+            sl.odds.layer_round(0, 0, sl.asked, (uint32_t)sl.drafts.size(), sl.draft_stop == kStopP);
+          observe_single(s, 0, 0, t1 - t0, misses, rows[i].pos, sl.generated - 1, 1, match);
+        }
         sl.clear_drafts();
         if (drafter) confirm_draft(seq[i], (uint32_t)i, 1, sl.next);
       }
@@ -1018,20 +1074,12 @@ struct engine_ctx {
   // drafts verified in one window; the drafts accepted while each equals the token sampled after the row before it,
   // and the next token after them; the accepted rows committed; the draft layer catches up and drafts again.
   void round(std::unique_lock<std::mutex> gate, uint32_t plan, DraftSequence seq, StepIn row0,
-             const std::vector<int32_t> &drafts) {
+             const std::vector<int32_t> &drafts, uint32_t verify) {
     const uint32_t s = row0.slot, p = row0.pos;
-    uint32_t k = (uint32_t)std::min<size_t>(drafts.size(), info.max_ctx - 1 - p);
+    const bool trimmed = verify < drafts.size();
+    uint32_t k = std::min(verify, info.max_ctx - 1 - p);
     k = std::min<uint32_t>(k, STEP_MAX_RUN - 1);
     k = std::min(k, mapped_cells(s) - 1 - p);  // decode checked p under the same lock
-    // Wait until lookup has declined and we know another writer did not join.
-    Slot &held = slots[s];
-    bool trimmed = false;
-    if (adaptive_depth && held.single_block && !penalised(held.settings) && k == drafts.size() &&
-        single_fits(s, p) && held.settings.max_tokens - held.generated > k &&
-        single_blocks.timed(1 + held.asked)) {
-      k = held.single.choose(std::span(held.match).first(k), single_windows, single_blocks.ms(1 + held.asked));
-      trimmed = k < drafts.size();
-    }
     std::vector<StepIn> rows{row0};
     for (uint32_t j = 0; j < k; j++) rows.push_back(row_after(rows.back(), drafts[j]));
     const uint64_t t0 = now_ns();
@@ -1058,9 +1106,11 @@ struct engine_ctx {
       Slot &sl = slots[s];
       if (!current(seq)) return;
       count_round(rows.size(), t1 - t0, ss);
+      const bool extended = drafts.size() > sl.drafts.size();
       const bool prob_stop = sl.draft_stop == kStopP;
       const uint32_t fed_before = sl.fed, gen_before = sl.generated;
       if (trimmed) sl.draft_stop = kStopChoice;
+      if (extended) sl.draft_stop = k == draft_max ? kStopMax : kStopChoice;
       count_run(sl, sl.lookup_round, k, a, trimmed ? k : drafts.size());
       for (uint32_t j = 0; j <= a; j++) sl.tokens.push_back(rows[j].token);
       sl.fed = p + a + 1;
@@ -1073,7 +1123,9 @@ struct engine_ctx {
       if (sl.lookup_round)
         sl.odds.lookup_round(a, k);
       else {
-        if (k || sl.asked) sl.odds.layer_round(a, k, sl.asked, (uint32_t)drafts.size(), prob_stop);
+        // Other writers cannot use a pick below the floor. Price only what the provider offered them.
+        const uint32_t made = (uint32_t)sl.drafts.size();
+        if (k || sl.asked) sl.odds.layer_round(std::min(a, made), std::min(k, made), sl.asked, made, prob_stop);
         // A terminal bonus still reveals the first omitted result. No later pick was emitted.
         const int omitted_match = trimmed && emitted > k ? int(drafts[k] == picks[k]) : -1;
         observe_single(s, k, a, t1 - t0, adaptive_depth ? ss.distinct_misses : ss.misses, fed_before, gen_before,
@@ -1564,6 +1616,7 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
     e->fixed_work = (config->flags & ENGINE_CONFIG_FIXED_WORK) != 0;
     if (e->drafter) {
       e->adaptive_depth = !e->fixed_work && !config->draft_max && e->drafter->adaptive_block_depth();
+      e->adaptive_stop = e->adaptive_depth && config->draft_min_p == 0 && e->drafter->adaptive_stop();
       e->draft_max = config->draft_max ? std::min({config->draft_max, (uint32_t)STEP_MAX_RUN - 1,
                                                    e->drafter->max_tokens()})
                                        : e->drafter->default_tokens();
@@ -2206,6 +2259,18 @@ engine_status engine_reshard(engine_ctx *e, const engine_target *target, engine_
     for (size_t i = 0; i < e->slots.size(); ++i)
       e->mapped[i] = e->queued_mapped[i] = uint32_t(move.tables[i].size());
     e->drafter = e->model->drafter();
+    if (e->adaptive_depth) {
+      e->window_times = {};
+      e->single_windows = {};
+      for (auto &times : e->single_blocks) times = {};
+      for (auto &times : e->shared_times) times = {};
+      for (auto &trial : e->trials) trial = {};
+      e->trial_pick = {};
+      for (auto &sl : e->slots) {
+        sl.single = {};
+        sl.single_block = false;
+      }
+    }
     e->checkpoint_bytes = e->model->slot_state_bytes();
     for (size_t i = 0; i < e->checkpoints.size(); ++i) {
       e->checkpoints[i].data = move.converted[i];

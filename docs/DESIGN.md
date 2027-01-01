@@ -488,9 +488,10 @@ records. Python adds them up and formats them.
 The core also keeps counters since open, `engine_stats` in [`include/engine_api.h`](../include/engine_api.h): plans
 and the engine thread's time in them; prompt chunks and windowed pieces with their rows and time; decode steps that
 verified no drafts, with their rows, time, the experts the CPU computed and the layers that missed; draft rounds the
-same; the steps whose rows all wrote and had no drafts, and of those and of the rounds, the ones run while another slot
-read its prompt; and each slot's run in a round by the source of its drafts, the draft layer or the slot's own tokens, with the
-drafts verified and accepted and the rounds' time; swap rounds run and skipped, experts swapped and time in rounds; stalls,
+same; plain steps with drafting on and all rows writing, including steps that decline a proposal; of those and of
+the rounds, the ones run while another slot read its prompt; and each slot's run in a round by the source of its
+drafts, with drafts verified and accepted and the rounds' time; swap rounds run and skipped, experts swapped and time
+in rounds; stalls,
 checkpoints and restores; the n-gram table's rows, cache hits and SSD reads; and the experts cached per layer at the
 last plan's end, beside the fewest the load keeps room for (ADR-0045). Each counter is one addition where the timing record is already written, so the step pays nothing
 that a measurement could see.
@@ -499,13 +500,16 @@ Further counters say where the decode time goes ([ADR-0075](adr/0075-counters-fo
 `draft_passes` and `draft_ns` sum the `ENGINE_TIMING_DRAFT` records: the sampling and the draft layer's pass after a
 step or round. For the draft layer's drafts, `layer_drafts_1` to `_7` count the drafts verified at each position of a
 slot's run and `layer_accepted_1` to `_7` those accepted there, so `layer_accepted_n / layer_drafts_n` is the share of
-runs that verified n drafts whose first n were all accepted. `layer_stop_max`, `layer_stop_share`, `layer_stop_p` and
-`layer_stop_choice` count, of the same runs, those whose drafting reached `draft_max`, those that reached the fewer
-drafts the round's share gave the slot (or whose window held fewer rows than its drafts), those that stopped at a draft
-below `draft_min_p`, and those that reached the shorter length the core chose below the slot's share and `draft_max`.
-The rest stopped at the context's end or the slot's pages. A run of drafts from the slot's own tokens
-counts in none of these. `engine_read_stats` copies them out, awake or asleep; `engine_read_slot_stats` gives one
-admitted slot's: its steps, rounds, drafts and the accepted ones, and the part from its own tokens
+runs that verified at least n drafts whose first n were all accepted. These counters reflect what the verifier
+checked, including a below-floor pick if verified, and can count matches past the last emitted token.
+The `layer_stop_*` counters classify layer runs by what limited verification: the effective `draft_max`,
+the slot's share of the window, the probability floor, or a shorter request or verification limit chosen
+by the core. An added below-floor pick counts as `layer_stop_max` if it reaches the effective limit and as
+`layer_stop_choice` otherwise. A run cut by the context or mapped pages has no stop reason unless sharing
+the window shortens it further. Each slot in a shared round counts as a run, even if it verifies no
+drafts. Plain steps and lookup runs do not count.
+`engine_read_stats` copies the counters out, awake or asleep. `engine_read_slot_stats` gives one admitted slot's
+steps, rounds, drafts and accepted drafts, including the part from its own tokens
 ([ADR-0049](adr/0049-counters-in-the-core-read-by-a-snapshot-call.md)).
 
 The engine process answers `STATS` with the core's counters, the scheduler's (the requests waiting, reading and
@@ -685,9 +689,9 @@ share of the prompt steps' time, so a round gives them more tokens in the same t
 ([ADR-0071](adr/0071-writers-draft-while-a-slot-reads-its-prompt.md), `core/api/draft_gate.h`). A step whose rows
 include a prompt token, and a writer's row in a prompt chunk, run no drafts. A draft is accepted while it
 equals what the main model samples at its place, and the main model samples one more token after the accepted ones. The
-accepted rows are committed, and the draft layer reads them and drafts again. Drafting stops at a draft whose
-probability under the request's sampler is below 0.5. Drafts never change the tokens, because the main model samples
-every one.
+accepted rows are committed, and the draft layer reads them and drafts again. The draft layer stops at
+the first pick below its probability floor under the request's sampler. The main model samples every
+token, including any pick the verifier checks at that boundary.
 
 With the default DFlash 2 depth, each writer count has its own target and drafter times. A shared
 window counts each CPU expert once per layer when estimating cost, even when several rows use it.
@@ -704,18 +708,58 @@ exceed 75% of any timed width's mean duration. The plain-step guard uses the unc
 `DraftOdds::layer_round` tracks requested, generated, verified and accepted drafts separately.
 A probability stop before the first draft counts as a failed attempt. A verification cut does not.
 
-By default a lone writer asks DFlash 2 for seven predictions unless lookup supplies them first.
-The mask rows attend to each other, so removing the last rows before drafting can change even
-the first prediction. After the probability cutoff the core keeps the proposal intact until it
-knows that the slot still writes alone and will use the proposal rather than a lookup.
-An explicit `engine_config.draft_max` or a fixed-work check disables this cut.
+#### One writer
+
+At default DFlash 2 depth, a lone writer first chooses how many predictions to request, then
+which prefix to verify ([ADR-0142](adr/0142-price-drafts-and-verification-separately.md)).
+An explicit `engine_config.draft_max` or a fixed-work check disables both choices. So do sampling penalties
+with `penalty_last_n` above zero and a nonneutral repeat, frequency or presence setting.
+Both choices require a decode pass with no other active slot. A new writer can join after the request.
+In that case the shared window takes the drafts already made. It supplies no solo timing.
+Changing the active cards clears the solo times and history, shared window prices and trials.
+
+The usual request is seven predictions. Removing mask rows can change even the first pick.
+The core times real requests by width, including the anchor, separately after a plain step and
+after a window. Both include confirmation of the preceding rows. Only a window has a pending
+commit. The target has its own times by rows verified, adjusted for distinct CPU expert misses.
+After a drop in cost the full-width controls may be far apart. Two consecutive samples of one
+timed width reset its price to the second sample if each took less than two thirds of its
+then-current mean time with at least its mean misses. A draft pass counts zero misses here.
+
+Before drafting, `DraftOdds::place_expected` adds the probabilities of making and matching
+through each position. A match at the first missing position is unknown when the block runs
+out. The core keeps room for two predictions past the longest match in the last eight attempts.
+It asks for seven on the first eight attempts and every eighth thereafter. It also does so if a
+recent short request matched to its limit or a bonus matched the first omitted draft. It can
+shorten a request only when the full block would fit in the output and mapped context.
+
+For each length from three to six, the first omitted match must have probability at most 5%.
+The core divides one plus expected matches by the block time plus the target time. It prices
+the full block at the mean target cost of full requests in the last eight attempts, and gives
+it at least their mean matches. A shorter block can leave more drafts above the floor. Charge
+the higher of the full and short requests' mean target costs. Only the verifier can claim the
+saving from a shorter check. Short requests get at most their own mean matches, with one
+observation at the prefix estimate. A short request that matched to its limit or whose bonus
+matched an omitted draft does not update these averages. Each update gives prior matches and
+verification widths 0.9 times their weight. A measured alternative must beat seven by more than 2%.
+
+The core can try the shortest safe request. Trials come in pairs, then wait at least 30 attempts.
+To price a trial, scale the full pass time in proportion to the rows. For more than three
+predictions use at least the measured time for three if known. Even at that optimistic price
+the saving must cover the margin and two lost matches per 32 attempts, one for each trial.
+After 64 attempts without a short request the core can try one again without the lower bound.
+
+The core keeps the proposal intact until lookup declines and the writer still runs alone.
+Changing the verification depth needs room for the whole request in the mapped context and for
+the proposal and its bonus in the output. Adding a pick takes one more output token of room.
 
 For a request without penalties, `match_chance` estimates the chance of a match if the target
 reaches that prediction. The inputs are the gap between the two highest logits (at most six,
 six for a single candidate), the entropy in nats of the returned candidates before sampling,
 whether the pick repeats the preceding pick in this block and the request's recent agreement.
-`SingleDrafts` keeps the last eight nonempty solo blocks. Only emitted matches and the first
-emitted mismatch count as checks. Agreement is `(matches + 2) / (checks + 3)`.
+`SingleDrafts` keeps the last eight solo blocks with known outcomes. Only emitted matches and the
+first emitted mismatch count. A bonus can test the first omitted pick even when no draft was
+verified. Agreement is `(matches + 2) / (checks + 3)`.
 Timing estimates are shared across requests; agreement is not.
 
 The coefficients in `sampling.cpp` are a logistic fit, shared across models. To reproduce it,
@@ -727,22 +771,61 @@ coefficient norm excluding the intercept. Round to three decimal places. The fit
 and top-p 0.95 for `long-gen`, `code-cbug` and `tool-result`, greedy for the others. A different
 model file or expert placement can change the labels.
 
-Multiplying these chances through each position gives the chance of accepting that whole prefix.
-One plus the sum of the prefix chances gives the expected tokens delivered. For a prefix of `k`
-drafts, divide that expectation by the full draft pass time plus the time to verify `k + 1` rows,
-including the anchor. The core chooses the fastest measured prefix only if it beats full verification
-by more than 2%. Both verification widths and the draft pass need at least two timings each.
+Multiplying the chances through position `i` gives the chance `P[i]` of accepting that whole prefix.
+Verifying `k` drafts takes `k + 1` target rows and delivers an expected `1 + sum(P[1..k])` tokens.
+The block is already paid for. A cut must save the time to replace the expected lost tokens, plus
+2% of the combined block and shorter target time. The replacement cost per token is the total estimated cost
+of up to eight recent passes, empty proposals included, divided by the sum of one token plus
+accepted matches per pass. A match counts only if its token was emitted.
+The draft pass and both target widths need two timings each for a cost comparison. Charge a
+different target width at least its observed mean time, even if the miss adjustment predicts less.
 
-Every cut retains at least two drafts. The estimated chance of accepting through the first omitted
-draft must be at most 5%. The core checks the first four eligible nonempty proposals and every eighth
-in full. It does not cut unless the requested block fits the mapped context and the output budget
-can hold the generated proposal plus its bonus.
+The chance of matching through the first omitted pick must be at most 5%. The core does not cut
+the first four checks with known outcomes or every eighth such check. A matching omitted pick
+keeps verification at the proposed depth on the next eight attempts.
+The core can try a prefix of at least two drafts if no safe shorter width has two timings.
+It avoids a trial if even a narrower timed verification would miss the 2% margin at the fitted
+prices. A measured or inferred price can go stale. If no cut pays and the last eight attempts
+each verified at least the current proposal length and accepted fewer than the trial length,
+the core can retry that prefix. It finishes a partial timing first. Otherwise it tries the
+shortest eligible prefix. Attempts count even when their timings are lost. After a pair,
+the next 30 checks cannot probe.
 
-If no shorter prefix of at least two drafts has two timings, the core can probe a shorter width under
-the same confidence and capacity limits. It finishes a partial timing first, otherwise it tries the
-shortest safe prefix. Each attempt counts even if the timing is lost. After a pair of attempts the
-next 30 eligible checks cannot probe. Once a shorter width is measured, only the rate comparison
-can shorten verification.
+A plain step is also a candidate after four consecutive first misses. For this comparison alone,
+the first match estimate is at most `2 / (3 + misses)`, with the count capped at 64. The same
+factor reduces the expected matches lost further down the block. Only known outcomes of first
+picks at or above the floor count.
+
+The core never tries a plain step or a one-draft cut without a measured price. If neither a
+cut nor a longer probe pays, it can retime one of those two widths after eight known mismatches
+at or before the first omitted pick. If both trials are due, try the shorter first. Its estimated loss,
+including replacement tokens, must be below 64 times the 2% margin on the uncut pass.
+
+With `draft_min_p` set to zero and a full-vocabulary DFlash provider whose default floor is 0.5,
+the verifier can also check the pick that stopped the proposal. This takes no second draft pass.
+A below-floor pick must have matched in the last eight attempts. The target's bonus gives the label
+if it reaches an unchecked pick. An earlier mismatch ages the last hit but gives no label.
+The extra pick does not count as a proposal in `DraftOdds`, which also prices shared windows.
+
+The extra pick starts at the geometric mean of its sampler probability and conditional match score.
+Add the mean error on reached stops (match minus score) and clamp to the unit interval.
+Two observations at zero error temper the estimate. Earlier samples have weight 0.9 per
+observation. Multiply by the chance of reaching the pick. The expected time
+saved must cover the extra target time plus 2% of the combined block and wider target time.
+When the extra pick turns a plain step into a window, also charge the measured extra cost of
+confirmation after a window if both full-pass times are known.
+
+The two shortest cuts and both widths at a probability stop share a retiming rule. On the
+64th eligible choice that would pass over the same width, the core tries that width instead.
+A check of that width for any reason resets its count. If the trial reports a sharp price
+drop, the next eligible choice can confirm it once.
+At a probability stop the floor and recent-hit requirements still apply. If the extra pick wins,
+the core can retime the original width instead. Otherwise it considers a cut before trying the
+extra pick. To try it, its expected value must clear the margin if the target costs the same
+at both widths. Its estimated extra cost, including confirmation, must be below 64 times
+the margin on the unextended window. This limits the price of a trial, not its actual time.
+
+#### Lookup
 
 A lone writer can use up to seven tokens that followed an earlier match of at least 12 tokens.
 With lookup a round can emit 8 tokens even when `engine_config.draft_max` limits the draft layer to fewer than 7
