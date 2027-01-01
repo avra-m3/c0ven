@@ -12,6 +12,7 @@ import time
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import replace
+from multiprocessing.process import BaseProcess
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -1283,6 +1284,15 @@ def _piece_worker(root: Path, pin: str, name: str, mode: str, pages: int):
         _execute(root, "", None, history=None, standalone=True, launches=launches, response_delay=response, cli=args)
 
 
+def _run_worker(child: BaseProcess, timeout_message: str) -> None:
+    child.start()
+    child.join(timeout=30)
+    if child.is_alive():
+        child.kill()
+        child.join()
+        pytest.fail(timeout_message)
+
+
 def _piece_run(root: Path, pin: str, name: str, mode: str = "", *, expected: int | None = None):
     if expected is None:
         expected = 4 if name == "edges" else 0
@@ -1294,9 +1304,9 @@ def _piece_run(root: Path, pin: str, name: str, mode: str = "", *, expected: int
             )
         )
     child = multiprocessing.get_context("spawn").Process(target=_piece_worker, args=(root, pin, name, mode, pages))
-    child.start()
-    child.join(30)
-    assert child.exitcode == expected
+    worker = f"piece {name!r} in mode {mode or 'run'!r}"
+    _run_worker(child, f"{worker} did not exit")
+    assert child.exitcode == expected, worker
 
 
 def _prepare_pieces(plan: verify.Plan, root: Path, monkeypatch: pytest.MonkeyPatch) -> verify.Prepared:
@@ -1660,12 +1670,7 @@ def test_reconcile_sigkill_mid_block(tmp_path: Path, monkeypatch: pytest.MonkeyP
     monkeypatch.chdir(plan.inputs["b"])
     duration = 71 if stop == "time" else 21
     child = multiprocessing.get_context("spawn").Process(target=_kill_runner, args=(root, offline_id, duration))
-    child.start()
-    child.join(timeout=30)
-    if child.is_alive():
-        child.kill()
-        child.join()
-        pytest.fail("child did not reach the second server")
+    _run_worker(child, "child did not reach the second server")
     assert child.exitcode == -signal.SIGKILL
     end = root / "reservation-1/end.json"
     first = root / "block-1-attempt-1"
@@ -1832,12 +1837,7 @@ def test_raise_after_costly_resume(
         child = multiprocessing.get_context("spawn").Process(
             target=_kill_runner, args=(root, offline_id, 40), kwargs={"resume_until": "GPU tests"}
         )
-        child.start()
-        child.join(timeout=30)
-        if child.is_alive():
-            child.kill()
-            child.join()
-            pytest.fail("resume did not reach GPU tests")
+        _run_worker(child, "resume did not reach GPU tests")
         assert child.exitcode == -signal.SIGKILL
         assert not (root / "reservation-2/end.json").exists()
         resume += ("--reconcile", "confirmed GPU test interruption")
@@ -1893,12 +1893,7 @@ def test_kill_before_start_record_is_recoverable(
     child = multiprocessing.get_context("spawn").Process(
         target=_kill_runner, args=(root, offline_id, 60), kwargs={"resume_until": record}
     )
-    child.start()
-    child.join(timeout=30)
-    if child.is_alive():
-        child.kill()
-        child.join()
-        pytest.fail(f"resume did not reach {record}")
+    _run_worker(child, f"resume did not reach {record}")
     assert child.exitcode == -signal.SIGKILL
     if record == "final tests":
         assert (root / "final-1/start.json").exists()
