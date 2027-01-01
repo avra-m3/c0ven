@@ -29,7 +29,7 @@ constexpr uint64_t kPage = DirectReader::kAlign;
 
 Ngram::Ngram(const GgufModel &model, uint64_t cache_rows, unsigned readers, bool in_ram, unsigned loader_threads,
              uint64_t huge_bytes, HostPool *host_pool)
-    : host_pool_(host_pool) {
+    : Ngram(host_pool) {
   auto m = model.get_ints("qwen4exp.ple.layer_multipliers");
   auto v = model.get_ints("qwen4exp.ple.head_vocab_sizes");
   auto o = model.get_ints("qwen4exp.ple.head_offsets");
@@ -99,7 +99,7 @@ Ngram::Ngram(const GgufModel &model, uint64_t cache_rows, unsigned readers, bool
 
 Ngram::~Ngram() {
   if (fd_ >= 0) close(fd_);
-  if (host_pool_) host_pool_->release_ngram();
+  if (ram_ || huge_bytes_) host_pool_->release_ngram();
 }
 
 // The table's place in RAM: its first huge_bytes in reserved huge pages and the rest in the process's own memory, at
@@ -114,8 +114,8 @@ void Ngram::map_ram(uint64_t huge_bytes) {
 bool Ngram::map_cache(uint64_t huge_bytes) {
   uint8_t *m = host_pool_->map_ngram_cache(huge_bytes);
   if (!m) return false;
-  cache_.init(m, RowCache::slots_in(huge_bytes, row_bytes_), row_bytes_);
   huge_bytes_ = huge_bytes;
+  cache_.init(m, RowCache::slots_in(huge_bytes, row_bytes_), row_bytes_);
   std::fprintf(stderr, "engine: the n-gram cache: %llu rows in %.2f GiB of reserved huge pages\n",
                (unsigned long long)cache_.slots(), huge_bytes / double(1ull << 30));
   return true;

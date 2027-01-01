@@ -3,7 +3,9 @@
 #include "cpu/arena.h"
 
 #include <sys/mman.h>
+#include <unistd.h>
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <stdexcept>
@@ -18,22 +20,28 @@ namespace {
 struct FakeAllocator {
   size_t map_calls = 0;
   size_t unmap_calls = 0;
+  size_t reserved = 0;
+  size_t released = 0;
   bool fail_hugetlb = false;
+  bool fail_tail = false;
 
   HostPool::Hooks hooks(size_t page_size) {
     return HostPool::Hooks{
         .huge_page_size = page_size,
         .map = [this](void *addr, size_t len, int /*prot*/, int flags) -> void * {
           ++map_calls;
-          if (fail_hugetlb && (flags & MAP_HUGETLB)) {
+          if ((fail_hugetlb && (flags & MAP_HUGETLB)) ||
+              (fail_tail && (flags & MAP_FIXED) && !(flags & MAP_HUGETLB))) {
             errno = ENOMEM;
             return MAP_FAILED;
           }
+          if (!(flags & MAP_FIXED)) reserved += len;
           // Exercise real address ranges without committing gigabytes in the CPU suite.
           return mmap(addr, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | (flags & MAP_FIXED), -1, 0);
         },
         .unmap = [this](void *addr, size_t len) -> int {
           ++unmap_calls;
+          released += len;
           const int rc = munmap(addr, len);
           EXPECT(rc == 0, "unmap failed");
           return rc;
@@ -151,6 +159,23 @@ void test_padding() {
   EXPECT(pool.total_mapped_bytes() == 2 * page, "no extra pages");
 }
 
+void test_failed_ngram_tail() {
+  constexpr size_t huge = 2 << 20;
+  const size_t ordinary = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  FakeAllocator fake{.fail_tail = true};
+  HostPool pool(fake.hooks(huge));
+  bool threw = false;
+  try {
+    pool.map_ngram_ram(huge + ordinary, huge);
+  } catch (const std::runtime_error &) {
+    threw = true;
+  }
+  EXPECT(threw && fake.map_calls == 3, "the failed ordinary tail map must throw");
+  EXPECT(fake.released == fake.reserved, "returned %zu of %zu bytes reserved for the table", fake.released,
+         fake.reserved);
+  EXPECT(pool.mapped_bytes(HostPoolTag::ngram) == 0, "a failed table map must not leave a pool entry");
+}
+
 void test_budget_and_fallback() {
   FakeAllocator fake;
   constexpr size_t k2M = 2ull << 20;
@@ -259,6 +284,7 @@ int main() {
   test_borrowed_piece();
   test_kv_cache_line_packing();
   test_padding();
+  test_failed_ngram_tail();
   test_slab_rounding_and_carve(2ull << 20);
   test_slab_rounding_and_carve(1ull << 30);
   test_budget_and_fallback();
