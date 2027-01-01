@@ -1,6 +1,7 @@
 // Prompt scratch lifetimes and matrix products common to the Qwen command lists.
 #include "models/shared/qwen-family/prompt_products.h"
 #include "models/shared/qwen-family/prompt_events.h"
+#include "models/shared/scratch_layout.h"
 
 #include <algorithm>
 
@@ -38,60 +39,74 @@ void Runtime::load_prompt(Card &card, const Vision &contract) {
   P.gb = f32(T * 2 * card.nvh);
   const uint64_t ow = std::max(card.nvh * shape_.gdn_d, card.nq * shape_.att_key);
   P.o16 = u16(T * ow);
-  // Region A: the mix (n, nb, a), the experts (xg, hg, yg), or the PLE module (pk, N).
+  // Region A: the mix (a, nb), the experts (xg, yg, hg), or the PLE module (pk, N).
   {
-    uint64_t mix = align256(T * shape_.hc_dim() * 2) * 2;
     const auto ff = std::max(card.ff, shape_.ff - card.ff);
-    uint64_t moe = align256(T * shape_.used * shape_.embd * 2) * 2 + align256(T * shape_.used * ff * 2);
-    uint64_t ple = align256(T * shape_.hc_dim() * 4) * 2;
-    P.reg_bytes[0] = std::max({mix, moe, ple});
-    uint8_t *r = P.reg[0] = ncards_ == 1
-                                ? static_cast<uint8_t *>(rt_->alloc_device_mapped(card.dev, P.reg_bytes[0], P.reg0_cpu))
-                                : dev(P.reg_bytes[0]);
-    P.a = reinterpret_cast<uint16_t *>(r);
-    P.nb = reinterpret_cast<uint16_t *>(r + align256(T * shape_.hc_dim() * 2));
-    P.xg = reinterpret_cast<uint16_t *>(r);
-    P.yg = reinterpret_cast<uint16_t *>(r + align256(T * shape_.used * shape_.embd * 2));
-    P.hg = reinterpret_cast<uint16_t *>(r + 2 * align256(T * shape_.used * shape_.embd * 2));
-    P.pk = reinterpret_cast<float *>(r);
-    P.N = reinterpret_cast<float *>(r + align256(T * shape_.hc_dim() * 4));
+    auto region = [&](uint8_t *base) {
+      shared::ScratchLayout L(base);
+      L.overlay(
+          [&](auto &s) {
+            s.take(P.a, T * shape_.hc_dim());
+            s.take(P.nb, T * shape_.hc_dim());
+          },
+          [&](auto &s) {
+            s.take(P.xg, T * shape_.used * shape_.embd);
+            s.take(P.yg, T * shape_.used * shape_.embd);
+            s.take(P.hg, T * shape_.used * ff);
+          },
+          [&](auto &s) {
+            s.take(P.pk, T * shape_.hc_dim());
+            s.take(P.N, T * shape_.hc_dim());
+          });
+      return L.bytes();
+    };
+    P.reg_bytes[0] = region(nullptr);
+    P.reg[0] = ncards_ == 1
+                   ? static_cast<uint8_t *>(rt_->alloc_device_mapped(card.dev, P.reg_bytes[0], P.reg0_cpu))
+                   : dev(P.reg_bytes[0]);
+    region(P.reg[0]);
   }
   // Region B alternates between DeltaNet and attention. Use the same layout to size and bind it.
   const uint64_t nbl = (opt_.max_ctx / shape_.idx_block + card.C - 1) / card.C;
+  const uint64_t kv = uint64_t(opt_.max_ctx) * card.nkv * shape_.att_key;
   auto region = [&](uint8_t *base) {
-    uint64_t at = 0;
-    auto take = [&]<class U>(U *&p, uint64_t n) {
-      if (base) p = reinterpret_cast<U *>(base + at);
-      at += align256(n * sizeof(U));
-    };
-    const uint64_t values = T * card.nvh * shape_.gdn_d;
-    if (!layout.chunked_gdn) take(P.m, T * card.nch);
-    take(P.z, values);
-    take(P.u, T * card.nch);
-    take(P.raw, values);
-    if (layout.chunked_gdn) {
-      // The WY transform starts after the convolution has released m.
-      const uint64_t chunks = (T + 63) / 64 + PROMPT_MAX_RUNS;
-      const uint64_t start = at;
-      take(P.m, T * card.nch);
-      const uint64_t end = at;
-      at = start;
-      take(P.gdn_wu, 2 * values);
-      take(P.gdn_kt, card.nkh * chunks * shape_.gdn_d * 64);
-      take(P.gdn_gam, card.nvh * chunks * 128);
-      at = std::max(at, end);
-    }
-    const uint64_t gdn = at;
-    at = 0;
-    take(P.Q, T * card.nq * 2 * shape_.att_key);
-    take(P.K, T * card.nkv * shape_.att_key);
-    take(P.V, T * card.nkv * shape_.att_key);
-    take(P.iq, T * (shape_.idx_h + 1) * shape_.idx_d);
-    take(P.scores, T * nbl);
-    take(P.blocks, T * shape_.idx_capacity());
-    take(P.bscores, T * shape_.idx_capacity());
-    take(P.cells, T * shape_.idx_cells());
-    return std::max(gdn, at);
+    shared::ScratchLayout L(base);
+    L.overlay(
+        [&](auto &s) {
+          const uint64_t values = T * card.nvh * shape_.gdn_d;
+          if (!layout.chunked_gdn) s.take(P.m, T * card.nch);
+          s.take(P.z, values);
+          s.take(P.u, T * card.nch);
+          s.take(P.raw, values);
+          if (layout.chunked_gdn) {
+            // The WY transform starts after the convolution has released m.
+            const uint64_t chunks = (T + 63) / 64 + PROMPT_MAX_RUNS;
+            s.overlay(
+                [&](auto &b) { b.take(P.m, T * card.nch); },
+                [&](auto &b) {
+                  b.take(P.gdn_wu, 2 * values);
+                  b.take(P.gdn_kt, card.nkh * chunks * shape_.gdn_d * 64);
+                  b.take(P.gdn_gam, card.nvh * chunks * 128);
+                });
+          }
+        },
+        [&](auto &s) {
+          s.take(P.Q, T * card.nq * 2 * shape_.att_key);
+          s.take(P.K, T * card.nkv * shape_.att_key);
+          s.take(P.V, T * card.nkv * shape_.att_key);
+          s.take(P.iq, T * (shape_.idx_h + 1) * shape_.idx_d);
+          // p_idx_cand finishes reading scores before any long run converts K and V.
+          s.overlay(
+              [&](auto &b) { b.take(P.scores, T * nbl); },
+              [&](auto &b) {
+                b.take(P.kh, kv);
+                b.take(P.vh, kv);
+              });
+          s.take(P.blocks, T * shape_.idx_capacity());
+          s.take(P.bscores, T * shape_.idx_capacity());
+          s.take(P.cells, T * shape_.idx_cells());
+        });
+    return L.bytes();
   };
   P.reg_bytes[1] = region(nullptr);
   if (df_on_ && card.last()) {
@@ -115,8 +130,6 @@ void Runtime::load_prompt(Card &card, const Vision &contract) {
   P.cand = u32(T * shape_.idx_cand());
   if (card.C == 1 || card.p2p) P.cand_peer = u32(T * shape_.idx_cand());
   P.merged = f32(T * 2 * shape_.idx_capacity());
-  P.kh = u16((uint64_t)opt_.max_ctx * card.nkv * shape_.att_key);
-  P.vh = u16((uint64_t)opt_.max_ctx * card.nkv * shape_.att_key);
   P.apart = f32((uint64_t)PROMPT_MAX_RUNS * PROMPT_SHORT_RUN * card.nq * shape_.att_splits() * (shape_.att_key + 2));
   P.hp = card.nkv * layout.att_slots;
   P.qt = u16(T * shape_.att_key * P.hp);
