@@ -3,6 +3,42 @@
 The [benchmark client](../tools/benchmark.py) times a single user on an idle C0ven server. It is optional
 before a pull request. The prompts come with the checkout. No second build or model is needed.
 
+## One or two B60s
+
+The [C0ven 0.38.8 measurements](measurements/MEASUREMENTS.md#2026-12-27-b60-baselines) give throughput
+and time to first token. The chart breaks down the mean time to finish a reply by task. Each cell covers
+the same five prompts across five passes.
+
+[![Mean time to finish a reply in seconds by model, card count and task. Darker cells mean a longer wait.](images/benchmark-latency.svg)](measurements/MEASUREMENTS.md#2026-12-27-b60-tasks)
+
+The two Qwen models use DFlash 2 on both card counts. Nano runs without drafting on one card
+and with its built-in MTP layer on two. To measure the effect of drafting, keep the card count fixed
+and run both settings.
+
+### Compare drafting settings
+
+Set `MODEL` to the first GGUF shard or indexed checkpoint directory.
+Put the matching drafter for [Flash-Next](MODEL_FILES.md#the-dflash-2-drafter) or
+[Qwen4](MODEL_FILES.md#qwen4-35b-a3b) in `dflash/` beside the GGUF. For [Nano](MODEL_FILES.md#nemochonk-nano),
+use the indexed checkpoint without a `dflash/` directory to select its built-in MTP layer.
+
+Start a fresh server for each run. For one card with drafting and [reserved huge pages](OPTIONS.md#reserved-huge-pages):
+
+```bash
+ZE_ENABLE_PCI_ID_DEVICE_ORDER=1 ZE_AFFINITY_MASK=0 uv run --locked python -m frontend \
+  --model "$MODEL" --context 8192 --slots 1 --engine-arg=--checkpoints=0 --engine-arg=--hugepages
+```
+
+Once `/health` returns 200, run the client in a second terminal:
+
+```bash
+uv run --locked python -m tools.benchmark -r 5 --timeout 2400 --json
+```
+
+Check the card count in the report. In [`/metrics`](API.md), `totals.drafts` counts draft tokens,
+including warm-up. Check that it is positive. Restart the server with `--no-draft` and repeat the test.
+The counter should stay at zero. For two cards, repeat both runs with `ZE_AFFINITY_MASK=0,1`.
+
 ## Run it
 
 Start the server from the [built checkout](DEVELOPING.md#build) you want to test. Set `MODEL` to the first

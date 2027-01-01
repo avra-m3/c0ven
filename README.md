@@ -20,7 +20,7 @@ OpenAI and Anthropic APIs.
 - Splits layers across one to eight Intel Arc Battlemage or Alchemist [cards of different sizes](docs/OPTIONS.md#card-groups). You can [release a card](docs/API.md#change-the-active-cards) while requests run.
 - Runs models larger than your cards' memory. The busiest parts stay on the cards while the rest wait in RAM or on a
   fast drive, and C0ven shifts them automatically as your work changes ([Choosing a model](docs/CHOOSING_A_MODEL.md)).
-- Predicts up to seven tokens ahead and checks them in one step, which makes replies much faster
+- Predicts up to seven tokens ahead and checks them in one step, which can shorten the wait for a reply
   ([Model files](docs/MODEL_FILES.md)).
 - Handles conversations up to 1,048,576 tokens and reuses earlier parts of long chats so follow-up turns start quickly
   ([Caching](docs/CACHING.md)).
@@ -36,15 +36,15 @@ OpenAI and Anthropic APIs.
 
 ## Benchmarks
 
-![C0ven speed on Intel Arc Pro B60: medians from fresh server runs, tokens per second. Writing replies: Qwen4-35B-A3B on 2x B60 144; Qwen3.8-Flash-Next on 2x B60 102 (4k prompt), 99 (32k prompt), 76 (255k prompt); NemoChonk Nano on 2x B60 74; Qwen3.8-Flash-Next on 1x B60 49 (4k prompt). Reading prompts: Qwen3.8-Flash-Next on 2x B60 2,379 (4k), 2,635 (32k), 2,135 (255k); NemoChonk Nano on 2x B60 1,248 (2.5k); Qwen3.8-Flash-Next on 1x B60 1,447 (4k).](docs/images/benchmarks.svg)
+The [single-user benchmark](docs/BENCHMARKS.md#one-or-two-b60s) measures how fast C0ven answers
+writing, math, coding and summarization requests. The clock includes time spent reading each prompt.
 
-Medians from fresh server runs on Intel Arc Pro B60 cards (24 GB each):
-[Qwen3.8-Flash-Next](docs/measurements/MEASUREMENTS.md#2026-11-01-against-strata-and-llama-cpp),
-[Qwen4-35B-A3B](docs/measurements/MEASUREMENTS.md#2026-12-16-qwen4-q8-decode) and
-[NemoChonk Nano](docs/measurements/MEASUREMENTS.md#2026-12-28-nano-fp8).
-More results, including single-card Arc Pro B65 numbers and concurrent requests, are in
-[MEASUREMENTS.md](docs/measurements/MEASUREMENTS.md). To time C0ven on your own machine, see
-[BENCHMARKS.md](docs/BENCHMARKS.md).
+[![Mean output tokens per second on one and two B60s. Qwen4 and Flash-Next use DFlash 2. Nano uses MTP only on two cards.](docs/images/benchmarks.svg)](docs/measurements/MEASUREMENTS.md#2026-12-27-b60-baselines)
+
+These [C0ven 0.38.8 results](docs/measurements/MEASUREMENTS.md#2026-12-27-b60-baselines) cover short replies
+of up to 128 tokens. Nano changes both the card count and the drafter, so its two bars cannot tell you
+how much time the second card alone saves. See [time per task](docs/BENCHMARKS.md#one-or-two-b60s)
+or [run the benchmark](docs/BENCHMARKS.md#run-it).
 
 ## What you need
 

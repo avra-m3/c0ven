@@ -35,6 +35,46 @@ The prompts `long-4k` to `long-256k`, `s512`, `s1024` and `s4352` are separate i
 
 ## Serving performance
 
+### Single-user benchmark on B60s
+
+C0ven 0.38.8 ([`868f8275`](https://github.com/avra-m3/c0ven/commit/868f82757c15b99ab246bef62a385f0909ca2a35)),
+Release for `zen4` and `bmg-g21`, Linux 7.0.0-44. Each row uses one fresh server, an empty engine cache,
+one slot, 8,192 tokens of context, reserved huge pages and no prompt checkpoints. One card means card 0.
+The client runs on the same machine. The [workload](../BENCHMARKS.md#workload) gives each server four
+warm-ups and five passes of 20 requests. Of 600 timed replies, 591 reach the 128-token limit.
+There are no request errors or prompt cache hits.
+
+The files are [Qwen4 UD-Q4_K_XL](../MODEL_FILES.md#qwen4-35b-a3b), Flash-Next IQ3_S with
+[DFlash 2](../MODEL_FILES.md#the-dflash-2-drafter) and [Nano's indexed MXFP4 checkpoint](../MODEL_FILES.md#nemochonk-nano).
+Automatic placement gives Flash-Next a 21 GiB n-gram cache on two cards and none on one.
+Nano changes drafting as well as card count.
+
+Throughput counts output tokens over the whole pass, including prompt time. The table gives the mean of
+five passes ± the [approximate 95% confidence interval half-width](../BENCHMARKS.md#how-much-to-trust-a-number).
+Other times and rates are means over timed requests. The client times first and last output from the send.
+The engine reports prompt and decode rates separately. Draft counts include lookup drafts and exclude warm-ups.
+
+| Model | B60s | Drafter | Throughput (tokens/s) | First (ms) | Last (s) | Prompt (tokens/s) | Decode (tokens/s) | Drafts accepted / verified | Measured |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Qwen4-35B-A3B | 1 | DFlash 2 | 121.6 ± 1.5 | 164 | 1.05 | 1,756 | 155.5 | 8,547/12,872 | <a id="2026-12-27-b60-baselines"></a>[2026-12-27](#2026-12-27-b60-baselines) |
+| Qwen4-35B-A3B | 2 | DFlash 2 | 172.1 ± 5.9 | 109 | 0.74 | 2,686 | 221.8 | 8,435/13,207 | [2026-12-27](#2026-12-27-b60-baselines) |
+| Qwen3.8-Flash-Next | 1 | DFlash 2 | 45.3 ± 1.4 | 645 | 2.82 | 415 | 60.9 | 8,959/12,682 | [2026-12-27](#2026-12-27-b60-baselines) |
+| Qwen3.8-Flash-Next | 2 | DFlash 2 | 98.1 ± 2.3 | 259 | 1.30 | 1,046 | 133.2 | 8,983/12,847 | [2026-12-27](#2026-12-27-b60-baselines) |
+| NemoChonk Nano | 1 | Off | 23.9 ± 0.1 | 1,013 | 5.34 | 288 | 28.9 | — | [2026-12-27](#2026-12-27-b60-baselines) |
+| NemoChonk Nano | 2 | MTP | 66.8 ± 0.6 | 379 | 1.92 | 797 | 80.9 | 6,600/10,630 | [2026-12-27](#2026-12-27-b60-baselines) |
+
+Mean time from send to last output in seconds, 25 requests per task in the
+[2026-12-27 runs](#2026-12-27-b60-baselines):
+
+| Model | B60s | Drafter | Writing | Math | Code | Summary |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| <a id="2026-12-27-b60-tasks"></a>Qwen4-35B-A3B | 1 | DFlash 2 | 1.31 | 0.80 | 0.83 | 1.26 |
+| Qwen4-35B-A3B | 2 | DFlash 2 | 0.95 | 0.55 | 0.55 | 0.92 |
+| Qwen3.8-Flash-Next | 1 | DFlash 2 | 2.94 | 2.21 | 2.39 | 3.73 |
+| Qwen3.8-Flash-Next | 2 | DFlash 2 | 1.50 | 0.99 | 0.89 | 1.83 |
+| NemoChonk Nano | 1 | Off | 4.75 | 5.01 | 5.58 | 6.03 |
+| NemoChonk Nano | 2 | MTP | 1.80 | 1.60 | 1.91 | 2.35 |
+
 ### Flash-Next on one and two B60s
 
 C0ven 0.12.2 serves IQ3_S with DFlash 2 and the image encoder. One slot, 262,144 tokens of context,
