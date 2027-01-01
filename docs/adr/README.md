@@ -140,3 +140,4 @@ make it worth deciding again.
 | [0139](0139-common-card-and-disk-contract.md) | Plan on all visible cards and support disk checkpoints | draft; superseded in part by [ADR-0140](0140-live-card-placement.md) | a model cannot use every card or save its KV pages |
 | [0140](0140-live-card-placement.md) | Place tensor ranges by card budget and change the active cards without replay | draft | a resident tensor cannot move or the interruption prevents card sharing |
 | [0141](0141-shared-kernel-sources.md) | Share OpenCL sources across modules with the same launch contract | draft | a caller needs a different signature or work-group layout |
+| [0142](0142-host-event-decode.md) | Submit one Qwen decode list per card per group with host events; supersedes Qwen's host polling fallback in ADR-0082 item 3 | draft | a supported driver delays a mid-list host signal until list completion |

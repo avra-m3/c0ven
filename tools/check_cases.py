@@ -5,7 +5,7 @@ from typing import Literal
 
 _FAMILIES = ("Xe2", "Xe-HPG")
 _SHARED = """ze_smoke moe step_rows topk gemm qgemm swiglu_limit dflash_attn attn yarn_kernel kv16 qwen_router"""
-_FLASH = """matvec gdn_chunk qwen4exp_hugetlb_kv_ckpt batch pack mtp_provider_gpu
+_FLASH = """matvec gdn_chunk qwen4exp_hugetlb_kv_ckpt batch event_batch pack mtp_provider_gpu
             dflash_provider_gpu dflash kl mxfp4 nemochonk_kernels pixtral_gpu"""
 _QWEN = """qwen4_gdn qwen4_features qwen4_hc qwen4_prompt_p2p qwen4_qsa_selection qwen4_gdn_chunk
            qwen4_dflash_provider_gpu qwen4_dflash qwen4_mtp_provider_gpu qwen4_kl hugetlb_kv_ckpt"""
@@ -255,7 +255,7 @@ def _ctest(step: str, name: str, model: tuple[str, str]) -> Case:
         )
 
     match stem:
-        case "batch":
+        case "batch" | "event_batch":
             return load(1024, 8, fixtures=("suite",))
         case "pack":
             return load(16384, 4, "projector", fixtures=("suite",))
