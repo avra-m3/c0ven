@@ -189,6 +189,10 @@ def _devices(data: Record) -> int | None:
     return count if type(count) is int and count > 0 else None
 
 
+def _missing_required(name: str, status: str | None, selected: set[str]) -> bool:
+    return status in (None, "not_applicable") or (status == "passed" and name not in selected)
+
+
 def _saved_ctest(row: Row, log: Path, inventory: Sequence[str]) -> Suite:
     names = _names(row.data.get("required"))
     results = row.data.get("results")
@@ -207,7 +211,7 @@ def _saved_ctest(row: Row, log: Path, inventory: Sequence[str]) -> Suite:
         outcome = _SAVED_STATUS.get(reported, "missing_evidence") if isinstance(reported, str) else "missing_evidence"
         reason = result.get("reason")
         if name in required:
-            if outcome == "not_applicable" or (outcome == "passed" and name not in selected):
+            if _missing_required(name, outcome, selected):
                 outcome = "missing_evidence"
             elif outcome == "passed" and (gap := card_gap(name, result, devices)):
                 outcome, reason = "blocked", gap
@@ -268,7 +272,7 @@ def _apply_encoder(suite: Suite, row: Row) -> None:
 
 
 def ctest_statuses(events: Iterable[Record]) -> dict[str, dict[str, str]]:
-    """Return the last CTest statuses per suite in one runner log, including v1 card and encoder checks.
+    """Return the last CTest statuses per suite in one runner log, including v1 discovery, card and encoder checks.
     Keep legacy status names. Missing CTest result fields raise KeyError.
     """
     tests: dict[str, dict[str, str]] = {}
@@ -281,8 +285,12 @@ def ctest_statuses(events: Iterable[Record]) -> dict[str, dict[str, str]]:
             continue
         states = tests[row["suite"]] = {name: result["status"] for name, result in row["results"].items()}
         if row.get("v") == 1:
+            selected = set(_names(row.get("selected")) or ())
             for name in _names(row.get("required")) or ():
-                if states.get(name) == "passed" and card_gap(name, row["results"][name], _devices(row)):
+                state = states.get(name)
+                if _missing_required(name, state, selected):
+                    states[name] = "missing"
+                elif state == "passed" and card_gap(name, row["results"][name], _devices(row)):
                     states[name] = "blocked"
             if (
                 row["suite"] == "edges"
@@ -292,7 +300,7 @@ def ctest_statuses(events: Iterable[Record]) -> dict[str, dict[str, str]]:
                 and (gap := _encoder_gap(encoder))
             ):
                 name, status, _ = gap
-                if states.get(name) == "passed":
+                if states.get(name) in ("passed", "missing"):
                     states[name] = "missing" if status == "missing_evidence" else status
         encoder = None
     return tests

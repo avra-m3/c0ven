@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from tools import check, verify_judge, verify_pieces
+from tools import check, check_coverage, verify_judge, verify_pieces
 from tools import verify_metrics as vm
 from tools.check import (
     Client,
@@ -1200,6 +1200,18 @@ def test_missing_inventory_stops_before_execution(ctest_build: Path, monkeypatch
     assert len((ctest_build / "calls").read_text().splitlines()) == 1
     with pytest.raises(check.Blocked, match=r"missing from discovery: .*hugetlb_kv_ckpt_test"):
         runner.step2()
+
+
+def test_failed_discovery_reports_missing_required_tests(ctest_build: Path, monkeypatch: pytest.MonkeyPatch):
+    runner = parse_check(monkeypatch, ctest_build.parent)
+    runner.b = ctest_build.parent
+    with pytest.raises(check.Blocked, match="--show-only=json-v1"):
+        runner.step2()
+    rows = [json.loads(line) for line in (runner.out / "results.jsonl").read_text().splitlines()]
+    assert check_coverage.ctest_statuses(rows) == {
+        "gpu": dict.fromkeys(check.check_ctest.REQUIRED["flash-next"]["gpu"], "missing")
+        | {"hugetlb_kv_ckpt_test": "not_applicable"}
+    }
 
 
 def test_kl_checks_loaded_devices(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
