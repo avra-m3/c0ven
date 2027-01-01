@@ -12,13 +12,13 @@ import pytest
 from starlette.testclient import TestClient
 from tokenizers import Tokenizer
 
-import protocol
 from frontend import responses_api
 from frontend.app import create_app
 from frontend.generate import End, Finish
 from frontend.model import Model
-from frontend.output import THINK_END, Content, ToolCallStart
+from frontend.output import THINK_END, Content
 from frontend.template import ChatTemplate, TextParts
+from frontend.tokenizer import encode
 from tests.helpers import LEVEL_TEMPLATE, FakeEngine
 from tests.host.test_frontend_api import CALL, sse
 
@@ -260,37 +260,21 @@ def test_responses_rejects_bad_tool_replay(client: TestClient, items: list[dict[
 
 
 def test_responses_cutoff_tool_call_is_not_emitted(client: TestClient, engine: FakeEngine):
-    engine.output = "Before.<tool_call>\n<function=get_weather>\n<parameter=city>\nPar"
-    engine.finish = protocol.Finish.LENGTH
-    body = responses(client, tools=[TOOL], reasoning={"effort": "none"})
+    engine.output = "Before." + CALL
+    limit = len(encode(engine.tokenizer, engine.output.split("Paris", 1)[0] + "Par"))
+    body = responses(client, tools=[TOOL], reasoning={"effort": "none"}, max_output_tokens=limit)
     assert [item["type"] for item in body["output"]] == ["message"]
     assert body["status"] == "incomplete"
 
-    events = responses_stream(client, tools=[TOOL], reasoning={"effort": "none"})
+    events = responses_stream(client, tools=[TOOL], reasoning={"effort": "none"}, max_output_tokens=limit)
     assert not any(
         data.get("item", {}).get("type") == "function_call" or name == "response.function_call_arguments.delta"
         for name, data in events
     )
     final = next(data["response"] for name, data in events if name == "response.incomplete")
-    assert [item["type"] for item in final["output"]] == ["message"]
-
-
-def test_responses_cutoff_after_tool_call_start_emits_no_call(model: Model):
-    meta = responses_api.parse({"input": "hi", "tools": [TOOL]}, model.defaults, model.template.efforts)[2]
-
-    async def pieces() -> AsyncGenerator[Content | ToolCallStart | End]:
-        yield Content("Hi.")
-        yield ToolCallStart("get_weather")
-        yield End(Finish.LENGTH, 1, 2, 0)
-
-    async def collect() -> list[tuple[str, Any]]:
-        return [event async for event in responses_api.stream_events(pieces(), "m", meta)]
-
-    events = asyncio.run(collect())
-    assert events[-1][0] == "response.incomplete"
-    final_output = events[-1][1]["response"]["output"]
-    assert [item["type"] for item in final_output] == ["message"]
-    assert final_output[0]["status"] == "incomplete"
+    (message,) = final["output"]
+    assert message["type"] == "message"
+    assert message["status"] == "incomplete"
 
 
 def test_responses_json_schema_and_validation(client: TestClient, engine: FakeEngine, tokenizer: Tokenizer):
@@ -329,7 +313,6 @@ def test_responses_stream_events_and_parity(client: TestClient, engine: FakeEngi
         "response.output_item.done",
         "response.completed",
     ]
-    assert not any(name and name.startswith("response.reasoning_summary_") for name in names)
 
     created = next(data["response"] for name, data in events if name == "response.created")
     completed = next(data["response"] for name, data in events if name == "response.completed")
@@ -409,14 +392,14 @@ def test_responses_stream_function_call_events(client: TestClient, engine: FakeE
 
 
 def test_responses_length_is_incomplete(client: TestClient, engine: FakeEngine):
-    engine.output = "Hello."
-    engine.finish = protocol.Finish.LENGTH
-    body = responses(client)
+    engine.output = "Hello. More."
+    limit = len(encode(engine.tokenizer, "Hello."))
+    body = responses(client, max_output_tokens=limit)
     assert body["status"] == "incomplete"
     assert body["incomplete_details"] == {"reason": "max_output_tokens"}
     assert body["output"][0]["status"] == "incomplete"
 
-    events = responses_stream(client)
+    events = responses_stream(client, max_output_tokens=limit)
     assert events[-1][0] == "response.incomplete"
     assert events[-1][1]["response"]["status"] == "incomplete"
 
@@ -433,8 +416,9 @@ def test_responses_stream_error(model: Model):
 
     events = asyncio.run(collect())
     assert [name for name, _ in events][-2:] == ["error", "response.failed"]
-    items = [item for _, data in events for item in data.get("response", {}).get("output", [])]
-    assert all(item.get("status") != "failed" for item in items)
+    (message,) = events[-1][1]["response"]["output"]
+    assert message["type"] == "message"
+    assert message["status"] == "incomplete"
 
 
 _BAD_REQUESTS: list[dict[str, object]] = [

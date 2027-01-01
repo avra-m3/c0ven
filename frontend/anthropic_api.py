@@ -15,7 +15,7 @@ from typing import Any, cast
 
 import protocol
 from frontend import tool_calls
-from frontend.body import array, boolean, obj, settings
+from frontend.body import array, boolean, number, obj, settings
 from frontend.generate import BadRequest, End, Finish, Request, Result
 from frontend.images import ImageError, from_base64
 from frontend.openai_api import EFFORTS as OPENAI_EFFORTS
@@ -222,12 +222,8 @@ def _messages(
 def settings_from(body: JSONObject, defaults: protocol.Settings) -> protocol.Settings:
     values: dict[str, int | float] = {}
     for key, kind in (("temperature", float), ("top_p", float), ("top_k", int)):
-        value = body.get(key)
-        if value is None:
-            continue
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise BadRequest(f"{key} must be a number")
-        values[key] = kind(value)
+        if (value := number(body, key, kind)) is not None:
+            values[key] = value
     return settings(defaults, values)
 
 
