@@ -10,7 +10,7 @@ The server speaks the OpenAI and Anthropic APIs, with streaming, on the address 
 | `POST /v1/responses`, `/v1/responses/input_tokens` | OpenAI Responses, stateless |
 | `POST /v1/messages`, `/v1/messages/count_tokens` | Anthropic Messages |
 | `GET /v1/models` | The loaded model, its context and modalities |
-| `GET /health` | 200 and the engine's context when it is ready; 503 while it loads or sleeps |
+| `GET /health` | 200 and the engine's context when it is ready; 503 while it loads, sleeps or is stopped, including while a failed engine exits |
 | `GET /props` | Chat template, context, generation defaults |
 | `GET /slots` | Slots and how many are busy |
 | `GET /metrics` | Engine and front end counters, as JSON: requests, the core's steps, misses, drafts and swaps, and the ratios read from them |
