@@ -1,4 +1,5 @@
-// GPU + CPU unit test for MXFP4 expert kernels, including small E8M0 scales (e < 113) that would underflow FP16.
+// MXFP4 scatter against a scalar reference, including E8M0 scales that would underflow FP16.
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -6,7 +7,6 @@
 #include <stdexcept>
 #include <vector>
 
-#include "cpu/mxfp4.h"
 #include "moe_tile.h"
 #include "test_util.h"
 #include "ze/library.h"
@@ -47,6 +47,7 @@ float scale_f32(uint8_t e) {
 }  // namespace
 
 int main() try {
+  if (test::gpus() == 0) return test::no_gpu();
   constexpr uint32_t N = 128, K = 128, T = 40;
   constexpr uint64_t code_bytes = uint64_t(N) * K / 2;
   constexpr uint64_t scale_bytes = uint64_t(N) * (K / 32);
@@ -75,43 +76,29 @@ int main() try {
     }
   }
 
-  std::vector<double> ref(T * N, 0.0);
-  for (uint32_t t = 0; t < T; ++t) {
-    for (uint32_t r = 0; r < N; ++r) {
-      double acc = 0.0;
-      for (uint32_t u = 0; u < K / 32; ++u) {
-        const uint32_t b = r * (K / 32) + u;
-        const double sc = scale_f32(slot[code_bytes + b]);
-        for (uint32_t i = 0; i < 16; ++i) {
-          uint8_t byte = slot[16 * b + i];
-          acc += double(xf[t * K + 32 * u + 2 * i]) * (double(kE2M1[byte & 15u]) * sc);
-          acc += double(xf[t * K + 32 * u + 2 * i + 1]) * (double(kE2M1[byte >> 4]) * sc);
-        }
-      }
-      ref[t * N + r] = acc;
-    }
-  }
-
-  // Test small-scale-only matrix (all e=100) to guarantee non-zero exact output when FP16 would underflow to 0.
+  // With only small scales, underflow cannot hide behind the contributions of larger scales.
   std::vector<uint8_t> tiny_slot = slot;
   std::fill(tiny_slot.begin() + code_bytes, tiny_slot.end(), uint8_t(100));
-  std::vector<double> tiny_ref(T * N, 0.0);
-  for (uint32_t t = 0; t < T; ++t)
-    for (uint32_t r = 0; r < N; ++r) {
-      double acc = 0.0;
-      const double sc = scale_f32(100);
-      for (uint32_t u = 0; u < K / 32; ++u) {
-        const uint32_t b = r * (K / 32) + u;
-        for (uint32_t i = 0; i < 16; ++i) {
-          uint8_t byte = tiny_slot[16 * b + i];
-          acc += double(xf[t * K + 32 * u + 2 * i]) * (double(kE2M1[byte & 15u]) * sc);
-          acc += double(xf[t * K + 32 * u + 2 * i + 1]) * (double(kE2M1[byte >> 4]) * sc);
-        }
-      }
-      tiny_ref[t * N + r] = acc;
-    }
 
-  if (test::gpus() == 0) return test::no_gpu();
+  auto reference = [&](const std::vector<uint8_t> &weights) {
+    std::vector<double> ref(T * N);
+    for (uint32_t t = 0; t < T; ++t)
+      for (uint32_t r = 0; r < N; ++r) {
+        double acc = 0.0;
+        for (uint32_t u = 0; u < K / 32; ++u) {
+          const uint32_t b = r * (K / 32) + u;
+          const double sc = scale_f32(weights[code_bytes + b]);
+          for (uint32_t i = 0; i < 16; ++i) {
+            uint8_t byte = weights[16 * b + i];
+            acc += double(xf[t * K + 32 * u + 2 * i]) * (double(kE2M1[byte & 15u]) * sc);
+            acc += double(xf[t * K + 32 * u + 2 * i + 1]) * (double(kE2M1[byte >> 4]) * sc);
+          }
+        }
+        ref[t * N + r] = acc;
+      }
+    return ref;
+  };
+
   engine::ze::Runtime rt;
   engine::ze::Library lib(rt);
   engine::ze::List L(rt, 0, engine::ze::List::immediate);
@@ -150,8 +137,8 @@ int main() try {
     std::printf("mxfp4_test %s: rel=%.2e PASS\n", label, maxerr / maxref);
   };
 
-  check_case(0, ref, "mixed-scales");
-  check_case(1, tiny_ref, "small-scale-e100");
+  check_case(0, reference(slot), "mixed-scales");
+  check_case(1, reference(tiny_slot), "small-scale-e100");
 
   rt.free(d_cache);
   rt.free(d_x);
