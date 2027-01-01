@@ -120,6 +120,34 @@ void RoundTimes::add(uint32_t rows, double ms, uint32_t misses) {
   refresh();
 }
 
+bool RoundTimes::add_solo(uint32_t rows, double ms, uint32_t misses) {
+  if (timed(rows)) {
+    Sums &s = w_[rows];
+    // Require two fast rounds of this width without fewer misses. As at cold start, keep the second price.
+    const bool cheaper = 1.5 * ms < s.t / s.n && misses >= s.m / s.n;
+    if (cheaper && s.cheaper)
+      s = Sums{.rounds = 2};
+    else
+      s.cheaper = cheaper;
+  }
+  add(rows, ms, misses);
+  return timed(rows) && w_[rows].cheaper;
+}
+
+double RoundTimes::cut_ms(uint32_t rows) const {
+  const double fitted = ms(rows);
+  if (!timed(rows)) return fitted;
+  const Sums &s = w_[rows];
+  if (s.n < 4) return fitted;
+  const double mean = (s.t - miss_ms_ * s.m) / s.n;
+  // With otherwise equal samples this discount cancels the rise from one slow observation of unit weight.
+  const double second = (s.tt - 2 * miss_ms_ * s.mt + miss_ms_ * miss_ms_ * s.mm) / s.n;
+  const double margin = std::sqrt(std::max(0., second - mean * mean) / (s.n - 1));
+  const double current = std::max(1e-3, mean - margin) + miss_ms_ * misses_row() * rows;
+  // A rise above the fitted price must also show up in the actual time at this width.
+  return std::min(current, std::max(fitted, observed_ms(rows)));
+}
+
 void RoundTimes::refresh() {
   double num = 0, den = 0, tt = 0, dof = -1;
   seen_ = 0;
@@ -405,10 +433,18 @@ SharedChoice choose_shared_drafts(const std::vector<DraftOdds> &slots, uint32_t 
   return c;
 }
 
-void SingleDrafts::add(uint32_t verified, uint32_t accepted, uint32_t emitted) {
+void SingleDrafts::add(uint32_t verified, uint32_t accepted, uint32_t emitted, int omitted,
+                       double block_ms, bool cheaper) {
+  if (verified < STEP_MAX_RUN) prices_[verified] = {.confirm = cheaper && price_trial_ == verified};
+  price_trial_ = STEP_MAX_RUN;
   // The last emitted pick counts, but the target may have scored more rows after a stop token.
-  const uint32_t checked = std::min({verified, accepted + 1, emitted});
-  if (checked) recent_[checks_++ % kSharedCheck] = {checked, std::min(accepted, checked)};
+  uint32_t checked = std::min({verified, accepted + 1, emitted});
+  uint32_t matched = std::min(accepted, checked);
+  const bool bonus = omitted >= 0 && accepted == verified && emitted > verified;
+  passes_[attempts_++ % kSharedCheck] = {verified, matched, bonus && omitted == 1, block_ms};
+  since_hit_ = std::min(kSharedCheck, since_hit_ + 1);
+  if (bonus) checked++, matched += omitted == 1;
+  if (checked) recent_[checks_++ % kSharedCheck] = {checked, matched};
 }
 
 double SingleDrafts::agreement() const {
@@ -421,51 +457,115 @@ double SingleDrafts::agreement() const {
   return matched / checked;
 }
 
-uint32_t SingleDrafts::choose(std::span<const double> proposal, const RoundTimes &window, double block_ms) {
+void SingleDrafts::first(bool match) {
+  first_misses_ = match ? 0 : std::min(kRefresh, first_misses_ + 1);
+}
+
+void SingleDrafts::boundary(double chance, bool match) {
+  error_ = 0.9 * error_ + (match - chance);
+  reached_ = 0.9 * reached_ + 1;
+  if (match) since_hit_ = 0;
+}
+
+bool SingleDrafts::recheck(uint32_t drafts) {
+  auto &p = prices_[drafts];
+  if (std::exchange(p.confirm, false)) return true;
+  if (++p.bypassed < kRefresh) return false;
+  p.bypassed = 0;
+  price_trial_ = drafts;
+  return true;
+}
+
+uint32_t SingleDrafts::choose(std::span<const double> proposal, const RoundTimes &window, double block_ms,
+                              double next, double commit_ms) {
+  price_trial_ = STEP_MAX_RUN;
   const uint32_t n = (uint32_t)proposal.size();
-  if (n <= 2 || n >= STEP_MAX_RUN || checks_ < kFirstChecks || (checks_ + 1) % kSharedCheck == 0 ||
-      !window.timed(n + 1) || block_ms <= 0)
+  if (n >= STEP_MAX_RUN || attempts_ < kFirstChecks || !window.timed(n + 1) || block_ms <= 0)
     return n;
 
+  double delivered = 0, time = 0;
+  for (uint32_t i = 0; i < std::min(attempts_, kSharedCheck); i++) {
+    const auto &p = passes_[i];
+    if (p.recover) return n;
+    delivered += 1 + p.accepted;
+    time += (p.block_ms > 0 ? p.block_ms : block_ms) + window.ms(1 + p.verified);
+  }
   double tokens[STEP_MAX_RUN] = {1}, prefix[STEP_MAX_RUN] = {1};
   for (uint32_t i = 0; i < n; i++) {
     prefix[i + 1] = prefix[i] * proposal[i];
     tokens[i + 1] = tokens[i] + prefix[i + 1];
   }
 
-  // Only explore when no shorter legal width has two samples. A risky or slow measured
-  // alternative is not a reason to bypass the rate comparison with an untimed cut.
-  bool cold = true;
-  for (uint32_t k = 2; k < n; k++) cold = cold && !window.timed(k + 1);
-  if (cold) return probe(n, prefix, window);
-
-  uint32_t take = n;
-  double best = 1.02 * tokens[n] / (window.ms(n + 1) + block_ms);
-  for (uint32_t k = n - 1; k >= 2; k--) {
-    if (prefix[k + 1] > kTailRisk) break;
-    if (!window.timed(k + 1)) continue;
-    const double rate = tokens[k] / (window.ms(k + 1) + block_ms);
-    if (rate > best) best = rate, take = k;
+  const double ms_per_token = time / delivered;
+  bool try_wider = false;
+  if (next > 0 && since_hit_ < kSharedCheck && n + 1 < STEP_MAX_RUN && window.timed(n + 2)) {
+    // Two observations at zero error temper the first few bonus labels.
+    const double chance = std::clamp(next + error_ / (2 + reached_), 0.0, 1.0);
+    const double base = window.ms(n + 1), wider = window.guarded_ms(n + 2);
+    const double value = prefix[n] * chance * ms_per_token - (n ? 0 : commit_ms);
+    if (value - (wider - base) > 0.02 * (block_ms + wider)) return recheck(n) ? n : n + 1;
+    // A flat verifier must be able to win. Limit the estimated cost of retiming the extra row.
+    const double margin = 0.02 * (block_ms + base);
+    try_wider = value > margin && wider - base + (n ? 0 : commit_ms) < kRefresh * margin;
   }
-  return take;
+  auto uncut = [&] { return try_wider && recheck(n + 1) ? n + 1 : n; };
+  if (!n || checks_ < kFirstChecks || (checks_ + 1) % kSharedCheck == 0) return uncut();
+
+  // The block is already paid for. A cut has to save the time to replace its lost tokens
+  // at the recent delivery rate, with a margin on the whole next round.
+  uint32_t take = n;
+  bool retry[2] = {};
+  const double full = window.cut_ms(n + 1);
+  double best = 0;
+  bool priced = false;
+  auto consider = [&](uint32_t k, double loss) {
+    if (!window.timed(k + 1)) return;
+    priced = true;
+    const double ms = window.guarded_ms(k + 1);
+    const double saved = full - ms - loss * ms_per_token;
+    if (saved > best && saved > 0.02 * (ms + block_ms)) best = saved, take = k;
+    // Cold probes exclude these widths, so a high price from another request can persist.
+    if (k < 2) retry[k] = -saved < kRefresh * 0.02 * (full + block_ms);
+  };
+  for (uint32_t k = n; k-- > 1;) {
+    if (prefix[k + 1] > kTailRisk) break;
+    consider(k, tokens[n] - tokens[k]);
+  }
+  // A greedy pick above the sampler floor can keep a high score through a long run of
+  // first misses. Only a plain step uses this correction, and its pick can end the run.
+  const double first = std::min(prefix[1], 2.0 / (3 + first_misses_));
+  if (first_misses_ >= kFirstChecks && first <= kTailRisk) {
+    const double loss = prefix[1] > 0 ? (tokens[n] - 1) * first / prefix[1] : 0;
+    consider(0, loss);
+  }
+  if (take == n) take = probe(n, prefix, window, block_ms, priced);
+  if (take < n) return take;
+  for (uint32_t k : {0u, 1u}) {
+    auto failed = [k](const Outcome &r) { return r.checked > r.matched && r.matched <= k; };
+    if (retry[k] && std::ranges::all_of(recent_, failed) && recheck(k)) return k;
+  }
+  return uncut();
 }
 
-uint32_t SingleDrafts::probe(uint32_t n, const double *prefix, const RoundTimes &window) {
+uint32_t SingleDrafts::probe(uint32_t n, const double *prefix, const RoundTimes &window, double block_ms,
+                             bool priced) {
   if (checks_ < next_probe_) return n;
   uint32_t take = n;
   for (uint32_t k = 2; k < n; k++) {
+    // A narrower width on a flat fitted curve rules out a saving even before this prefix is timed.
+    if (window.timed(k) && window.ms(n + 1) - window.ms(k) <= 0.02 * (block_ms + window.ms(k))) priced = true;
     if (prefix[k + 1] > kTailRisk) continue;
+    // A run of full checks can leave even a measured alternative stale.
+    if (priced && !std::ranges::all_of(passes_, [=](const Pass &p) { return p.verified >= n && p.accepted < k; }))
+      continue;
     if (take == n) take = k;
     if (window.unsettled(k + 1)) {
       take = k;
       break;
     }
   }
-  // Charge the attempt now. Two attempts normally finish a timing; back off if they did not.
-  if (take < n) {
-    probes_++;
-    next_probe_ = checks_ + (probes_ % 2 ? 1 : 4 * kSharedCheck - 1);
-  }
+  // Charge the attempt even when a later change of writers discards the timing.
+  if (take < n) next_probe_ = checks_ + (++probes_ % 2 ? 1 : 4 * kSharedCheck - 1);
   return take;
 }
 

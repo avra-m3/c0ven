@@ -171,7 +171,9 @@ class OpenConfig:
     deterministic: bool = False
     """ADR-0016's switches: no PCIe share of the misses, no adaptive swaps, no prefetching."""
     fixed_work: bool = False
-    """Single-request check: use fixed costs and swap intervals. Report the plan hash."""
+    """Use fixed costs and swap intervals and report the plan hash for one request.
+    Disable early lookup and adaptive DFlash verification.
+    """
     draft_dir: str = ""
     """The drafter, a directory or a file as the model's setup finds it (models/<arch>/setup.py); empty: no
     drafting."""
@@ -211,11 +213,11 @@ class OpenConfig:
     routing_profile: bytes = b""
     """Model-specific placement data consumed at native open. Empty lets the core choose its profile."""
     draft_max: int = 0
-    """Draft layer's proposal limit per slot per round, 1-7. Zero uses the default (MTP: 3, DFlash 2: up to 7).
-    A lone writer's lookup may propose up to 7 even with a lower limit (ADR-0041). For DFlash 2 a nonzero limit
-    disables confidence-based prefix selection for a lone writer. Shared rounds then pool timings across writer
-    counts, price CPU expert misses per row and can skip drafting without two plain-step timings or a predicted
-    2% speed gain."""
+    """Draft layer's proposal limit per slot per round, 1-7. Zero uses the default (MTP: 3, DFlash 2: 7 for one writer).
+    For DFlash 2 a nonzero limit disables early lookup and adaptive verification for a lone writer.
+    Ordinary lookup may still offer up to 7 drafts (ADR-0041). Shared rounds then pool timings across writer counts,
+    price CPU expert misses per row and can skip drafting without two plain-step timings or a predicted 2% speed gain.
+    Values outside 0 to 7 raise EngineError at native open."""
     replan: Callable[[PlanOptions], MemoryPlan] | None = field(default=None, compare=False, repr=False)
     """Size a new placement from the open model's metadata. Raise PlanError if it cannot fit.
     Lives with the engine, not in the serialisable memory accounting sent between processes."""
@@ -473,7 +475,7 @@ class EngineStats:
     """Experts the CPU computed in them."""
     step_layers_missed: int = 0
     undrafted_steps: int = 0
-    """Of the steps, with drafting on, those whose rows were all writing: no slot had a draft to verify."""
+    """Steps with drafting on, all rows writing and no drafts verified. A proposal may have been made."""
     rounds: int = 0
     """Draft rounds: windows verifying drafts, of one slot or several."""
     round_rows: int = 0
@@ -519,8 +521,8 @@ class EngineStats:
     draft_ns: int = 0
     layer_drafts_1: int = 0
     """Of `layer_drafts`, those verified at position n of the slot's run, n from 1 to 7; `layer_accepted_n` of
-    `layer_accepted` the same. `layer_accepted_n / layer_drafts_n` is the share of runs that verified n drafts whose
-    first n were all accepted."""
+    `layer_accepted` the same. `layer_accepted_n / layer_drafts_n` is the share of runs that verified at least n drafts
+    whose first n were all accepted."""
     layer_drafts_2: int = 0
     layer_drafts_3: int = 0
     layer_drafts_4: int = 0
@@ -535,11 +537,10 @@ class EngineStats:
     layer_accepted_6: int = 0
     layer_accepted_7: int = 0
     layer_stop_max: int = 0
-    """Of `layer_runs`, those whose drafting reached `draft_max`; `layer_stop_share` those that reached the fewer
-    drafts the round's share gave the slot, or whose window held fewer rows than its drafts; `layer_stop_p` those that
-    stopped at a draft below `draft_min_p`; `layer_stop_choice` those where the core chose a shorter verification
-    prefix or a draft count below both `draft_max` and the slot's share. The rest stopped at the context's end or
-    the slot's pages."""
+    """Layer runs that reached `draft_max`, including by verifying a below-floor pick at that limit.
+    `layer_stop_share` counts runs limited by their share of rows. `layer_stop_p` counts probability stops.
+    `layer_stop_choice` counts runs cut below the slot's share, shortened by the solo verifier or with a
+    below-floor pick verified before `draft_max`. Plain steps are not layer runs."""
     layer_stop_share: int = 0
     layer_stop_p: int = 0
     layer_stop_choice: int = 0

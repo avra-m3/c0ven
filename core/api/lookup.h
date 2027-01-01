@@ -73,11 +73,12 @@ class WindowTimes {
 // first unless the second is more than 1.5x slower (in which case the second is clamped to 1.5x so a single jitter
 // spike cannot price the width out), and subsequent rounds clamp spikes above 1.85x the width's mean. Only a width
 // timed twice is seen. A width seen is never dearer than a wider one seen, and a width not seen is priced as
-// WindowTimes prices it. observed_ms() keeps the unclamped mean so conservative plain-step guards do not underprice
-// sustained latency increases.
+// WindowTimes prices it. observed_ms() keeps the unclamped mean for comparing alternatives.
 class RoundTimes {
  public:
   void add(uint32_t rows, double ms, uint32_t misses);
+  // Forget a confirmed price drop promptly. True if this sample needs a second one to confirm the drop.
+  bool add_solo(uint32_t rows, double ms, uint32_t misses);
   // A window of rows' time without misses; 0 while no width has been seen.
   double net(uint32_t rows) const { return net_[std::min(rows, kWidths - 1)]; }
   // The time a miss adds, in milliseconds; 0 until the widths' misses differ and the rounds are enough to tell.
@@ -86,12 +87,15 @@ class RoundTimes {
   double misses_row() const { return misses_row_ < 0 ? 0 : misses_row_; }
   // A window of rows' time with the misses a row of the rounds lately; 0 while no width has been seen.
   double ms(uint32_t rows) const { return seen_ ? net(rows) + miss_ms_ * misses_row() * rows : 0; }
+  // Price the uncut solo check against a shorter prefix, allowing for stale wider timings and isolated spikes.
+  double cut_ms(uint32_t rows) const;
   // A width is timed after two observations. A probe can finish a width with just one.
   uint32_t seen() const { return seen_; }
   bool timed(uint32_t rows) const { return rows > 0 && rows < kWidths && w_[rows].rounds >= 2; }
   bool unsettled(uint32_t rows) const { return rows > 0 && rows < kWidths && w_[rows].rounds == 1; }
-  // The unclamped observed cost before fitting the price of a miss. Never infer a cheap plain step from wider rounds.
+  // A narrower window can actually cost more than a wider one. Do not buy that saving on the fit alone.
   double observed_ms(uint32_t rows) const { return timed(rows) ? w_[rows].raw_t / w_[rows].raw_n : 0; }
+  double guarded_ms(uint32_t rows) const { return std::max(ms(rows), observed_ms(rows)); }
 
  private:
   static constexpr uint32_t kWidths = STEP_MAX_ROWS + 1;  // 0 to STEP_MAX_ROWS
@@ -100,6 +104,7 @@ class RoundTimes {
     double n = 0, m = 0, t = 0, mm = 0, mt = 0, tt = 0;
     double raw_n = 0, raw_t = 0;  // unclamped duration for conservative observed_ms()
     uint32_t rounds = 0;
+    bool cheaper = false;
   };
   void refresh();
   Sums w_[kWidths];
@@ -215,24 +220,51 @@ SharedChoice choose_shared_drafts(const std::vector<DraftOdds> &slots, uint32_t 
                                   const std::function<bool(const std::vector<uint32_t> &)> &fits = nullptr,
                                   bool guard_skip = false);
 
-// A lone DFlash writer always makes the full block. Choose how much of its proposal to verify.
-// A score estimates a match conditional on reaching that position, not acceptance of the whole prefix.
+// A lone DFlash writer requests the full block. Choose how much of it to verify.
 class SingleDrafts {
  public:
-  void add(uint32_t verified, uint32_t accepted, uint32_t emitted = ~0u);
+  // When the bonus reveals the first omitted pick, omitted is its match (0 or 1), else -1.
+  // block_ms is the estimated cost of this proposal and its preceding confirmation, if timed.
+  // cheaper is the result of add_solo for the target, not the proposal.
+  void add(uint32_t verified, uint32_t accepted, uint32_t emitted = ~0u, int omitted = -1,
+           double block_ms = 0, bool cheaper = false);
   double agreement() const;
-  // Choosing a cold probe spends the attempt even if the round cannot subsequently be timed.
-  uint32_t choose(std::span<const double> proposal, const RoundTimes &window, double block_ms);
+  // The first pick at or above the floor, including when only the plain step checked it.
+  void first(bool match);
+  // The bonus or an extra row reveals the first pick below the default threshold, if reached.
+  void boundary(double chance, bool match);
+  // The scores are conditional on reaching each pick. A positive next offers one more pick at
+  // the default threshold. commit_ms is the extra cost after a window over a plain step.
+  uint32_t choose(std::span<const double> proposal, const RoundTimes &window, double block_ms,
+                  double next = 0, double commit_ms = 0);
 
  private:
   struct Outcome {
     uint32_t checked = 0, matched = 0;
   };
+  struct Pass {
+    uint32_t verified = 0, accepted = 0;
+    bool recover = false;
+    double block_ms = 0;
+  };
   Outcome recent_[kSharedCheck];
+  Pass passes_[kSharedCheck];  // empty proposals cost a step but supply no agreement sample
+  uint32_t attempts_ = 0;
   uint32_t checks_ = 0;
+  uint32_t first_misses_ = 0;
+  double error_ = 0, reached_ = 0;  // sum of actual minus estimated matches at the implicit floor
+  uint32_t since_hit_ = kSharedCheck;  // attempts, including ones that never reached the stop
   static constexpr double kTailRisk = 0.05;
+  static constexpr uint32_t kRefresh = kSharedCheck * kSharedCheck;
+  // An unchosen width can keep its old price indefinitely without an occasional trial.
+  struct PriceAge {
+    uint32_t bypassed = 0;
+    bool confirm = false;
+  } prices_[STEP_MAX_RUN];
+  uint32_t price_trial_ = STEP_MAX_RUN;
+  bool recheck(uint32_t drafts);
   uint32_t probes_ = 0, next_probe_ = 0;
-  uint32_t probe(uint32_t n, const double *prefix, const RoundTimes &window);
+  uint32_t probe(uint32_t n, const double *prefix, const RoundTimes &window, double block_ms, bool priced);
 };
 
 // The drafts each of several slots puts in a window of rows rows, of those it made: all of them where they fit; else

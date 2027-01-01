@@ -63,13 +63,15 @@ typedef struct {
   uint32_t checkpoints;        /* slot checkpoints held in host memory, each a slot's fixed state; 0: none */
   const char *routing_profile; /* the profile that chooses the cached experts; null: the engine's own */
   const char *mtp_dir;         /* drafter file or directory (docs/MODEL_FILES.md); null or empty: no drafting */
-  /* Draft layer's proposal limit per slot per round, 1-7; 0: default (MTP 3, DFlash 2 up to 7). A lone writer's lookup
-     may exceed this limit, up to 7 (ADR-0041). For DFlash 2 a nonzero limit disables early lookup and confidence-based
-     prefix selection for a lone writer. Shared rounds then pool timings across writer counts, price CPU expert misses
-     per row and can skip drafting without two plain-step timings or a predicted 2% speed gain. */
+  /* Draft layer's proposal limit per slot per round, 1-7; 0: default (MTP 3, DFlash 2 requests 7 for a lone writer).
+     For DFlash 2 a nonzero limit disables early lookup and adaptive verification for a lone writer. Ordinary
+     lookup may still offer up to 7 drafts (ADR-0041). Shared rounds then pool timings across writer counts, price CPU
+     expert misses per row and can skip drafting without two plain-step timings or a predicted 2% speed gain. */
   uint32_t draft_max;
-  float draft_min_p;           /* a draft is the request's sampler's pick from the drafter's candidates; drafting
-                                  stops at one whose probability under the sampler is below this; default 0.5 */
+  /* A pick below this sampler probability stops the proposal. A positive value is strict. Nonpositive values
+     use the provider's default. Only with zero can a lone full-vocabulary DFlash writer adaptively verify
+     the first pick below a default floor of 0.5. */
+  float draft_min_p;
   const char *vision_path;     /* mmproj GGUF or Nano indexed checkpoint; null: no images. Needs the prompt path */
   uint32_t kv_pages;           /* the KV cache's pages of 4 cells, rounded up to a multiple of page_classes;
                                   default: slots x the context's */
@@ -112,7 +114,8 @@ typedef struct {
 /* With ENGINE_STREAM_VISION_WEIGHTS, allow spare reserved pages for image weights (Qwen up to 1 GiB,
    Nano up to 4 GiB). Without the slab Qwen pins its stages; Nano uses ordinary host memory. */
 #define ENGINE_CONFIG_HUGETLB_VISION 128u
-#define ENGINE_CONFIG_FIXED_WORK 256u  /* single-request checks: fixed window costs and swap intervals, no idle swaps */
+/* Single-request checks: fixed window costs and swap intervals, no idle swaps, early lookup or adaptive verification. */
+#define ENGINE_CONFIG_FIXED_WORK 256u
 
 /* One active rank. Layer and tensor ranges are half-open, in logical order. Layers are
  * checkpoint blocks. keys counts recurrent key groups, q and kv attention heads (a
@@ -339,7 +342,8 @@ typedef struct {
   uint64_t step_ns;
   uint64_t step_misses;        /* experts the CPU computed in them */
   uint64_t step_layers_missed; /* layers with a miss, summed over them */
-  uint64_t undrafted_steps;    /* of the steps, with drafting on, those whose rows were all writing: no slot had a draft */
+  uint64_t undrafted_steps;    /* steps with drafting on, all rows writing and no drafts verified; a proposal
+                                  may have been made */
   uint64_t rounds;             /* draft rounds: windows that verified drafts, of one slot or several */
   uint64_t round_rows;
   uint64_t round_ns;
@@ -378,21 +382,20 @@ typedef struct {
   uint64_t layer_drafts_6;
   uint64_t layer_drafts_7;
   uint64_t layer_accepted_1;   /* of layer_accepted, those at position 1, ... 7: accepted_n / drafts_n is the share
-                                  of runs that verified n drafts whose first n were all accepted */
+                                  of runs that verified at least n drafts whose first n were all accepted */
   uint64_t layer_accepted_2;
   uint64_t layer_accepted_3;
   uint64_t layer_accepted_4;
   uint64_t layer_accepted_5;
   uint64_t layer_accepted_6;
   uint64_t layer_accepted_7;
-  uint64_t layer_stop_max;     /* of layer_runs, those whose drafting reached the most a slot drafts (draft_max, at
-                                  most 7) */
+  uint64_t layer_stop_max;     /* of layer_runs, those that reached draft_max, including by verifying a pick
+                                  below the floor at that limit */
   uint64_t layer_stop_share;   /* those that reached the fewer rows the round's share gave the slot, or whose window
                                   held fewer rows than its drafts */
-  uint64_t layer_stop_p;       /* those that stopped at a draft below draft_min_p; the rest stopped at the context's
-                                  end or the slot's pages */
-  uint64_t layer_stop_choice;  /* the core chose a shorter verification prefix or a draft count below both
-                                  draft_max and the slot's share of the rows */
+  uint64_t layer_stop_p;       /* those that stopped at a pick below the probability floor */
+  uint64_t layer_stop_choice;  /* runs cut below the slot's share or shortened by the solo verifier,
+                                  or with a below-floor pick before draft_max; plain steps are not layer runs */
   uint64_t plan_hash;          /* FIXED_WORK only: ordered timing records since open, without their times; else 0 */
 } engine_stats;
 

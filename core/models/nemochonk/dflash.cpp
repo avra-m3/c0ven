@@ -258,6 +258,7 @@ Dflash::Dflash(ze::Runtime &rt, ze::Library &lib, const Residency &weights, cons
   if (bool(old) != bool(drain)) throw std::invalid_argument("incomplete Nano draft transition");
   if (old) drain->host(old->impl_->vocab_map.ids.size() * sizeof(uint32_t));
   impl_ = std::make_unique<Impl>(rt, lib, weights, options, pattern, embd, vocab, old ? old->impl_.get() : nullptr);
+  full_vocabulary = impl_->vocab_map.ids.empty();
   if (old) {
     shared::df_rebind_selector(selector, old->selector, rt, *drain);
     impl_->load(selector.projected, old->impl_.get(), &drain->transfer);

@@ -429,6 +429,9 @@ when the change does not need paired timings for them.
 | `long-two` | deployed | two near-full prompts at once, 512 tokens out each |
 | `one-card` | one-card | gpqa-1 alone, then gpqa-1 and edit-py at once on the first selected device |
 
+The `fixed` scenario disables [adaptive DFlash verification](DESIGN.md#one-writer) and
+[early lookup](DESIGN.md#lookup). Judge changes to these policies in a deployed comparison.
+
 `--claim decode`, `prompt` or `near-full` records the objective and makes the scenario that judges it mandatory.
 `--rounding` records that paired KL is required. `--skip SCENARIO=REASON` leaves a scenario out and records the
 reason in the plan and report. `--engine-arg=FLAG` passes engine flags to both arms.
@@ -1043,14 +1046,19 @@ advances. It does not log scores for forced input rows or for guessed tokens emi
 Engine interface cannot force a token other than the model's sample. For a lone writer the same flag logs
 `DEPTH` followed by the slot, the number of tokens already generated and the draft length requested before
 the probability cutoff. For a lone DFlash decode block, `VERIFY` gives the slot, tokens already
-generated, drafts verified, drafts accepted and the sampled probabilities of all proposed drafts
-before any prefix cut (for diagnostics and acceptance-rate auditing; it does not log raw logit gaps,
-entropies, token IDs or match estimates). `OUTCOME` gives the same slot and generation count, the
-number of tokens emitted in this round and the first omitted draft's outcome (1 for a match, 0 for
-a mismatch, -1 if unknown). An emitted bonus can reveal that outcome even when it ends the request.
-Count at most the emitted positions when interpreting `VERIFY`; the target may score past a stop token.
-Use an explicit depth of seven to collect full proposals and their outcomes. Time runs with
-diagnostics off.
+generated, drafts verified, drafts accepted and the sampler probabilities of the drafts before any
+verification cut. This includes the first below-floor pick if the verifier checked it. A plain step
+can report zero verified with probabilities still present. The line has no token IDs or match estimates.
+`OUTCOME` gives the same slot and generation count, the number of tokens emitted and whether the first
+draft omitted by the verifier matched (1 for a match, 0 for a mismatch, -1 if unknown). A pick withheld
+by the probability floor is not an omitted draft. An emitted bonus can reveal the outcome even when it
+ends the request. Use the emitted count to bound acceptance: the target may score past a stop token.
+Match records by slot and generation count. A `DEPTH` need not have a `VERIFY`: lookup can replace
+the proposal, for example, or another writer can join before verification.
+
+To check the whole DFlash proposal for a lone writer, set `engine_config.draft_max` to seven.
+This disables adaptive verification and early lookup. Probability stops and ordinary lookup still
+apply. Time runs with diagnostics off.
 
 [`tools.verify_live`](../tools/verify_live.py) records a live `Engine` tape as `RunEvidence` and converts measured
 image requests to `ImageSample`. Pass timing samples and the binary hash to `verify_costs.OverheadSample` directly.

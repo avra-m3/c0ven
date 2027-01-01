@@ -124,8 +124,12 @@ int main() {
   check(mixed_inputs.layer_attention_input_bf16.data() == layers && mixed_inputs.layer_mean_bf16.empty(),
         "mixed attention inputs advertised as layer means");
   check(provider.default_min_p() == 0.5, "unexpected default DFlash probability floor");
+  check(!provider.adaptive_stop(), "must opt in to a full vocabulary");
+  lists.full_vocabulary = true;
+  check(provider.adaptive_stop(), "full head cannot use a default stop");
   DflashDrafter mapped(lists, 3, 32, 1024, layers, DfFeature::attention_input, 0.55);
-  check(mapped.default_min_p() == 0.55, "configured DFlash probability floor not preserved");
+  check(mapped.default_min_p() == 0.55 && !mapped.adaptive_stop(), "configured DFlash floor not preserved");
+  lists.full_vocabulary = false;
   Picks pick;
   const DraftSequence a{0, 1}, b{1, 1}, z{2, 1};
   {

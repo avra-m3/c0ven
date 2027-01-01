@@ -23,12 +23,12 @@ def numbers(report: Mapping[str, str]) -> dict[str, int | float | str]:
 def derive(report: Mapping[str, str]) -> dict[str, float]:
     """What the counters say about the engine since it started; a ratio whose divisor is zero is left out.
 
-    `step_ms` and `round_ms`: a decode step without drafts, and a draft round, on average. `misses_per_row`: experts
-    the CPU computed per decode row, steps and rounds together. `tokens_per_s` for `step`, `layer` and `lookup`: tokens
-    out per second of the cards' time in plain steps, in rounds with the draft layer's drafts and in rounds with drafts
-    from the slot's own tokens, each counting the one token a run always gives and the drafts accepted. Side by side
-    they say which source pays. `accepted_per_run` for `layer` and `lookup`: drafts accepted each time a slot drafted.
-    `undrafted_share`: of the plain steps, those with drafting on where every row wrote and no slot had a draft.
+    `step_ms` and `round_ms`: average time per plain decode step and per draft round. `misses_per_row`: experts the CPU
+    computed per decode row, steps and rounds together. `tokens_per_s` for `step`, `layer` and `lookup`: plain decode
+    rows, or one token per run plus accepted drafts, per second of the respective step or round time. These rates
+    do not use the request's emitted token count or wall time. `accepted_per_run`: drafts accepted per layer or
+    lookup run. `undrafted_share`: of the plain steps, those with drafting on where all rows wrote and no drafts
+    were verified. The drafter may still have made a proposal.
     `reading_round_share`: of the writers' rounds and undrafted steps run while another slot read its prompt, the
     rounds.
     `busy`: the engine thread's time in plans over the time since open; `swap_share` the swap rounds' part of it.
@@ -37,9 +37,9 @@ def derive(report: Mapping[str, str]) -> dict[str, float]:
     `draft_pass_ms`: what a plan's decode did after its step or round, the draft layer's pass with the sampling, on
     average; `draft_pass_share` its part of the engine thread's time in plans.
     `layer_accepted_at_<n>`, n from 1 to 7: of the slot-runs that verified n or more of the draft layer's drafts, those
-    whose first n were accepted. `layer_stopped_at_max`, `_share`, `_p` and `_choice`: of the slot-runs with the draft
-    layer's drafts, those whose drafting reached `draft_max`, reached the fewer drafts the round's share gave the slot,
-    stopped at a draft below `draft_min_p`, or used a shorter draft count or verification prefix chosen by the core."""
+    whose first n were accepted. `layer_stopped_at_max`, `_share`, `_p` and `_choice`: shares of layer runs by stop
+    reason. Choice includes a below-floor pick verified before `draft_max`, so it does not measure cuts alone.
+    A plain step that verifies none of its proposal is outside these ratios."""
     n = numbers(report)
 
     def count(key: str) -> float:

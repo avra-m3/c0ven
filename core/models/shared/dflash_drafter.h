@@ -91,6 +91,7 @@ struct DflashSelector {
 class DflashPasses {
  public:
   DflashSelector selector;
+  bool full_vocabulary = false;  // a mapped head keeps its probability floor (ADR-0091)
   virtual ~DflashPasses() = default;
   virtual void df_start(uint32_t slot, uint32_t first) = 0;
   virtual DfCandidates df_pass_rows(TargetRows view, std::span<const ConfirmedRun> runs,
@@ -120,6 +121,7 @@ class DflashDrafter final : public Drafter {
   uint32_t default_tokens() const override { return STEP_MAX_RUN - 1; }
   uint32_t max_tokens() const override { return STEP_MAX_RUN - 1; }
   bool adaptive_block_depth() const override { return true; }
+  bool adaptive_stop() const override { return passes_.full_vocabulary && default_min_p_ == 0.5; }
   double default_min_p() const override { return default_min_p_; }
 
  private:
