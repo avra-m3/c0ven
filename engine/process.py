@@ -129,7 +129,8 @@ class SwapWatch:
 
     def stop(self) -> None:
         self._stop.set()
-        self._thread.join()
+        if self._thread.ident is not None:
+            self._thread.join()
 
 
 class State(Enum):
@@ -448,14 +449,16 @@ def serve(
     writer = threading.Thread(target=_writer, args=(stdout, events), name="protocol-writer", daemon=True)
     writer.start()
 
-    def loaded(facts: EngineFacts, load: Load) -> str | None:
-        """INFO and READY for a load; or, past the swap-out or fallback limit, the reason to fail."""
+    def load_info(facts: EngineFacts, load: Load) -> protocol.Info:
+        """Prepare INFO or reject a load past the swap-out or fallback limit."""
         measured = load.facts()
         pages = int(measured.get("pswpout", "0"))
         if swapout_limit_mib is not None and pages * 4096 > swapout_limit_mib * 2**20:
-            return f"the host swapped out {pages * 4096 / 2**20:.0f} MiB while loading, over {swapout_limit_mib:g}"
+            raise RuntimeError(
+                f"the host swapped out {pages * 4096 / 2**20:.0f} MiB while loading, over {swapout_limit_mib:g}"
+            )
         if check_loaded is not None and (reason := check_loaded(facts)) is not None:
-            return reason
+            raise RuntimeError(reason)
         rows, notes = fit_report(facts) if fit_report is not None else ([], [])
         if rows:
             fit.write(rows, notes)
@@ -481,9 +484,7 @@ def serve(
             controller.active = facts
             facts_info["placement"] = json.dumps(controller.current(facts), separators=(",", ":"))
             facts_info["visible_gpus"] = json.dumps(controller.inventory.visible(), separators=(",", ":"))
-        events.put(protocol.Info(facts_info))
-        events.put(protocol.Ready(facts.max_context, facts.slots))
-        return None
+        return protocol.Info(facts_info)
 
     load = Load()
     try:
@@ -493,16 +494,7 @@ def serve(
         events.put(None)
         writer.join()
         return 1
-    if (failure := loaded(facts, load)) is not None:
-        engine.close()
-        events.put(protocol.Error(None, failure))
-        events.put(None)
-        writer.join()
-        return 1
-    reader = threading.Thread(target=_reader, args=(stdin, commands, controller), name="protocol-reader", daemon=True)
-    reader.start()
-    tier = disk(facts) if disk is not None else None
-    scheduler = Scheduler(engine, facts, options, rule, cost=read_cost(cost_file), disk=tier)
+    scheduler: Scheduler | None = None
     images: dict[int, list[Image]] = {}
     """Each request's images from its IMG lines, until its GEN."""
     bad_images: dict[int, str] = {}
@@ -513,8 +505,17 @@ def serve(
     wake_after = False
     exit_after = False
     status = 0
-    swap_watch.start()
     try:
+        initial_info = load_info(facts, load)
+        tier = disk(facts) if disk is not None else None
+        scheduler = Scheduler(engine, facts, options, rule, cost=read_cost(cost_file), disk=tier)
+        swap_watch.start()
+        reader = threading.Thread(
+            target=_reader, args=(stdin, commands, controller), name="protocol-reader", daemon=True
+        )
+        reader.start()
+        events.put(initial_info)
+        events.put(protocol.Ready(facts.max_context, facts.slots))
         while True:
             idle_wait = scheduler.idle and not (state is State.AWAKE and scheduler.can_write_ahead)
             try:
@@ -621,8 +622,8 @@ def serve(
                 facts = engine.wake()
                 # Check the retained disk tier against the new facts before publishing READY.
                 scheduler = Scheduler(engine, facts, options, rule, cost=read_cost(cost_file), disk=tier)
-                if (failure := loaded(facts, load)) is not None:
-                    raise RuntimeError(failure)
+                events.put(load_info(facts, load))
+                events.put(protocol.Ready(facts.max_context, facts.slots))
                 state = State.AWAKE
             if not scheduler.idle:
                 for e in scheduler.tick(0.002):
@@ -635,7 +636,7 @@ def serve(
         status = 1
     finally:
         swap_watch.stop()
-        if state is not State.ASLEEP:  # asleep, it was written at the sleep
+        if scheduler is not None and state is not State.ASLEEP:  # asleep, it was written at the sleep
             write_cost(cost_file, scheduler.cost)
         # A stuck queue never finishes, and closing would wait on it. The process is ending, so the kernel frees the
         # cards.

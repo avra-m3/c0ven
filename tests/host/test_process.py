@@ -239,6 +239,29 @@ def test_sleep_cancels_the_running_request_and_refuses_the_queued_one(exit_after
     assert (e.p.wait(timeout=30) if exit_after else e.quit()) == 0
 
 
+def test_startup_rejects_invalid_disk_root_before_ready(tmp_path: Path):
+    root = tmp_path / "not-a-directory"
+    root.touch()
+    engine = MockEngine()
+    out = io.StringIO()
+    status = serve(
+        engine,
+        open_config(),
+        rule=every_16k,
+        options=SchedulerOptions(),
+        stdin=io.StringIO("QUIT\n"),
+        stdout=out,
+        disk=lambda facts: DiskTier(root, "test", 2**20, facts=facts),
+    )
+    assert status == 1
+    with pytest.raises(EngineError, match="not open"):
+        _ = engine.config
+    (failure,) = [protocol.parse_event(line) for line in out.getvalue().splitlines()]
+    assert isinstance(failure, protocol.Error)
+    assert failure.rid is None
+    assert str(root) in failure.message
+
+
 def test_wake_rejects_changed_disk_policy_before_ready(tmp_path: Path):
     class ChangedTail(MockEngine):
         def wake(self) -> EngineFacts:
