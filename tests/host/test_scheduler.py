@@ -594,7 +594,7 @@ def test_checkpoints_are_evicted_without_breaking_requests():
         run.add(rid, prompt(24, start=rid * 50 + 3), 2)
     run.until_idle()
     assert run.errors() == []
-    assert len(run.scheduler.state.checkpoints) <= 2
+    assert run.scheduler.state.evicted_for_room > 0
 
 
 def test_a_mark_with_every_checkpoint_unanswered_is_skipped():
@@ -629,11 +629,11 @@ def test_a_pool_of_none_takes_no_checkpoints_and_reads_each_prompt_whole():
 
 
 def test_admission_waits_for_pages():
-    run = make(open_config(slots=2, context=64, pages=12))
+    run = make(open_config(slots=2, context=64, pages=16))
     run.add(1, prompt(20), 20)
     run.add(2, prompt(20, start=100), 20)
     run.tick()
-    assert run.scheduler.by_rid[2].phase is Phase.WAITING, "10 pages each, 12 in all"
+    assert run.scheduler.by_rid[2].phase is Phase.WAITING, "10 pages each, 16 in all"
     run.until_idle()
     assert run.errors() == []
     assert len(run.tokens(2)) == 20

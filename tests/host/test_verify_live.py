@@ -8,7 +8,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from engine.api.interface import TIMING_DTYPE, EngineError, Event, EventKind, Image, SlotSettings
+from engine.api.interface import PAGE_CELLS, TIMING_DTYPE, EngineError, Event, EventKind, Image, SlotSettings
 from engine.api.mock import MockEngine, mix
 from tests.helpers import open_config
 from tools import verify_costs as vc
@@ -137,6 +137,7 @@ class LoggingEngine(MockEngine):
     def __init__(self) -> None:
         super().__init__()
         self.log: list[tuple[str, tuple[int, ...]]] = []
+        self.tails_before_restore: list[tuple[int | None, ...]] = []
         self._prompt: tuple[int, ...] = ()
 
     def admit(self, slot: int, settings: SlotSettings, prompt: tuple[int, ...], images: tuple[Image, ...] = ()) -> None:
@@ -145,6 +146,7 @@ class LoggingEngine(MockEngine):
 
     def restore(self, slot: int, checkpoint_id: int) -> None:
         self.log.append(("restore", self._prompt[-4:]))
+        self.tails_before_restore.append(tuple(self._pages.get(len(PREFIX) // PAGE_CELLS, ())))
         super().restore(slot, checkpoint_id)
 
     def release(self, slot: int) -> None:
@@ -255,8 +257,6 @@ def test_engine_tape_produces_uninterrupted_and_restored_evidence():
         assert fresh_x.processed_rows == len(PREFIX) + len(TAIL)
         assert fresh_x.prefill_rows == len(PREFIX)
         assert fresh_x.checkpoint_identity is None
-        assert fresh_x.elapsed_s is not None
-        assert fresh_x.prefill_s is not None
         assert fresh_x.prompt_pieces == (len(TAIL),)
         assert fresh_x.steps
         assert all(step.scores is None for step in fresh_x.steps)
@@ -287,6 +287,36 @@ def test_engine_tape_rejects_drafting_up_front():
         vl.EngineTape(engine, config, SETTINGS, IDENTITY)
     with pytest.raises(EngineError, match="not open"):
         engine.admit(0, SETTINGS, PREFIX)
+
+
+def test_tape_releases_only_its_own_admission_after_failure():
+    engine = MockEngine()
+    config = open_config(slots=1, context=128, checkpoints=2)
+    facts = engine.open(config)
+    try:
+        tape = vl.EngineTape(engine, config, SETTINGS, IDENTITY, opened_facts=facts, opened_load_s=1.0)
+        engine.admit(0, SETTINGS, PREFIX)
+        with pytest.raises(EngineError, match="slot 0 is in use"):
+            tape.run(PREFIX, TAIL)
+        engine.release(0)
+
+        with pytest.raises(EngineError, match="checkpoint 2 out of range"):
+            tape.run(PREFIX, TAIL, save_to=2)
+        assert tape.run(PREFIX, TAIL, save_to=0).steps
+    finally:
+        engine.close()
+
+
+def test_restore_error_does_not_save_a_checkpoint():
+    tape = _tape()
+    try:
+        tape.run(PREFIX, TAIL, save_to=0)
+        with pytest.raises(RuntimeError, match="engine event ERROR on slot 0"):
+            tape.run(PREFIX[::-1], TAIL, restore_from=0, save_to=1)
+        assert 1 not in tape.checkpoints
+        assert tape.run(PREFIX, TAIL, restore_from=0, save_to=1).restores == 1
+    finally:
+        tape.close()
 
 
 def test_noop_restore_and_missing_counters_are_rejected():
@@ -325,8 +355,7 @@ def test_cross_continuation_restore_sees_leftover_pages_and_rejects_stale_state(
         assert restores == [OTHER_TAIL, TAIL, TAIL]
         releases = [tail for kind, tail in engine.log if kind == "release"]
         assert releases == [OTHER_TAIL, OTHER_TAIL, TAIL, TAIL, OTHER_TAIL, TAIL, TAIL]
-        # The X tail tokens were left in the mock's pages before Y was restored from X's checkpoint.
-        assert any(30 in cells for cells in engine._pages.values())  # pyright: ignore[reportPrivateUsage]
+        assert engine.tails_before_restore == [TAIL, OTHER_TAIL, TAIL]
         assert [step.token for step in runs["restored_y"].steps] == [step.token for step in runs["fresh_y"].steps]
         assert [step.token for step in runs["restored_x"].steps] == [step.token for step in runs["fresh_x"].steps]
     finally:

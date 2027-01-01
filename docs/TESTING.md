@@ -45,7 +45,7 @@ The tests that exist ([DEVELOPING.md](DEVELOPING.md#tests) describes each):
 | --- | --- | --- |
 | 1 | `tests/host/`, `gguf_test`, `direct_test`, `mrope_test`, `yarn_test`, `experts_test`, `quant_test`, `cpu_experts_test`, `row_cache_test`, `step_fits_test`, `nemochonk_test`, `nemochonk_head_test`, `engine_thread_test`, `reshard_test`, `drain_test` | ring buffers, the free list |
 | 2 | `ze_smoke_test`, `topk_test`, `gemm_test`'s DPAS layout check | some builtins |
-| 3 | `matvec_test`, `moe_test`, `step_rows_test`, `gemm_test`, `qgemm_test`, `swiglu_limit_test`, `attn_test`, `kv16_test`, `vision_test`, `pixtral_gpu_test`, `nemochonk_kernels_test` | |
+| 3 | `matvec_test`, `moe_test`, `step_rows_test`, `qwen_router_test`, `mxfp4_test`, `gemm_test`, `qgemm_test`, `swiglu_limit_test`, `attn_test`, `kv16_test`, `vision_test`, `pixtral_gpu_test`, `nemochonk_kernels_test` | |
 | 4 | `encoder_test` | a text layer |
 | 5 | `kl_test`, `api_test`, the tokenizer check in `tests/end_to_end/`, [Nano checks](#nano-checks) | free-running |
 | 6 | `batch_test`, `pack_test`, `hugetlb_kv_ckpt_test`, `qwen4exp_hugetlb_kv_ckpt_test`, `api_test`'s drafting and swap cases | two runs, worker counts |
@@ -536,6 +536,8 @@ for diagnosis. A separate process records when it detects the runner's exit. Whe
 the time charge runs through that detection, excluding any later wait. Without a detection record the
 runner charges time through the next reservation. In this mode it always charges swap through the next reservation.
 Recovery requires the original host and boot, a recorded starting point and continuous counters.
+The last reservation's closing host check must pass even when all tests passed. Missing or reconstructed
+totals leave the report incomplete. A failed host check or a breached swap limit fails verification.
 
 Each `block-<block>-attempt-<attempt>` directory holds `start.json`, append-only `events.jsonl`, server logs,
 per-leg cache directories and the attempt's `outcome.json`. Only complete blocks get `receipt.json` and a
@@ -986,7 +988,9 @@ python -m tools.check_report check-one --format pr --head abc1234
 
 Repeat `--also` to include more checks. Each keeps its own results. The optional `--inventory` file lists the
 expected tests in order for each CTest step, for example `{"gpu":["ze_smoke_test"],"edges":["encoder_test"]}`.
-It applies to all directories. Without it, the report marks the test selection as unknown.
+It applies to all directories and adds to the tests required by each saved check. The report uses the saved
+CTest and encoder results, including blocked tests. For older checks with only text logs, the selection is
+unknown unless you supply an inventory.
 
 Choose an `--out` directory outside the saved checks. Keep `report.json` and `summary.md` private. Only `pr.md`
 is for publication. `--format pr` prints that same Markdown and needs no output directory. Pass the pull request's

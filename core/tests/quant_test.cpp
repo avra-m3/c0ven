@@ -75,7 +75,7 @@ std::vector<double> act_values(ggml_type t, const uint8_t *row, int64_t K) {
     }
     return v;
   }
-  std::vector<float> f(K);
+  std::vector<float> f(K, NAN);
   ggml_get_type_traits(t)->to_float(row, f.data(), K);
   for (int64_t i = 0; i < K; i++) v[i] = f[i];
   return v;
@@ -117,7 +117,7 @@ int main() {
     const int64_t K = 2560, rows = 8;
     const size_t rb = ggml_row_size(t, K);
     std::vector<uint8_t> W = test::random_blocks(type, rows * K / qk, rng);
-    std::vector<float> wf((size_t)(rows * K));
+    std::vector<float> wf((size_t)(rows * K), NAN);
     ggml_get_type_traits(t)->to_float(W.data(), wf.data(), rows * K);
     float wmax = 0;
     for (float v : wf) {
@@ -141,14 +141,16 @@ int main() {
     const std::vector<double> xv = act_values(tr->vec_dot_type, xq.data(), K);
     double worst = 0;
     for (int64_t r = 0; r < rows; r++) {
-      float got;
+      float got = NAN;
       tr->vec_dot((int)K, &got, 0, W.data() + r * rb, 0, xq.data(), 0, 1);
       double ref = 0, mag = 0;
       for (int64_t i = 0; i < K; i++) {
         ref += (double)wf[r * K + i] * xv[i];
         mag += std::fabs((double)wf[r * K + i] * xv[i]);
       }
-      worst = std::max(worst, std::fabs(got - ref) / mag);
+      const double err = std::fabs(got - ref) / mag;
+      EXPECT(std::isfinite(err), "%s: non-finite CPU dot product error at row %lld", name, (long long)r);
+      worst = std::max(worst, err);
     }
     EXPECT(worst <= 1e-4, "%s: the CPU dot product is %.2e of sum |w x| from ggml's dequantisation", name, worst);
     std::printf("%-8s table, fields and runs layout ok; CPU dot product with %s within %.2e of sum |w x|\n", name,

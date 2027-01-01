@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from tools import check, verify_judge, verify_pieces
+from tools import check, check_coverage, verify_judge, verify_pieces
 from tools import verify_metrics as vm
 from tools.check import (
     Client,
@@ -836,28 +836,22 @@ def test_qwen4_profile_selects_gpu_and_edge_tests(monkeypatch: pytest.MonkeyPatc
         runner.step2()
         runner.step5({"same-tokens", "long", "long-two", "one-card"})
 
-    assert [call.args[:2] for call in ctest.call_args_list] == [
-        (
+    gpu, matvec, edges = ctest.call_args_list
+    assert gpu.args == (
+        "gpu",
+        [
+            "-L",
             "gpu",
-            [
-                "-L",
-                "gpu",
-                "-R",
-                "^(ze_smoke|moe|step_rows|topk|gemm|qgemm|swiglu_limit|dflash_attn|attn|"
-                "yarn_kernel|kv16|qwen4_gdn|qwen4_features|qwen4_hc|qwen4_prompt_p2p|qwen4_qsa_selection|qwen4_gdn_chunk|"
-                "qwen4_dflash_provider_gpu|qwen4_dflash|qwen4_mtp_provider_gpu|qwen4_kl|"
-                "hugetlb_kv_ckpt)_test$",
-            ],
-        ),
-        ("matvec", ["-L", "gpu", "-R", "^matvec_test$"]),
-        ("edges", ["-R", "^(qwen4_api|qwen4_encoder)_test$"]),
-    ]
-    assert ctest.call_args_list[1].kwargs == {"extra_env": {"FLASH_MODEL": str(ROOT / "model.gguf")}}
-
-
-def test_both_profiles_run_shared_kv16():
-    assert not re.search(check.NON_FLASH_GPU_TESTS, "kv16_test")
-    assert re.search(check.QWEN4_GPU_TESTS, "kv16_test")
+            "-R",
+            "^(ze_smoke|moe|step_rows|topk|gemm|qgemm|swiglu_limit|dflash_attn|attn|"
+            "yarn_kernel|kv16|qwen_router|qwen4_gdn|qwen4_features|qwen4_hc|qwen4_prompt_p2p|"
+            "qwen4_qsa_selection|qwen4_gdn_chunk|qwen4_dflash_provider_gpu|qwen4_dflash|"
+            "qwen4_mtp_provider_gpu|qwen4_kl|hugetlb_kv_ckpt)_test$",
+        ],
+    )
+    assert matvec.args == ("matvec", ["-L", "gpu", "-R", "^matvec_test$"])
+    assert matvec.kwargs == {"extra_env": {"FLASH_MODEL": str(ROOT / "model.gguf")}}
+    assert edges.args == ("edges", ["-R", "^(qwen4_api|qwen4_encoder)_test$"])
 
 
 def test_flash_next_profile_excludes_qwen4_gpu_tests(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
@@ -1035,8 +1029,10 @@ def test_gpu_evidence(ctest_build: Path, monkeypatch: pytest.MonkeyPatch, device
         "dflash_attn",
         "attn",
         "kv16",
+        "qwen_router",
         "qwen4exp_hugetlb_kv_ckpt",
         "yarn_kernel",
+        "mxfp4",
         "nemochonk_kernels",
         "pixtral_gpu",
         "batch",
@@ -1071,7 +1067,7 @@ def test_gpu_evidence(ctest_build: Path, monkeypatch: pytest.MonkeyPatch, device
     assert "new_test" in row["selected"]
     assert row["results"]["new_test"]["status"] == "passed"
     assert row["results"]["ze_smoke_test"]["cards"] == devices
-    assert legacy == {"step": "gpu", "rc": 0, "summary": "22 required tests passed"}
+    assert legacy == {"step": "gpu", "rc": 0, "summary": f"{len(names)} required tests passed"}
     filters = ["-L", "gpu", "-E", "^(api|vision|encoder|qwen4_.*|hugetlb_kv_ckpt)_test$"]
     assert [json.loads(line) for line in (ctest_build / "calls").read_text().splitlines()] == [
         [[*filters, "--show-only=json-v1"], str(devices), mask],
@@ -1204,6 +1200,18 @@ def test_missing_inventory_stops_before_execution(ctest_build: Path, monkeypatch
     assert len((ctest_build / "calls").read_text().splitlines()) == 1
     with pytest.raises(check.Blocked, match=r"missing from discovery: .*hugetlb_kv_ckpt_test"):
         runner.step2()
+
+
+def test_failed_discovery_reports_missing_required_tests(ctest_build: Path, monkeypatch: pytest.MonkeyPatch):
+    runner = parse_check(monkeypatch, ctest_build.parent)
+    runner.b = ctest_build.parent
+    with pytest.raises(check.Blocked, match="--show-only=json-v1"):
+        runner.step2()
+    rows = [json.loads(line) for line in (runner.out / "results.jsonl").read_text().splitlines()]
+    assert check_coverage.ctest_statuses(rows) == {
+        "gpu": dict.fromkeys(check.check_ctest.REQUIRED["flash-next"]["gpu"], "missing")
+        | {"hugetlb_kv_ckpt_test": "not_applicable"}
+    }
 
 
 def test_kl_checks_loaded_devices(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):

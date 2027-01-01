@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import pytest
 
-from tools import check, check_pr, verify, verify_judge, verify_report
+from tools import check, check_ctest, check_pr, verify, verify_judge, verify_report
 from tools.verify_judge import DEFAULT_MARGIN, IDENTICAL, NEEDS_DECISION, SAME, UNKNOWN, impact, judge
 
 ROOT = Path(__file__).parent / "fixtures/checks"
@@ -399,6 +399,41 @@ def test_skipped_test_alone_leaves_coverage_partial(tmp_path: Path):
         assert result["tests"]["edges"]["encoder_test"] == state
 
 
+@pytest.mark.parametrize(
+    ("name", "output", "expected"),
+    [
+        ("ze_smoke_test", None, "blocked"),
+        ("encoder_test", "skipped over the limit", "blocked"),
+        ("encoder_test", "failed 0.8 0.8", "failed"),
+    ],
+)
+def test_public_test_status_includes_runner_checks(tmp_path: Path, name: str, output: str | None, expected: str):
+    step = "edges" if output else "gpu"
+    rows = [json.loads(line) for line in (ROOT / "suites/results.jsonl").read_bytes().splitlines()]
+    suite = next(row for row in rows if row.get("suite") == step)
+    if output:
+        suite["results"]["api_test"] = {"status": "passed"}
+        suite.update(verdict="pass", returncode=0)
+        text = f"SUBCASE img64 run\nSUBCASE img64 passed 1 1\nSUBCASE img8 run\nSUBCASE img8 {output}\nSUBCASES END"
+        encoder = check_ctest.encoder("flash-next", ["img8", "img64"], text)
+        events = [encoder, suite]
+    else:
+        suite["results"][name]["cards"] = 1
+        suite["verdict"] = "blocked"
+        events = [suite]
+    log = tmp_path / "results.jsonl"
+    log.write_text("".join(json.dumps(row) + "\n" for row in events))
+    result = verify_report._assessment(  # pyright: ignore[reportPrivateUsage]
+        {}, [], [], [log], failed=True, complete=False, gaps=[]
+    )
+    assert result["tests"][step][name] == expected
+    assert result["correctness"] == ("failed" if expected == "failed" else "unknown")
+    plan = dict(base="1" * 40, head="2" * 40, model="model.gguf")
+    public = check_pr.verification(dict(plan=plan, verification=result))
+    assert f"{name} ({expected})" in public.split("<details>")[0]
+    assert f"{name} (passed)" not in public
+
+
 def test_affected_plan_and_partial_output(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
     model = tmp_path / "test.gguf"
     model.write_bytes(b"model")
@@ -574,6 +609,9 @@ def test_affected_pairs_both_long_groups_for_each_change(tmp_path: Path, path: s
     reason, paired = impact(a, b)
     assert reason not in (SAME, UNKNOWN)
     assert paired == ["long", "long-two"]
+    if path in {"docs/model/manifest.json", "unknown.xyz"}:
+        assert reason != IDENTICAL
+        assert impact(a, b, mock=True) == (reason, paired)
 
 
 def test_serving_inputs(tmp_path: Path):
@@ -620,14 +658,5 @@ def test_serving_inputs(tmp_path: Path):
     (b / "build/core/libengine.so").write_bytes(b"other")
     assert impact(a, b)[0] == "Different serving binaries"
     (b / "build/core/libengine.so").write_bytes(b"same")
-    commit(b, "docs/model/manifest.json")
-    assert impact(a, b, mock=True)[0] != SAME
-    assert impact(a, b)[0] != IDENTICAL
-    commit(b, "unknown.xyz")
-    assert impact(a, b, mock=True)[0] != SAME
-    commit(b, "engine/scheduler.py")
-    assert impact(a, b)[1] == paired
-    commit(b, "core/models/qwen4/prompt.cpp")
-    assert impact(a, b)[1] == ["long", "long-two"]
     commit(b, "uv.lock")
     assert impact(a, b)[0] == "Different dependencies"

@@ -606,8 +606,6 @@ void Residency::load_device(ze::Runtime &rt, bool first, Rebind *tx) {
     if (used != host + used_before || gpu + host + disk != count * packed)
       throw std::runtime_error("Nano expert residency byte mismatch");
     if (layer_plans_.back().owned) arena_.settle();
-    trunk_allocated_ = allocated;
-    gpu_bytes_ = gpu;
   }
   for (uint32_t card = 0; card < cards; ++card) {
     if (!rt.binding(card).base && rt.device_bytes(card) - before[card] != allocated + gpu_alloc[card])

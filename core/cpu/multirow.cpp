@@ -265,7 +265,8 @@ RowDecoder row_decoder_for(uint32_t type) {
 }
 
 DotRows dot_rows_for(uint32_t type) {
-  if (!packed_rows()) return nullptr;
+  // A generic ggml build sums in a different order even on a host with AVX2.
+  if (!packed_rows() || !ggml_cpu_has_avx2()) return nullptr;
   switch ((ggml_type)type) {
     case GGML_TYPE_IQ2_S: return iq_rows<block_iq2_s, 8>;
     case GGML_TYPE_IQ3_XXS: return iq_rows<block_iq3_xxs, 4>;

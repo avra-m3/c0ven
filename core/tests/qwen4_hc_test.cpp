@@ -409,30 +409,30 @@ int main() {
     L.synchronize();
 
     std::vector<uint16_t> init_out(ref_out.size(), 0xcafe), got(ref_out.size()), got2(ref_out.size());
-    for (bool two_cards : {false, true}) {
+    for (bool with_out2 : {false, true}) {
       L.copy(dout, init_out.data(), init_out.size() * sizeof(uint16_t));
-      L.copy(dout2, init_out.data(), init_out.size() * sizeof(uint16_t));
+      if (with_out2) L.copy(dout2, init_out.data(), init_out.size() * sizeof(uint16_t));
       L.synchronize();
-      uint16_t *out2_arg = two_cards ? dout2 : nullptr;
+      uint16_t *out2_arg = with_out2 ? dout2 : nullptr;
       L.launch(lib.get(card, "qwen4_35b_prompt", "p_moe_combine"),
-               {dy, dinv, dw, ds, drl, pp, dout, out2_arg, 0u, T, 0u, two_cards ? T : 0u, kExperts}, Q_EMBD / 512, T, 1, 64);
+               {dy, dinv, dw, ds, drl, pp, dout, out2_arg, 0u, T, 0u, with_out2 ? T : 0u, kExperts}, Q_EMBD / 512, T, 1, 64);
       L.synchronize();
       L.copy(got.data(), dout, got.size() * sizeof(uint16_t));
-      L.copy(got2.data(), dout2, got2.size() * sizeof(uint16_t));
+      if (with_out2) L.copy(got2.data(), dout2, got2.size() * sizeof(uint16_t));
       L.synchronize();
       for (size_t i = 0; i < (size_t)pp_n * Q_EMBD; i++) {
         EXPECT(signed_ulp16(got[i], ref_out[i]) <= 1 ||
                    std::fabs(ggml_fp16_to_fp32(got[i]) - ggml_fp16_to_fp32(ref_out[i])) <= 1e-5f,
                "p_moe_combine out[%zu]: got %04x ref %04x", i, got[i], ref_out[i]);
-        if (two_cards) {
+        if (with_out2) {
           EXPECT(got2[i] == got[i], "p_moe_combine out2[%zu] != out: %04x vs %04x", i, got2[i], got[i]);
         }
       }
       for (size_t i = (size_t)pp_n * Q_EMBD; i < got.size(); i++) {
         EXPECT(got[i] == 0xcafe, "p_moe_combine wrote out past pp.n at %zu", i);
-        EXPECT(got2[i] == 0xcafe, "p_moe_combine wrote out2 past pp.n at %zu", i);
+        if (with_out2) EXPECT(got2[i] == 0xcafe, "p_moe_combine wrote out2 past pp.n at %zu", i);
       }
-      std::printf("p_moe_combine (%s): ok\n", two_cards ? "out + out2" : "out only");
+      std::printf("p_moe_combine (%s): ok\n", with_out2 ? "out + out2" : "out only");
     }
     for (void *p : {static_cast<void *>(dy), static_cast<void *>(dinv), static_cast<void *>(dw),
                     static_cast<void *>(ds), static_cast<void *>(drl), static_cast<void *>(dout),

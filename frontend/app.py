@@ -293,6 +293,10 @@ def create_app(
         error_type: str = "server_error",
     ) -> Response:
         prompt = await render(req)
+        # Restart before committing stream headers. Sleep may have won the lock while this request waited.
+        if engine.status == "stopped":
+            await engine.start()
+        admitting()
         req = replace(req, max_tokens=generate.budget(engine, prompt, req.max_tokens, default_max_tokens))
         supplied = request.headers.get("x-c0ven-request-id")
         request_id = supplied if supplied and re.fullmatch(r"[A-Za-z0-9_.: -]{1,128}", supplied) else None

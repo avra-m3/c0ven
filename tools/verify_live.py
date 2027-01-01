@@ -107,7 +107,6 @@ class EngineTape:
                         os.environ["ENGINE_AUDIT_PICKS"] = previous
         self._serial = 0
         self._runs = 0
-        self._checkpoint_len: dict[int, int] = {}
         self.checkpoints: dict[int, CheckpointBinding] = {}
         self.picks: list[Pick] = []
 
@@ -202,44 +201,51 @@ class EngineTape:
         with _capture_stderr() if self.audit_picks else nullcontext(captured) as captured:
             admit_start = time.monotonic()
             engine.admit(0, self.settings, prompt)
-            reset_s = time.monotonic() - admit_start
-            restore_s = 0.0
-            if restore_id is not None:
-                restore_start = time.monotonic()
-                engine.restore(0, restore_id)
-                engine.poll()
-                restore_s = time.monotonic() - restore_start
-            pages_start = time.monotonic()
-            pages = (len(prompt) + self.settings.max_new + PAGE_CELLS - 1) // PAGE_CELLS
-            for first in range(0, pages, MAX_PAGE_CHANGES):
-                changes = [
-                    PageChange(PageOp.ASSIGN, 0, logical, logical)
-                    for logical in range(first, min(first + MAX_PAGE_CHANGES, pages))
-                ]
-                self._plan(engine, [], changes, EventKind.STEP_DONE)
-            reset_s += time.monotonic() - pages_start
-            prefill_s = 0.0
-            save_s = 0.0
-            prefill_rows = 0
-            if restore_id is None:
-                prefill_start = time.monotonic()
-                self._plan(engine, [PromptSpan(0, 0, len(prefix), False)], [], EventKind.PROMPT_DONE)
-                prefill_s = time.monotonic() - prefill_start
-                prefix_stats = asdict(engine.stats())
-                prefill_rows = self._rows(prefix_stats) - self._rows(before)
-            if save_to is not None:
-                save_start = time.monotonic()
-                engine.checkpoint(0, save_to)
-                self._wait(engine, EventKind.CHECKPOINT_DONE)
-                self._checkpoint_len[save_to] = len(prefix)
-                save_s = time.monotonic() - save_start
-                self.checkpoints[save_to] = CheckpointBinding(save_to, self.identity, save_s)
-            self._drain_timing(engine)
-            decode_start = time.monotonic()
-            collected = self._plan(engine, [PromptSpan(0, len(prefix), len(tail), True)], [], EventKind.FINISHED)
-            collected.extend(engine.poll())
-            decode_s = time.monotonic() - decode_start
-            engine.release(0)
+            try:
+                reset_s = time.monotonic() - admit_start
+                restore_s = 0.0
+                if restore_id is not None:
+                    restore_start = time.monotonic()
+                    engine.restore(0, restore_id)
+                    self._events(engine, engine.poll())
+                    restore_s = time.monotonic() - restore_start
+                pages_start = time.monotonic()
+                pages = (len(prompt) + self.settings.max_new + PAGE_CELLS - 1) // PAGE_CELLS
+                for first in range(0, pages, MAX_PAGE_CHANGES):
+                    changes = [
+                        PageChange(PageOp.ASSIGN, 0, logical, logical)
+                        for logical in range(first, min(first + MAX_PAGE_CHANGES, pages))
+                    ]
+                    self._plan(engine, [], changes, EventKind.STEP_DONE)
+                reset_s += time.monotonic() - pages_start
+                prefill_s = 0.0
+                save_s = 0.0
+                prefill_rows = 0
+                if restore_id is None:
+                    prefill_start = time.monotonic()
+                    self._plan(engine, [PromptSpan(0, 0, len(prefix), False)], [], EventKind.PROMPT_DONE)
+                    prefill_s = time.monotonic() - prefill_start
+                    prefix_stats = asdict(engine.stats())
+                    prefill_rows = self._rows(prefix_stats) - self._rows(before)
+                if save_to is not None:
+                    save_start = time.monotonic()
+                    engine.checkpoint(0, save_to)
+                    self._wait(engine, EventKind.CHECKPOINT_DONE)
+                    save_s = time.monotonic() - save_start
+                    self.checkpoints[save_to] = CheckpointBinding(save_to, self.identity, save_s)
+                self._drain_timing(engine)
+                decode_start = time.monotonic()
+                collected = self._plan(engine, [PromptSpan(0, len(prefix), len(tail), True)], [], EventKind.FINISHED)
+                collected.extend(engine.poll())
+                decode_s = time.monotonic() - decode_start
+            except BaseException as exc:
+                try:
+                    engine.release(0)
+                except BaseException as release_error:
+                    exc.add_note(f"slot 0 release also failed: {release_error}")
+                raise
+            else:
+                engine.release(0)
             tail_pieces = self._drain_timing(engine)
             after = asdict(engine.stats())
             delta = {key: after.get(key, 0) - before.get(key, 0) for key in after}

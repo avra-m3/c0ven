@@ -26,7 +26,8 @@ The build makes:
 
 | Output | What it is |
 | --- | --- |
-| `build/kernels/<ip>/*.bin`, `*.spv`, `build/kernels/*.options` | the kernel modules, compiled ahead of time by `ocloc` for each chip in `ENGINE_AOT_DEVICES` (`bmg-g21`, `bmg-g31`, `acm-g10`, `acm-g11` and `acm-g12` by default): one `.spv` per chip family (`ENGINE_KERNEL_SPIRV_DIR` at `20.1.0` and `ENGINE_KERNEL_HPG_SPIRV_DIR` at `12.55.8`), lowered via `-spirv_input` into a `<ip>` binary directory per chip (`20.1.0`, `20.2.0`, `12.55.8`, `12.56.5`, `12.57.0`), with the build options a card without its own binaries compiles it with at load ([ADR-0003](adr/0003-kernel-language.md), [ADR-0057](adr/0057-the-engine-reads-the-host-it-runs-on.md), [ADR-0081](adr/0081-cache-ggml-and-kernels-across-builds.md), [ADR-0082](adr/0082-intel-arc-alchemist-support.md)); `-DENGINE_PREBUILT_KERNELS=ON` reuses binaries already in `build/kernels`; one per `engine_add_kernel_module` in [`kernels/CMakeLists.txt`](../kernels/CMakeLists.txt) and the model's [`kernels/models/qwen4exp/CMakeLists.txt`](../kernels/models/qwen4exp/CMakeLists.txt): the decode step's `matvec_<type>_l<lanes>` and `moe_<type>_g<group>`, the prompt path's `gemm_*`, `qgemm_<type>[_file]` and `qwen4exp_prompt`/`_attn`/`_gdn`, the image encoder's `qwen4exp_vision*`, the model's own `qwen4exp`, `common` and `smoke`, and the `*_limit10` variants `swiglu_limit_test` uses |
+| `build/kernels/<ip>/*.bin` | `ocloc` compiles each [kernel module](../kernels/CMakeLists.txt) for the chips in `ENGINE_AOT_DEVICES`: `bmg-g21`, `bmg-g31`, `acm-g10`, `acm-g11` and `acm-g12` by default. The loader selects binaries by IP directory. Use a fresh build directory when removing a chip from this list. |
+| `build/kernels/families.txt`, `build/kernels/spirv/<family>/*.{spv,options}` | The [build rule](../cmake/kernels.cmake) produces SPIR-V and build options once per chip family. The manifest maps each family to its directory. A card without matching binaries compiles its family's SPIR-V at load. `-DENGINE_PREBUILT_KERNELS=ON` reuses the manifest and compiled modules in `build/kernels`. |
 | `build/core/libengine-<level>.so`, `build/core/libengine.so`, `build/core/cpu_levels.tsv` | the C ABI of [`include/engine_api.h`](../include/engine_api.h), one library for each CPU level, each with ggml built for that level. They export only the `engine_` symbols. `libengine.so` links to the first level's; given it, the control plane loads the first level in `cpu_levels.tsv` whose features the CPU has ([ADR-0059](adr/0059-a-library-for-each-cpu-level.md)). `ENGINE_LIBRARY` set to a `libengine-<level>.so` loads that level |
 | `build/core/libengine_core.a` | the core itself, which the tests link |
 | `build/core/tests/*` | the core's tests |
@@ -85,6 +86,7 @@ docker exec engine-dev bash -c 'cd /src/build && ENGINE_EXPECT_GPUS=2 ctest -L g
 | `matvec_test` | 3 | the weight products of every quantised type on random blocks, and of every type the file holds on its rows, against ggml's dequantisation, 1e-5 |
 | `moe_test` | 3 | the decode step's grouped expert products of `moe.cl` equal `matvec.cl`'s bit for bit, for every type `moe.cl` takes on random blocks and every one the file holds on its experts, and every group size |
 | `qwen_router_test` | 3 | both Qwen routers against host ranks and weights at full and partial widths; the prompt scan across tile boundaries; no model |
+| `mxfp4_test` | 3 | MXFP4 expert products against a scalar reference, with mixed scales and with only scales too small for FP16; no model |
 | `step_rows_test` | 3 | the decode kernels that take more than 8 of a step's rows, and their builds for steps of up to 8 (`_r8`): `moe_group`'s groups at 1 and 8 rows in both builds and 9, 12 and 16 in the wide one against the host's, an expert more than 8 rows route to split in order; `mv_xmx_bf16` at 8 rows in both builds and 12 and 16 in the wide one within 2e-3 of the reference, rows 0 to 7 the same bits in every run; no model |
 | `topk_test` | 2 | `topk_rows` against the host: the k largest of rows of up to 248,320 values, ties to the lower indices, both of its paths |
 | `gemm_test` | 2, 3 | the prompt path's fp16 and bf16 products on the XMX units, including the bf16 4-token, 1- and 2-row-tile and 9- and 11-sub-group variants, and the DPAS register layout, 2e-3. On Xe-HPG, packed products match the plain products bit for bit across prompt replays |
@@ -253,7 +255,8 @@ when using the [shared movement and read lifetimes](adr/0137-expert-lifetimes.md
   spare, as runs of one row ([ADR-0053](adr/0053-writers-rows-ride-in-a-prompt-chunk.md)): they get a token from the
   chunk instead of waiting for it, and their experts come with the chunk's.
 - Products run on the XMX units: BF16 weights directly, quantised dense weights dequantised to fp16 just before
-  their product ([`kernels/gemm.cl`](../kernels/gemm.cl), [`kernels/quant/qgemm.cl`](../kernels/quant/qgemm.cl)).
+  their product ([Xe2](../kernels/arch/xe2/gemm.cl), [Xe-HPG](../kernels/arch/xe_hpg/gemm.cl),
+  [quantised products](../kernels/quant/qgemm.cl)).
   The experts' assignments are grouped by expert on the card, and each expert's tile of up to 64 rows is computed
   with its weights decoded on the fly.
 - Each card stages the experts it does not cache into a staging buffer on the card, two layers' worth in turn. For a

@@ -2,6 +2,7 @@
 #pragma once
 
 #include <charconv>
+#include <cmath>
 #include <cstring>
 #include <stdexcept>
 #include <string_view>
@@ -32,9 +33,11 @@ inline std::vector<int32_t> tokens_of(std::string_view line) {
 }
 
 inline bool same_candidates(const std::vector<engine::Candidate> &a, const std::vector<engine::Candidate> &b) {
-  if (a.size() != b.size()) return false;
+  if (a.empty() || a.size() != b.size()) return false;
   for (size_t i = 0; i < a.size(); i++)
-    if (a[i].token != b[i].token || std::memcmp(&a[i].logit, &b[i].logit, 4) != 0) return false;
+    if (a[i].token != b[i].token || !std::isfinite(a[i].logit) ||
+        std::memcmp(&a[i].logit, &b[i].logit, sizeof(a[i].logit)) != 0)
+      return false;
   return true;
 }
 

@@ -1,4 +1,6 @@
 // Check both Qwen models' PLE hashes and direct GGUF row reads at their native widths. No GPU or checkpoint.
+#include <fcntl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <array>
@@ -16,6 +18,40 @@ namespace {
 using engine::qwen_family::kNgramHeads;
 using engine::qwen_family::Ngram;
 using RowIds = std::array<uint64_t, kNgramHeads>;
+
+void test_failed_load(const engine::GgufModel &model, const std::string &path) {
+  const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  EXPECT(fd >= 0 && close(fd) == 0, "cannot probe the next descriptor");
+  void *mapping = nullptr;
+  size_t unmapped = 0;
+  engine::HostPool pool({
+      .map = [&](void *, size_t len, int prot, int flags) -> void * {
+        mapping = mmap(nullptr, len, prot, flags, -1, 0);
+        EXPECT(mapping != MAP_FAILED, "test table mmap failed");
+        // The shard descriptor is open, but the later DirectReader cannot reopen the file.
+        EXPECT(fcntl(fd, F_GETFD) != -1, "the constructor did not acquire the probed descriptor");
+        EXPECT(unlink(path.c_str()) == 0, "cannot remove the test shard");
+        return mapping;
+      },
+      .unmap = [&](void *addr, size_t len) -> int {
+        ++unmapped;
+        EXPECT(addr == mapping, "unmapped the wrong range");
+        const int rc = munmap(addr, len);
+        EXPECT(rc == 0, "unmap failed");
+        return rc;
+      },
+  });
+  bool threw = false;
+  try {
+    Ngram ngram(model, 16, 1, true, 1, 0, &pool);
+  } catch (const std::runtime_error &e) {
+    EXPECT(std::string_view(e.what()).starts_with("cannot open " + path + " with O_DIRECT"), "%s", e.what());
+    threw = true;
+  }
+  EXPECT(threw && mapping, "the RAM load must fail after acquiring the mapping");
+  EXPECT(fcntl(fd, F_GETFD) == -1 && errno == EBADF, "failed load leaked the shard descriptor");
+  EXPECT(unmapped == 1 && !pool.contains(mapping), "failed load leaked the RAM table mapping");
+}
 
 template <uint32_t width>
 void check(const std::string &path, bool bad_offset = false) {
@@ -80,6 +116,7 @@ void check(const std::string &path, bool bad_offset = false) {
   token(2, eos, reset_older);
   token(2, engine::kNoToken, reset_older);
   EXPECT(crossed, "the gathered rows at width %u must include a row across a page boundary", width);
+  if constexpr (width == 128) test_failed_load(model, path);
 }
 
 }  // namespace

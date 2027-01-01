@@ -1,5 +1,7 @@
 // Compare bound and direct DFlash list calls on the same target features, block sizes and sampler settings.
 #include <algorithm>
+#include <array>
+#include <iterator>
 #include <map>
 
 #include "api/sampling.h"
@@ -86,7 +88,20 @@ int main() {
   prepare();
   model.df_start(0, 0);
   model.df_start(1, 0);
-  const auto legacy = model.df_pass(rows, 6, blocks, 2);
+  auto legacy = model.df_pass(rows, 6, blocks, 2);
+  // Rerank before another pass replaces the selector's projected features.
+  std::array<std::vector<int32_t>, std::size(requests)> want;
+  uint32_t row = 0;
+  for (size_t i = 0; i < want.size(); i++) {
+    auto history = states[i].history;
+    for (uint32_t k = 0; k < requests[i].max_tokens; k++) {
+      auto &scores = legacy.at(i).at(k);
+      model.df_selector().rerank(row++, history.back(), scores);
+      const int32_t token = sample_p(scores, settings, requests[i].anchor_pos + 1 + k, history).first;
+      want[i].push_back(token);
+      history.push_back(token);
+    }
+  }
   const auto launches = trace(model);
   for (bool together : {false, true}) {
     prepare();
@@ -98,17 +113,10 @@ int main() {
     if (!together) provider->advance(view, confirmed, {}, sampler);
     const auto got = together ? provider->advance(view, confirmed, requests, sampler)
                               : provider->advance({}, {}, requests, sampler);
-    uint32_t row = 0;
+    EXPECT(got.size() == want.size(), "wrong number of DFlash proposals");
     for (size_t i = 0; i < got.size(); i++) {
-      auto history = states[i].history;
       EXPECT(got[i].stop == ProposalStop::budget, "unexpected DFlash stop");
-      for (uint32_t k = 0; k < requests[i].max_tokens; k++) {
-        auto scores = legacy[i][k];
-        model.df_selector().rerank(row++, history.back(), scores);
-        const int32_t want = sample_p(scores, settings, requests[i].anchor_pos + 1 + k, history).first;
-        EXPECT(got[i].tokens.at(k) == want, "different proposal for block %zu row %u", i, k);
-        history.push_back(want);
-      }
+      EXPECT(got[i].tokens == want[i], "different proposals for block %zu", i);
     }
     EXPECT(launches == trace(model), "changed the DFlash block list");
   }
@@ -124,20 +132,22 @@ int main() {
   model.df_start(0, 10);
   model.df_start(1, 0);
   const DfBlock prompt_block[] = {{0, 12, 60, 4}};
+  const DraftRequest ask[] = {{a, 12, 60, 3}};
   const auto prev = model.df_pass(nullptr, 0, prompt_block, 1);
+  std::vector<int32_t> prompt_want;
+  for (uint32_t k = 0; k < ask[0].max_tokens; k++) {
+    auto scores = prev.at(0).at(k);
+    model.df_selector().rerank(k, k ? prompt_want.back() : ask[0].anchor, scores);
+    prompt_want.push_back(scores.at(0).token);
+  }
   provider->reset(a, 10);
   provider->reset(b, 0);
   const ConfirmedRun tails[] = {{a, 10, 2, 60}, {b, 12, 2, kNoToken}};
-  const DraftRequest ask[] = {{a, 12, 60, 3}};
   std::array<DraftSampling, 1> state{};
   SampleProposals greedy(state, 0);
   const auto got = provider->advance({RowSource::prompt, 10, tail}, tails, ask, greedy);
-  EXPECT(got[0].tokens.size() == 3, "prompt block was short");
-  for (uint32_t k = 0; k < 3; k++) {
-    auto scores = prev[0][k];
-    model.df_selector().rerank(k, k ? got[0].tokens[k - 1] : ask[0].anchor, scores);
-    EXPECT(got[0].tokens[k] == scores.at(0).token, "different proposal from the prompt tail");
-  }
+  EXPECT(got.size() == 1 && got[0].stop == ProposalStop::budget, "prompt block did not reach its budget");
+  EXPECT(got[0].tokens == prompt_want, "different proposals from the prompt tail");
   std::array<StepIn, 12> full{};
   for (uint32_t i = 0; i < full.size(); ++i) full[i] = {0, i, tokens[i]};
   const uint32_t first = prompts[0].n - prompts[0].draft_rows;

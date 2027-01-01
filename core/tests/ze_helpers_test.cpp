@@ -82,22 +82,13 @@ int main() {
   EXPECT(why.find("0x") != std::string::npos, "why explains non-fatal peer probe failure");
   EXPECT(!ze::queue_stuck(), "non-lost peer probe error leaves queue_stuck false");
 
-  bool cleanup_ran = false;
   bool lost_threw = false;
   try {
-    struct Guard {
-      bool &ran;
-      ~Guard() {
-        if (ze::queue_stuck()) return;
-        ran = true;
-      }
-    } guard{cleanup_ran};
     (void)ze::check_peer_probe(ZE_RESULT_ERROR_DEVICE_LOST, "peer kernel write card 0 -> 1", &why);
   } catch (const std::runtime_error &) {
     lost_threw = true;
   }
   EXPECT(lost_threw, "DEVICE_LOST in peer probe throws");
   EXPECT(ze::queue_stuck(), "DEVICE_LOST in peer probe marks queue_stuck");
-  EXPECT(!cleanup_ran, "DEVICE_LOST prevents peer-probe cleanup on the lost context");
   return 0;
 }

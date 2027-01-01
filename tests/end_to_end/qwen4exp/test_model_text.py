@@ -14,8 +14,8 @@ from typing import Any
 import pytest
 
 from frontend.model import Model, load
-from frontend.openai_api import EFFORTS, THINKING_OFF
-from frontend.template import Conversation, Efforts
+from frontend.openai_api import parse
+from frontend.template import Conversation
 from frontend.tokenizer import Detokenizer, encode
 
 pytestmark = pytest.mark.model
@@ -60,11 +60,25 @@ def by_id(name: str) -> str:
     return row["text"]
 
 
-def test_template_efforts_map_openai_levels_onto_the_models(model: Model):
-    efforts = model.template.efforts
-    assert efforts == Efforts(("low", "medium", "xhigh"), integers=False)
-    levels = {level: efforts.nearest(level) for level in EFFORTS if level not in THINKING_OFF}
-    assert levels == {"minimal": "low", "low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh"}
+def test_openai_efforts_render_the_expected_prompt(model: Model):
+    question = "What is the capital of Australia, and why isn't it Sydney?"
+
+    def render(effort: str) -> str:
+        request, _ = parse(
+            {"messages": [{"role": "user", "content": question}], "reasoning_effort": effort},
+            model.defaults,
+            model.template.efforts,
+        )
+        return model.template.render(request.conversation)
+
+    assert not model.template.efforts.integers
+    expected = by_id("chat-capital")
+    assert render("high") == render("xhigh") == expected
+    # Medium omits the system turn. Low uses the preamble before the reference's custom instructions.
+    _, user = expected.split("<|im_end|>\n", 1)
+    assert render("medium") == user
+    preamble = by_id("effort-low").split("\n\n", 1)[0]
+    assert render("minimal") == render("low") == f"{preamble}<|im_end|>\n{user}"
 
 
 def test_template_renders_a_system_prompt(model: Model):

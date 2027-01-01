@@ -4,13 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import signal
 import sys
+from pathlib import Path
 
+import httpx
 import pytest
 
 import protocol
 from frontend import engine_client
+from frontend.app import create_app
 from frontend.engine_client import EngineClient, EngineUnavailable, SleepMode
+from frontend.images import PromptImage
+from frontend.model import Model
 
 ARGV = [sys.executable, "-m", "engine", "--backend", "mock", "--arch", "qwen4exp", "--slots", "2", "--context", "4096"]
 SETTINGS = protocol.Settings(temperature=0.0)
@@ -174,6 +181,84 @@ def test_leaving_early_stops_the_request():
     asyncio.run(main())
 
 
+@pytest.mark.parametrize("stage", ["waiting", "staging", "draining"])
+def test_only_a_written_request_gets_a_stop(stage: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    # STATS releases the terminal reply, so the test can inspect the image while STOP is pending.
+    child = """
+print("READY 4096 2", flush=True)
+seen = []
+while (line := input()) != "STATS":
+    command, rid, *_ = line.split()
+    seen.append(command + rid)
+    if command == "STOP":
+        print("INFO stop=" + rid, flush=True)
+print("STATS seen=" + (",".join(seen) or "none"), flush=True)
+if seen:
+    print("ERR 1 cancelled", flush=True)
+input()
+"""
+    fds: list[int] = []
+
+    def memfd(_name: str, _flags: int) -> int:
+        if fds:
+            raise OSError("second image")
+        fds.append(os.open(tmp_path / "pixels", os.O_CREAT | os.O_RDWR))
+        return fds[0]
+
+    monkeypatch.setattr(os, "memfd_create", memfd, raising=False)
+    monkeypatch.setattr(os, "MFD_CLOEXEC", 0, raising=False)
+    pixels = bytes(4 * protocol.IMAGE_LAYOUT.patch_bytes)
+    images = [PromptImage(i, 2, 2, pixels) for i in range(2 if stage == "staging" else 1)]
+
+    async def main() -> None:
+        client = EngineClient([sys.executable, "-c", child])
+        await client.start()
+        stream = client.generate((1, 2, 3), 4, SETTINGS, images)
+        try:
+            if stage == "staging":
+                with pytest.raises(OSError, match="second image"):
+                    await anext(stream)
+            elif stage == "waiting":
+                async with client._write_lock:  # pyright: ignore[reportPrivateUsage]
+                    pending = asyncio.create_task(anext(stream))
+                    await asyncio.sleep(0)
+                    pending.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await pending
+            else:
+                process = client._process  # pyright: ignore[reportPrivateUsage]
+                assert process is not None
+                assert process.stdin is not None
+                draining = asyncio.Event()
+
+                async def pause() -> None:
+                    draining.set()
+                    await asyncio.Event().wait()
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(process.stdin, "drain", pause)
+                    pending = asyncio.create_task(anext(stream))
+                    await asyncio.wait_for(draining.wait(), 5)
+                    pending.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await pending
+                stop = await asyncio.wait_for(client._control.get(), 5)  # pyright: ignore[reportPrivateUsage]
+                assert stop == protocol.Info({"stop": "1"})
+                assert os.pread(fds[0], len(pixels), 0) == pixels
+            if stage != "draining":
+                assert not client._queues  # pyright: ignore[reportPrivateUsage]
+        finally:
+            stats = await client.stats()
+            await client.close()
+        assert stats == {"seen": "IMG1,GEN1,STOP1" if stage == "draining" else "none"}
+        assert not client._queues  # pyright: ignore[reportPrivateUsage]
+        assert client.busy == 0
+        with pytest.raises(OSError, match="Bad file descriptor"):
+            os.fstat(fds[0])
+
+    asyncio.run(main())
+
+
 def test_a_dead_engine_fails_its_requests_and_restarts():
     async def main() -> None:
         client = EngineClient([*ARGV, "--realtime"])
@@ -203,22 +288,72 @@ import sys, time
 print("READY 4096 2", flush=True)
 sys.stdin.readline()
 print("ERR - card 0 did not finish a list in 60 s", flush=True)
-time.sleep(600)
+time.sleep(10)
 """
 
 
-def test_a_child_that_fails_and_stays_is_killed_and_its_requests_fail(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(engine_client, "FAILED_EXIT_S", 0.2)
+def test_a_child_that_fails_and_stays_is_killed_and_its_requests_fail(monkeypatch: pytest.MonkeyPatch, model: Model):
+    monkeypatch.setattr(engine_client, "FAILED_EXIT_S", 1.0)
 
     async def main() -> None:
         client = EngineClient([sys.executable, "-c", FAILS_AND_STAYS])
         await client.start()
+        process = client._process  # pyright: ignore[reportPrivateUsage]
+        assert process is not None
         async with asyncio.timeout(30):
-            events = await run(client, (1, 2, 3), 4)
-        assert isinstance(events[-1], protocol.Error)
-        assert "exited" in events[-1].message
-        assert not client.alive
-        await client.close()
+            request = asyncio.create_task(run(client, (1, 2, 3), 4))
+            fatal = await client._control.get()  # pyright: ignore[reportPrivateUsage]
+            assert isinstance(fatal, protocol.Error)
+            transport = httpx.ASGITransport(app=create_app(model, client))
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as api:
+                assert (await api.get("/health")).status_code == 503
+                body = {"messages": [{"role": "user", "content": "hi"}], "stream": True}
+                assert (await api.post("/v1/chat/completions", json=body)).status_code == 503
+            with pytest.raises(EngineUnavailable):
+                await client.wake()
+            assert await client.stats() == {}
+            assert client.alive
+            events = await request
+            assert isinstance(events[-1], protocol.Error)
+            assert "exited" in events[-1].message
+            assert process.returncode == -signal.SIGKILL
+            client.argv = ARGV
+            try:
+                await client.start()
+                assert client.status == "ready"
+                restarted = await run(client, (1, 2, 3), 4)
+                assert isinstance(restarted[-1], protocol.Done)
+            finally:
+                await client.close()
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("waking", [False, True])
+def test_cancelled_control_does_not_leave_an_unconfirmed_child(waking: bool):
+    child = "print('READY 4096 2', flush=True); "
+    if waking:
+        child += "input(); print('ASLEEP 0', flush=True); "
+    child += "input(); input()"
+
+    async def main() -> None:
+        client = EngineClient([sys.executable, "-c", child])
+        await client.start()
+        process = client._process  # pyright: ignore[reportPrivateUsage]
+        assert process is not None
+        try:
+            if waking:
+                await client.sleep(0)
+            pending = asyncio.create_task(client.wake()) if waking else asyncio.create_task(client.sleep(0))
+            await asyncio.sleep(0)
+            assert client.status == ("loading" if waking else "sleeping")
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+            assert client.asleep
+            assert process.returncode == -signal.SIGKILL
+        finally:
+            await client.close()
 
     asyncio.run(main())
 
@@ -247,33 +382,32 @@ def test_asleep_no_request_starts_the_engine_and_a_wake_gives_the_same_tokens():
     asyncio.run(main())
 
 
-@pytest.mark.parametrize("mode", list(SleepMode))
-def test_a_sleep_lets_a_running_request_finish_within_the_drain(mode: SleepMode):
+@pytest.mark.parametrize(
+    ("mode", "drain_ms", "max_new", "finish"),
+    [
+        (SleepMode.KEEP, 30_000, 20, protocol.Finish.LENGTH),
+        (SleepMode.EXIT, 30_000, 20, protocol.Finish.LENGTH),
+        (SleepMode.KEEP, 50, 3000, protocol.Finish.CANCEL),
+    ],
+)
+def test_sleep_drains_or_cancels_a_running_request(
+    mode: SleepMode, drain_ms: int, max_new: int, finish: protocol.Finish
+):
     async def main() -> None:
         client = EngineClient([*ARGV, "--realtime"], mode=mode)
         await client.start()
-        request = asyncio.ensure_future(run(client, (1, 2, 3), 20))
-        await asyncio.sleep(0.05)
-        await client.sleep(30_000)
-        done = (await request)[-1]
-        assert isinstance(done, protocol.Done)
-        assert done.finish is not protocol.Finish.CANCEL
-        await client.close()
-
-    asyncio.run(main())
-
-
-def test_a_sleep_cancels_what_runs_past_the_drain():
-    async def main() -> None:
-        client = EngineClient([*ARGV, "--realtime"])
-        await client.start()
-        request = asyncio.ensure_future(run(client, (1, 2, 3), 3000))
-        await asyncio.sleep(0.05)
-        await client.sleep(50)
-        done = (await request)[-1]
-        assert isinstance(done, protocol.Done)
-        assert done.finish is protocol.Finish.CANCEL
-        await client.close()
+        try:
+            async with asyncio.timeout(45):
+                events = client.generate((1, 2, 3), max_new, SETTINGS)
+                async for event in events:
+                    if isinstance(event, protocol.Tokens):
+                        break
+                await client.sleep(drain_ms)
+                done = [event async for event in events][-1]
+                assert isinstance(done, protocol.Done)
+                assert done.finish is finish
+        finally:
+            await client.close()
 
     asyncio.run(main())
 
