@@ -190,26 +190,35 @@ class Leases:
             try:
                 return await self._engine.sleep(drain_ms)
             finally:
-                for ended in self._held:
+                # A lapse queued during this sleep must not undo a later wake.
+                held, self._held = self._held, set()
+                for ended in held:
                     ended.set()
 
-    def take(self) -> asyncio.Event:
-        """A new lease, counted before its wake, so a lapse meanwhile does not sleep the engine under it."""
-        ended = asyncio.Event()
-        self._held.add(ended)
-        return ended
+    async def take(self) -> tuple[asyncio.Event, dict[str, str]]:
+        """Wake for a new lease. Return its end event and engine info; the caller releases the lease."""
+        async with self._lock:
+            ended = asyncio.Event()
+            self._held.add(ended)
+            try:
+                return ended, await self._engine.wake()
+            except BaseException:
+                self.release(ended)
+                raise
 
     def release(self, ended: asyncio.Event) -> None:
-        self._held.discard(ended)
-        if self._held or ended.is_set():
+        if ended not in self._held:
             return
-        task = asyncio.get_running_loop().create_task(self._lapse(), name="lease-lapse")
+        self._held.remove(ended)
+        if self._held:
+            return
+        task = asyncio.get_running_loop().create_task(self._lapse(self._held), name="lease-lapse")
         self._lapses.add(task)
         task.add_done_callback(self._lapses.discard)
 
-    async def _lapse(self) -> None:
+    async def _lapse(self, held: set[asyncio.Event]) -> None:
         async with self._lock:
-            if self._held or self._engine.asleep:
+            if held is not self._held or held or self._engine.asleep:
                 return
             log.warning("the last lease is gone: the engine sleeps")
             try:
@@ -264,12 +273,7 @@ def routes(engine: SleepingEngine, admin: Admin) -> tuple[list[Route], Leases]:
         return await leases.begin(target)
 
     async def lease(_: Request) -> Response:
-        ended = leases.take()
-        try:
-            info = await leases.wake()
-        except BaseException:
-            leases.release(ended)
-            raise
+        ended, info = await leases.take()
         return _Held(leases.lines(ended, info), lambda: leases.release(ended))
 
     return [

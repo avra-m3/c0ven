@@ -14,7 +14,7 @@ from starlette.testclient import TestClient
 from tokenizers import Tokenizer
 
 from frontend import lease
-from frontend.admin import Admin
+from frontend.admin import Admin, Leases
 from frontend.app import create_app
 from frontend.engine_client import EngineClient, SleepMode
 from frontend.model import Model
@@ -67,6 +67,16 @@ def test_a_failed_wake_answers_503_and_stays_asleep(model: Model, tokenizer: Tok
         assert "the cards are taken" in r.json()["error"]
         assert client.post("/admin/lease").status_code == 503
         assert client.get("/health").status_code == 503
+
+
+def test_cold_wake_timeout_is_unavailable(model: Model):
+    engine = EngineClient([sys.executable, "-c", "input()"], start_timeout_s=0.1, asleep=True)
+    with TestClient(create_app(model, engine, Admin())) as client:
+        for route in ("wake", "lease"):
+            reply = client.post(f"/admin/{route}")
+            assert reply.status_code == 503
+            assert "0.1 s" in reply.json()["error"]
+            assert engine.asleep
 
 
 def test_the_admin_routes_answer_on_the_admin_port_only(model: Model, tokenizer: Tokenizer):
@@ -160,3 +170,64 @@ def test_the_engine_sleeps_only_when_the_last_lease_is_gone(model: Model, tokeni
         await until(lambda: len(engine.sleeps) == 1, "the last lease gone, the engine sleeps")
 
     serve(create_app(model, engine, Admin(heartbeat_s=0.05)), body)
+
+
+class _PausedSleep(FakeEngine):
+    def __init__(self, tokenizer: Tokenizer) -> None:
+        super().__init__(tokenizer)
+        self.sleep_started = asyncio.Event()
+        self.finish_sleep = asyncio.Event()
+
+    async def sleep(self, drain_ms: int) -> float:
+        if drain_ms == 100:
+            self.sleep_started.set()
+            await self.finish_sleep.wait()
+        return await super().sleep(drain_ms)
+
+
+def test_a_lease_queued_during_sleep_owns_the_next_wake(tokenizer: Tokenizer):
+    async def main() -> None:
+        engine = _PausedSleep(tokenizer)
+        leases = Leases(engine, Admin(drain_ms=7000))
+        old, _ = await leases.take()
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            sleep = tasks.create_task(leases.sleep(100))
+            await engine.sleep_started.wait()
+            pending = tasks.create_task(leases.take())
+            await asyncio.sleep(0)  # the new lease is queued behind sleep
+            engine.finish_sleep.set()
+            await sleep
+            new, _ = await pending
+            assert old.is_set()
+            assert not new.is_set()
+            assert not engine.asleep
+            leases.release(new)
+            await asyncio.sleep(0)
+            assert engine.sleeps == [100, 7000]
+            assert engine.asleep
+            # The old response has not finished yet and cannot mask the lapse.
+            leases.release(old)
+
+    asyncio.run(main())
+
+
+def test_an_explicit_sleep_supersedes_a_lapse_from_an_old_lease(tokenizer: Tokenizer):
+    async def main() -> None:
+        engine = _PausedSleep(tokenizer)
+        leases = Leases(engine, Admin())
+        ended, _ = await leases.take()
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            sleep = tasks.create_task(leases.sleep(100))
+            await engine.sleep_started.wait()
+            wake = tasks.create_task(leases.wake())
+            await asyncio.sleep(0)  # the manual wake is queued behind sleep
+            leases.release(ended)
+            await asyncio.sleep(0)  # any lapse is now queued behind wake
+            engine.finish_sleep.set()
+            await sleep
+            await wake
+            await asyncio.sleep(0)  # any queued lapse has run
+            assert engine.sleeps == [100]
+            assert not engine.asleep
+
+    asyncio.run(main())
