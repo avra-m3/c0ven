@@ -1036,6 +1036,7 @@ def test_gpu_evidence(ctest_build: Path, monkeypatch: pytest.MonkeyPatch, device
         "nemochonk_kernels",
         "pixtral_gpu",
         "batch",
+        "event_batch",
         "pack",
         "mtp_provider_gpu",
         "dflash_provider_gpu",
