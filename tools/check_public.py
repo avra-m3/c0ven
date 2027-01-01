@@ -388,6 +388,8 @@ def public_check(
             if row.kind == "note":
                 if row.data["note"] == "same-tokens":
                     notes["gpqa-1" if row.key.request_id == "gpqa-1" else "same-tokens"] = None
+                elif row.data.get("v") == 1 and row.data.get("event") == row.data["note"] in ("ctest", "encoder"):
+                    continue
                 elif not re.fullmatch(r"(?:edges: )?(\S+) not run: (.+)", str(row.data["note"])):
                     notes["other"] = None
     commits = {_commits(h) for h in headings}

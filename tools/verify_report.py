@@ -10,6 +10,7 @@ from typing import Any
 
 from tools import (
     check,
+    check_coverage,
     check_pr,
     verify_budget,
     verify_final,
@@ -437,10 +438,7 @@ def _assessment(
     for log in logs:
         if not log.is_file():
             continue
-        for line in log.read_bytes().splitlines():
-            row = parse(line)
-            if row.get("event") == "ctest":
-                tests[row["suite"]] = {k: v["status"] for k, v in row["results"].items()}
+        tests.update(check_coverage.ctest_statuses(parse(line) for line in log.read_bytes().splitlines()))
     done = sorted({s for run in runs if not run.failures for s in run.scenarios if run.ran(s)})
     missing = sorted(set(gaps) | (set(inputs.get("skips", {})) - set(done)))
     skipped = any(state not in ("passed", "not_applicable") for suite in tests.values() for state in suite.values())

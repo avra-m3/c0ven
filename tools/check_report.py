@@ -90,7 +90,7 @@ def _coverage(summary: _Summary, label: str, coverage: Coverage) -> None:
         detail = ", ".join(f"{n} {status}" for status, n in sorted(counts.items()))
         summary.suites.append(f"{label} {step}: {suite.status}" + (f" ({detail})" if detail else ""))
         for name, test in suite.tests.items():
-            if test.status != "passed":
+            if test.status not in ("passed", "not_applicable"):
                 reason = f": {test.reason}" if test.reason else ""
                 summary.gaps.append(f"{label} {step}: {test.status} {name}{reason}")
         if suite.status not in ("passed", "not_applicable"):

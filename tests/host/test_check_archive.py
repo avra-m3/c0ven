@@ -16,13 +16,7 @@ ROOT = Path(__file__).parent / "fixtures/checks"
 
 def archive(name: str, out: Path) -> tuple[dict[str, Any], str]:
     root = ROOT / name
-    args = [str(root), "--out", str(out)]
-    if name == "suites":
-        inventory = out.parent / "selection.json"
-        rows = check_evidence.read_evidence(root).sources[0].rows
-        inventory.write_text(json.dumps({r.data["suite"]: r.data["selected"] for r in rows if r.kind == "note"}))
-        args.extend(["--inventory", str(inventory)])
-    check_report.main(args)
+    check_report.main([str(root), "--out", str(out)])
     report = json.loads((out / "report.json").read_bytes())
     return report["sources"][0], (out / "summary.md").read_text()
 
@@ -125,13 +119,15 @@ def test_saved_ctest_and_junit(tmp_path: Path):
     root = ROOT / "suites"
     data, text = archive("suites", tmp_path / "report")
     assert data["public"]["verdict"] == "failed"
-    assert "gpu: passed (21 passed)" in text
+    assert "gpu: passed (1 not_applicable, 21 passed)" in text
+    assert "not_applicable hugetlb_kv_ckpt_test" not in text
     assert "edges: failed api_test" in text
     for row in check_evidence.read_evidence(root).sources[0].rows:
         if row.kind != "note":
             continue
         invocation = row.data
         suite = invocation["suite"]
+        assert data["coverage"]["suites"][suite]["required"] == invocation["required"]
         xml = root / f"ctest-{suite}.xml"
         results: dict[str, check.Rec] = {}
         check_ctest._reconcile(xml, dict.fromkeys(invocation["selected"], False), results)  # pyright: ignore[reportPrivateUsage]
@@ -148,3 +144,12 @@ def test_saved_ctest_and_junit(tmp_path: Path):
             timeout = "FAIL [removed]/api_test.c:296: no event within 60 s"
             assert timeout in xml.read_text()
             assert timeout in (root / "ctest-edges.log").read_text()
+
+
+def test_saved_exclusion_can_be_required_by_report_inventory(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text('{"gpu":["hugetlb_kv_ckpt_test"]}')
+    check_report.main([str(ROOT / "suites"), "--inventory", str(inventory), "--format", "pr"])
+    public = capsys.readouterr().out
+    assert "coverage incomplete" in public
+    assert "`hugetlb_kv_ckpt_test` missing evidence" in public

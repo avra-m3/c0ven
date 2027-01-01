@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import pytest
 
-from tools import check, check_pr, verify, verify_judge, verify_report
+from tools import check, check_ctest, check_pr, verify, verify_judge, verify_report
 from tools.verify_judge import DEFAULT_MARGIN, IDENTICAL, NEEDS_DECISION, SAME, UNKNOWN, impact, judge
 
 ROOT = Path(__file__).parent / "fixtures/checks"
@@ -397,6 +397,41 @@ def test_skipped_test_alone_leaves_coverage_partial(tmp_path: Path):
         )
         assert result["coverage"] == coverage
         assert result["tests"]["edges"]["encoder_test"] == state
+
+
+@pytest.mark.parametrize(
+    ("name", "output", "expected"),
+    [
+        ("ze_smoke_test", None, "blocked"),
+        ("encoder_test", "skipped over the limit", "blocked"),
+        ("encoder_test", "failed 0.8 0.8", "failed"),
+    ],
+)
+def test_public_test_status_includes_runner_checks(tmp_path: Path, name: str, output: str | None, expected: str):
+    step = "edges" if output else "gpu"
+    rows = [json.loads(line) for line in (ROOT / "suites/results.jsonl").read_bytes().splitlines()]
+    suite = next(row for row in rows if row.get("suite") == step)
+    if output:
+        suite["results"]["api_test"] = {"status": "passed"}
+        suite.update(verdict="pass", returncode=0)
+        text = f"SUBCASE img64 run\nSUBCASE img64 passed 1 1\nSUBCASE img8 run\nSUBCASE img8 {output}\nSUBCASES END"
+        encoder = check_ctest.encoder("flash-next", ["img8", "img64"], text)
+        events = [encoder, suite]
+    else:
+        suite["results"][name]["cards"] = 1
+        suite["verdict"] = "blocked"
+        events = [suite]
+    log = tmp_path / "results.jsonl"
+    log.write_text("".join(json.dumps(row) + "\n" for row in events))
+    result = verify_report._assessment(  # pyright: ignore[reportPrivateUsage]
+        {}, [], [], [log], failed=True, complete=False, gaps=[]
+    )
+    assert result["tests"][step][name] == expected
+    assert result["correctness"] == ("failed" if expected == "failed" else "unknown")
+    plan = dict(base="1" * 40, head="2" * 40, model="model.gguf")
+    public = check_pr.verification(dict(plan=plan, verification=result))
+    assert f"{name} ({expected})" in public.split("<details>")[0]
+    assert f"{name} (passed)" not in public
 
 
 def test_affected_plan_and_partial_output(tmp_path: Path, capsys: pytest.CaptureFixture[str]):

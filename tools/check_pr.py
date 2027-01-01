@@ -330,9 +330,8 @@ def verification(report: dict[str, Any], head: str | None = None) -> str:
     for suite, tests in sorted(result["tests"].items()):
         for test, state in sorted(tests.items()):
             name = f"{_name(suite)}: {test if test in TESTS else 'other test'}"
-            state = (
-                state if state in ("passed", "failed", "skipped", "missing", "not_applicable", "not run") else "unknown"
-            )
+            if state not in ("passed", "failed", "skipped", "blocked", "missing", "not_applicable", "not run"):
+                state = "unknown"
             counts[state] += 1
             if state in ("passed", "not_applicable"):
                 inventory.append(f"{name} ({state})")
@@ -467,8 +466,10 @@ def _coverage(s: _Section, c: PublicCheck) -> None:
             s.gaps.append(f"{suite.name}: selection unknown. Supply the test inventory.")
         if suite.missing_log and suite.status not in ("not_applicable", "not_reached"):
             s.gaps.append(f"{suite.name}: missing log. Recover the test results.")
-        elif not counts and suite.status in ("missing_evidence", "not_reached"):
-            s.gaps.append(f"{suite.name}: {suite.status.replace('_', ' ')}. Run the suite.")
+        elif suite.status in ("blocked", "missing_evidence", "not_reached"):
+            state = suite.status.replace("_", " ")
+            if state not in counts:
+                s.gaps.append(f"{suite.name}: {state}. Run the suite.")
     for name, why in c.omitted:
         reason = "reason unavailable" if why == "other" else why
         s.gaps.append(f"{name} omitted ({reason}). Check prerequisites and run it.")

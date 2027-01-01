@@ -988,7 +988,9 @@ python -m tools.check_report check-one --format pr --head abc1234
 
 Repeat `--also` to include more checks. Each keeps its own results. The optional `--inventory` file lists the
 expected tests in order for each CTest step, for example `{"gpu":["ze_smoke_test"],"edges":["encoder_test"]}`.
-It applies to all directories. Without it, the report marks the test selection as unknown.
+It applies to all directories and adds to the tests required by each saved check. The report uses the saved
+CTest and encoder results, including blocked tests. For older checks with only text logs, the selection is
+unknown unless you supply an inventory.
 
 Choose an `--out` directory outside the saved checks. Keep `report.json` and `summary.md` private. Only `pr.md`
 is for publication. `--format pr` prints that same Markdown and needs no output directory. Pass the pull request's
