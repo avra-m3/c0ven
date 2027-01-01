@@ -574,6 +574,9 @@ def test_affected_pairs_both_long_groups_for_each_change(tmp_path: Path, path: s
     reason, paired = impact(a, b)
     assert reason not in (SAME, UNKNOWN)
     assert paired == ["long", "long-two"]
+    if path in {"docs/model/manifest.json", "unknown.xyz"}:
+        assert reason != IDENTICAL
+        assert impact(a, b, mock=True) == (reason, paired)
 
 
 def test_serving_inputs(tmp_path: Path):
@@ -620,14 +623,5 @@ def test_serving_inputs(tmp_path: Path):
     (b / "build/core/libengine.so").write_bytes(b"other")
     assert impact(a, b)[0] == "Different serving binaries"
     (b / "build/core/libengine.so").write_bytes(b"same")
-    commit(b, "docs/model/manifest.json")
-    assert impact(a, b, mock=True)[0] != SAME
-    assert impact(a, b)[0] != IDENTICAL
-    commit(b, "unknown.xyz")
-    assert impact(a, b, mock=True)[0] != SAME
-    commit(b, "engine/scheduler.py")
-    assert impact(a, b)[1] == paired
-    commit(b, "core/models/qwen4/prompt.cpp")
-    assert impact(a, b)[1] == ["long", "long-two"]
     commit(b, "uv.lock")
     assert impact(a, b)[0] == "Different dependencies"
