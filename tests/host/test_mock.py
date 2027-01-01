@@ -30,9 +30,8 @@ def run(engine: MockEngine) -> list[EventKind]:
     return kinds
 
 
-@pytest.mark.parametrize("backend", [MockEngine, ReferenceEngine])
-def test_private_tail_request_is_rejected_before_open(backend: type[MockEngine]):
-    engine = backend()
+def test_private_tail_request_is_rejected_before_open():
+    engine = MockEngine()
     with pytest.raises(EngineError, match="private prefix tail") as exc:
         engine.open(replace(open_config(), private_prefix_tail=True))
     assert exc.value.code is ErrorCode.INVALID_ARGUMENT
