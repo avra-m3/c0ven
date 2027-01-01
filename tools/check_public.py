@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, get_args
 
+from tools.check_cases import PROFILES
 from tools.check_coverage import Coverage, Status
 from tools.check_devices import Device, Devices, Snapshot
 from tools.check_evidence import Diagnostic, Evidence, EvidenceProblem, OutcomeFailure, Record
@@ -93,48 +94,7 @@ def public_view(
     return result
 
 
-TESTS = frozenset(
-    [
-        "ze_smoke_test",
-        "matvec_test",
-        "moe_test",
-        "step_rows_test",
-        "topk_test",
-        "gemm_test",
-        "qgemm_test",
-        "swiglu_limit_test",
-        "qwen4_gdn_test",
-        "qwen4_prompt_p2p_test",
-        "gdn_chunk_test",
-        "qwen4_features_test",
-        "qwen4_hc_test",
-        "qwen4_gdn_chunk_test",
-        "dflash_attn_test",
-        "attn_test",
-        "qwen4_qsa_selection_test",
-        "kv16_test",
-        "hugetlb_kv_ckpt_test",
-        "qwen4exp_hugetlb_kv_ckpt_test",
-        "yarn_kernel_test",
-        "vision_test",
-        "nemochonk_kernels_test",
-        "pixtral_gpu_test",
-        "encoder_test",
-        "qwen4_encoder_test",
-        "batch_test",
-        "pack_test",
-        "mtp_provider_gpu_test",
-        "qwen4_mtp_provider_gpu_test",
-        "dflash_provider_gpu_test",
-        "qwen4_dflash_provider_gpu_test",
-        "dflash_test",
-        "qwen4_dflash_test",
-        "kl_test",
-        "qwen4_kl_test",
-        "api_test",
-        "qwen4_api_test",
-    ]
-)
+TESTS = frozenset(name for profile in PROFILES.values() for _, suite in profile.suites for name in suite)
 _SCENARIOS = ("long", "long-two", "short", "four", "mixed", "fixed", "same-tokens", "one-card")
 _FAMILIES = {"Qwen3.8-Flash-Next": "Flash-Next", "Qwen4-35B-A3B": "Qwen4-35B-A3B"}
 _QUANTS = frozenset(MODELS) | {"Q4_K_M", "Q5_K_M", "Q6_K", "Q4_0", "Q4_K_S", "Q5_K_S"}
