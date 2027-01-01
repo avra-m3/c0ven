@@ -1210,7 +1210,7 @@ int main(int argc, char **argv) try {
     model->swap_round(64, engine::SwapMode::idle);
     require(model->experts_cached() == full, "published a pending refill");
     const auto applied = model->swap_round(64, engine::SwapMode::idle);
-    require(applied > 0, "released KV did not return to experts");
+    require(applied && *applied > 0, "released KV did not return to experts");
     const auto before = model->info();
     model->sleep();
     model->wake();
@@ -1220,7 +1220,7 @@ int main(int argc, char **argv) try {
       require(after.expert_budget[c] == before.expert_budget[c], "wake counted borrowed KV as expert budget");
     }
     require(model->experts_cached() == initial, "wake changed cache capacity");
-    std::printf("Nano KV sharing: %u cached, %u with full KV, %u refills, %u after wake\n", initial, full, applied,
+    std::printf("Nano KV sharing: %u cached, %u with full KV, %u refills, %u after wake\n", initial, full, *applied,
                 model->experts_cached());
     return 0;
   }
