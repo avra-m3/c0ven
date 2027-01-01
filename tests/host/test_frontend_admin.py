@@ -109,10 +109,12 @@ def serve(app: Starlette, body: Callable[[int], Awaitable[None]]) -> None:
 
 
 async def until(cond: Callable[[], bool], what: str) -> None:
-    async with asyncio.timeout(10):
-        while not cond():
-            await asyncio.sleep(0.01)
-    assert cond(), what
+    try:
+        async with asyncio.timeout(10):
+            while not cond():
+                await asyncio.sleep(0.01)
+    except TimeoutError as exc:
+        raise AssertionError(what) from exc
 
 
 def test_the_lease_wakes_the_engine_and_a_sleep_ends_it(model: Model, tokenizer: Tokenizer):
