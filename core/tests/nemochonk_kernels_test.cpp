@@ -26,7 +26,8 @@ static T *host(ze::Runtime &rt, size_t count) {
 
 static void check_attention(ze::Runtime &rt, ze::Library &lib, ze::List &list, uint32_t heads) {
   constexpr uint32_t width = 256, budget = 2048, pages = budget / KV_PAGE_CELLS;
-  constexpr uint32_t lengths[] = {1, 63, 64, 65, 67, 129, 2047, 2048};
+  // Nine rows leave the final Xe2 group partial with either head count.
+  constexpr uint32_t lengths[] = {1, 63, 64, 65, 67, 128, 129, 2047, 2048};
   constexpr uint32_t rows = std::size(lengths);
   const uint32_t size = rows * heads * width;
   auto *step = host<StepPlan>(rt, 1);
