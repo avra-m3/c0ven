@@ -393,7 +393,7 @@ struct ReplayRun {
 
 // Tracing records each step afresh and uses separate connection reads and writes.
 // Read back the serving path after the fences so it can actually reuse its lists.
-ReplayRun replay_case(Model &m, Trace *trace) {
+ReplayRun replay_case(Model &m, Trace *trace, bool streamed) {
   ReplayRun out;
   const auto npp = m.pages_per_slot();
   if (!trace) require(npp == 514 && m.kv_pages() == 2 * npp, "wrong two-card page stride at context 2052");
@@ -413,7 +413,9 @@ ReplayRun replay_case(Model &m, Trace *trace) {
     try {
       m.step(&row, 1);
     } catch (const std::invalid_argument &e) {
-      require(std::string(e.what()) == "unmapped Nano decode row", e.what());
+      // The host ring claims the write before the decode list checks its rows.
+      const auto expected = streamed ? "unmapped streamed Nano KV write" : "unmapped Nano decode row";
+      require(std::string_view(e.what()) == expected, e.what());
       return;
     }
     throw std::runtime_error("accepted unmapped Nano decode");
@@ -435,7 +437,7 @@ ReplayRun replay_case(Model &m, Trace *trace) {
   };
   if (!trace) {
     m.unmap_pages(1, 0);
-    reject_unmapped();  // Fail while recording the first list, then retry the same width.
+    reject_unmapped();  // Retry the same width before any list has been cached.
     m.set_pages(1, 0, pages.data(), npp);
   }
   step({1}, false);
@@ -533,7 +535,7 @@ void slots(const SafetensorsSource &source, Options opt) {
       writers.push_back(packed_writer(*model, trace));
     }
     if (dual && widths.size() == 1) {
-      const auto ref = replay_case(*model, &trace);
+      const auto ref = replay_case(*model, &trace, opt.kv_resident != 0);
       model.reset();
       require(!unsetenv("NANO_TRACE_DIR") && !unsetenv("NANO_AUDIT_STATE"), "disable tracing");
       if (fallback) {
@@ -544,7 +546,7 @@ void slots(const SafetensorsSource &source, Options opt) {
       live.max_ctx = 2052;
       model = nemochonk::open(source, live);
       check_model(*model, live);
-      compare_replay(ref, replay_case(*model, nullptr));
+      compare_replay(ref, replay_case(*model, nullptr, live.kv_resident != 0));
     }
     model.reset();
     trace.verify(info.vocab, opt.candidates, dual ? &writers.back() : nullptr);
