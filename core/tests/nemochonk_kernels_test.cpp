@@ -393,18 +393,18 @@ static float a8_scale(const uint8_t *row, uint32_t n, uint32_t i) {
   return scale;
 }
 
-// One nonzero W1 weight selects a dot where tanh contraction changes the A8 scale but not the codes.
+// The peak tests tanh contraction. The other product rounds to 3.5f before the half-unit bias.
 static void check_full_w1(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
-  constexpr uint32_t n = MOE_WG_ROWS, k = 32, stride = k + k / 8, hidden = n + n / 8, ranks = 4;
-  constexpr float dot = 0x1.2d44a6p+1f;
-  const float capped = float(16 * std::tanh(double(dot) / 16));
+  constexpr uint32_t n = MOE_WG_ROWS, k = 64, stride = k + k / 8, hidden = n + n / 8, ranks = 4;
+  constexpr float dots[] = {0x1.8d52a8p-2f, 0x1.2d44a6p+1f};
+  const float capped = float(16 * std::tanh(double(dots[1]) / 16));
   const float scale = capped * capped / 127;
-  auto *w = host<uint8_t>(rt, n * k / 2 + n), *x = host<uint8_t>(rt, stride);
-  w[0] = 2;  // E2M1 +1, E8M0 scale 1.
-  std::fill_n(w + n * k / 2, n, 127);
-  x[0] = 1;
-  x[1] = 127;
-  std::memcpy(x + k, &dot, sizeof(dot));
+  auto *w = host<uint8_t>(rt, n * k / 2 + n * k / 32), *x = host<uint8_t>(rt, stride);
+  w[0] = w[k / 2 + 16] = 2;  // Each row selects one block's first value with weight +1.
+  std::fill_n(w + n * k / 2, n * k / 32, 127);
+  x[0] = x[32] = 1;
+  x[1] = x[33] = 127;
+  std::memcpy(x + k, dots, sizeof(dots));
   auto *group = host<MoeGroup>(rt, 1);
   auto *count = host<uint32_t>(rt, 1);
   *count = 1;
@@ -420,7 +420,8 @@ static void check_full_w1(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
     list.synchronize();
     auto *row = want.data() + (g - 1) * hidden;
     std::fill_n(row, hidden, 0);
-    row[0] = 127;
+    row[0] = 4;
+    row[1] = 127;
     std::memcpy(row + n, &scale, sizeof(scale));
     check_bytes("full W1", h, want);
   }
