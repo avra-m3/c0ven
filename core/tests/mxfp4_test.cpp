@@ -62,8 +62,9 @@ int main() try {
         uint8_t hi = uint8_t((r * 3 + u + i + 5) & 15u);
         slot[16 * b + i] = uint8_t(lo | (hi << 4));
       }
-      // Mix normal scales (e=125..129) with small scales (e=100, 2^-27) that would underflow FP16.
-      slot[code_bytes + b] = (u == 0) ? 100u : uint8_t(125u + (r + u) % 5u);
+      // One DPAS must handle adjacent columns on opposite sides of the FP16 scale range.
+      const uint8_t scale = uint8_t(125u + (r + u) % 5u);
+      slot[code_bytes + b] = (r < 16 && r % 2 == 0) ? (r % 4 == 0 ? 100u : 141u) : scale;
     }
   }
   std::vector<uint16_t> xh(T * K);
@@ -126,6 +127,8 @@ int main() try {
     for (size_t i = 0; i < expected.size(); ++i) {
       const double err = std::fabs(double(d_y[i]) - expected[i]);
       EXPECT(std::isfinite(err), "mxfp4_test %s: non-finite error at %zu", label, i);
+      EXPECT(err <= 1e-3 * std::fabs(expected[i]), "mxfp4_test %s: [%zu] %.7g vs %.7g",
+             label, i, double(d_y[i]), expected[i]);
       maxref = std::max(maxref, std::fabs(expected[i]));
       maxerr = std::max(maxerr, err);
     }

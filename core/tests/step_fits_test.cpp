@@ -33,6 +33,7 @@ bool fits(const std::vector<StepIn> &r, bool streamed, uint32_t row_claims, uint
 
 int main() {
   static_assert(STEP_MAX_RUN == 8 && STEP_MAX_ROWS == 16, "the rows below are for 8 and 16");
+  EXPECT(kv_ring_cell(65536, 65536, 65543) == (1ull << 32) + 7, "ring offset exceeds 32 bits");
   const uint32_t claims = 40;  // a row's claims at most, as kvs_row_claims gives for a shape
 
   // Slot 0 at positions 100 to 105 claims 59 pages (its last row's page, 26, and the 32 after it, short of 6 rows'

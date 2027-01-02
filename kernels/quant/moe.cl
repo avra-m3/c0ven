@@ -14,7 +14,7 @@
 
 #define A GROUP
 
-#define RUN(f) ((uint)quant_run_offset(QTYPE, f, n))  // field f's run in a slice of n blocks
+#define RUN(f) quant_run_offset(QTYPE, f, n)  // field f's run in a slice of n blocks
 
 static inline float silu(float x) { return x / (1.0f + exp(-x)); }
 

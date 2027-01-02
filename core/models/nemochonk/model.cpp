@@ -39,7 +39,6 @@
 #include "models/nemochonk/experts.h"
 #include "models/nemochonk/ffn.h"
 #include "models/nemochonk/gdp.h"
-#include "models/nemochonk/mqa.h"
 #include "models/nemochonk/gemm.h"
 #include "models/nemochonk/head.h"
 #include "models/nemochonk/mixers.h"
@@ -192,7 +191,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
   std::mutex audit_mutex;
   std::vector<Mixers::StateHash> audit_before;
   std::unique_lock<std::mutex> audit_lock() {
-    if (audit_before.empty() && history.empty() && !dflash_ && !resident_) return {};
+    if (audit_before.empty() && history.empty() && !dflash_ && !resident_ && !share_) return {};
     return std::unique_lock<std::mutex>(audit_mutex);
   }
 
@@ -460,7 +459,6 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     Pair *chain = pair && !prompt && owner.earlier.empty() && !kv_host_.staged() ? &*pair : nullptr;
     ChainTimes timing{start};
     uint32_t round = 1, routed = 0;
-    std::array<uint32_t, Moe::layers> writers{};
     auto account = [&](uint32_t i, const MoeTimes &t) {
       if (bench) total += t;
       if (!prompt && (t.host || t.disk)) {
@@ -573,7 +571,6 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       const auto base = "layers." + std::to_string(layer) + (tag == '-' || tag == 'E' ? ".ffn" : ".attention");
       // The shortcut gate reads the residual before the preceding mixer overwrites it.
       if (tag == 'E' && chain) {
-        writers.at(routed) = i;
         moe_->record(*chain, round++, routed++, layer, {a.shortcut, a.residual, a.sum, a.block},
                    {b.shortcut, b.residual, b.sum, b.block}, parity ? parity->force(n) : nullptr,
                    bench || times.is_open(), n, moe_norm_ready, moe_ffn_ready);
@@ -732,7 +729,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       head(0, 1, true, nullptr, result, capture, false, false, first);
       decode_rows = first + 1;
     }
-    for (uint32_t j = 0; j < routed; ++j) account(writers[j], moe_->result(j));
+    for (uint32_t j = 0; j < routed; ++j) account(moe_writers[j], moe_->result(j));
     if (recording) *cached.entry = std::move(recording);
     if (chain) decode_rows = n;
     if (parity) {
@@ -1353,7 +1350,15 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       drafter_ = std::make_unique<shared::MtpDrafter>(static_cast<shared::MtpPasses &>(*this), o.slots, o.max_ctx, V,
                                                       policy);
     }
+    if (auto *dir = std::getenv("NANO_TRACE_DIR"); dir && end_ == pattern.size()) {
+      if (auto *mode = std::getenv("NANO_PARITY")) parity.emplace(dir, mode);
+      for (auto *f : {&trace, &full, &predictions}) f->exceptions(std::ios::badbit | std::ios::failbit);
+      trace.open(std::filesystem::path(dir) / "residuals.bin", std::ios::binary);
+      full.open(std::filesystem::path(dir) / "logits.bin", std::ios::binary);
+      predictions.open(std::filesystem::path(dir) / "greedy.bin", std::ios::binary);
+    }
     allocate_device(true, tx);
+    if (pair && parity) peer_trace.emplace(rt, 1, ze::List::immediate);
     rt.end_binding();
     load.vocab = V;
     load.arena_anon = true;
@@ -1394,14 +1399,6 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     time_kernels = o.trace;
     if (time_kernels || trace_pos != UINT32_MAX)
       trace_ticks = static_cast<uint64_t *>(rt.alloc_host(2 * max_launches * sizeof(uint64_t)));
-    if (auto *dir = std::getenv("NANO_TRACE_DIR"); dir && end_ == pattern.size()) {
-      if (auto *mode = std::getenv("NANO_PARITY")) parity.emplace(dir, mode);
-      if (pair && parity) peer_trace.emplace(rt, 1, ze::List::immediate);
-      for (auto *f : {&trace, &full, &predictions}) f->exceptions(std::ios::badbit | std::ios::failbit);
-      trace.open(std::filesystem::path(dir) / "residuals.bin", std::ios::binary);
-      full.open(std::filesystem::path(dir) / "logits.bin", std::ios::binary);
-      predictions.open(std::filesystem::path(dir) / "greedy.bin", std::ios::binary);
-    }
     if (auto *path = std::getenv("NANO_TIMES")) {
       times.exceptions(std::ios::badbit | std::ios::failbit);
       times.open(path);
@@ -1937,6 +1934,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     flush_vm();
   }
   void kv_ahead() override {
+    auto lock = audit_lock();
     for (auto &stage : earlier) stage->kv_ahead();
     if (!vm_share_ || eviction_target_) return;
     const uint32_t target = std::min(kv_pages(), kv_want_ + kv_margin_);
@@ -2550,17 +2548,6 @@ std::vector<uint8_t> target_cells(Model &model, uint32_t slot) {
 
 std::vector<uint8_t> draft_cells(Model &model, uint32_t slot) {
   return dynamic_cast<Nano &>(model).draft_cells(slot);
-}
-
-Batch replay_draft(const SafetensorsSource &src, const Options &opt, const uint16_t *residual,
-                   const int32_t *tokens, uint32_t rows) {
-  constexpr uint32_t depths = 3;
-  if (rows < 2 || rows > opt.max_ctx || opt.max_ctx - rows < depths - 1)
-    throw std::invalid_argument("draft replay needs history and room for three predictions");
-  const auto &depth = src.params.at("mtp").at("depth");
-  if (rows - 1 > opt.prompt_chunk || depth.kind != Json::Kind::Number || depth.number != depths) unsupported();
-  auto model = build(src, opt, true);
-  return model->replay(residual, tokens, rows, nullptr);
 }
 
 Batch replay_draft(Model &model, const uint16_t *residual, const int32_t *tokens, uint32_t rows,
