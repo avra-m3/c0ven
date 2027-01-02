@@ -2,7 +2,7 @@
 
 #include <cstring>
 
-#include "quant.h"
+#include "load/weight_layout.h"
 
 namespace engine::qwen_family {
 namespace {
@@ -75,11 +75,9 @@ void reshard_expert(shared::Transfer &copy, const ExpertSource &src, const HostL
       slot.resize(s.layout.slot_bytes);
       copy.copy({nullptr, slot.data()}, src.cache[r], slot.size());
       auto *row = arena + s.first * a.gate_row_bytes;
-      const size_t blocks = size_t(s.rows) * E / quant_block_values(gt);
-      from_runs(gt, slot.data(), blocks, row);
-      from_runs(gt, slot.data() + s.layout.up_off, blocks, row + gu);
-      from_runs(dt, slot.data() + s.layout.down_off, size_t(s.rows) * E / quant_block_values(dt),
-                down.data() + s.down0);
+      unpack_weight(WeightLayout::quant_runs, gt, slot.data(), s.rows, E, row);
+      unpack_weight(WeightLayout::quant_runs, gt, slot.data() + s.layout.up_off, s.rows, E, row + gu);
+      unpack_weight(WeightLayout::quant_runs, dt, slot.data() + s.layout.down_off, E, s.rows, down.data() + s.down0);
     }
     if (dst.down_parts == 1) {
       gather_down(copy, a, down.data(), arena + 2 * gu);

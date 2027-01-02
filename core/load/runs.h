@@ -22,7 +22,7 @@ uint64_t runs_bytes(uint32_t type, uint64_t nblocks);
 // slice of gathered rows, as for a card's share of a matrix.
 void to_runs(uint32_t type, const std::vector<SliceSpec> &specs, uint8_t *dst);
 
-// The inverse for one slice of n blocks, into the file's layout: for tests.
+// The inverse for one slice of n blocks, into the file's layout.
 void from_runs(uint32_t type, const uint8_t *src, uint64_t n, uint8_t *dst);
 
 // The packed codebooks (QGRID_* in shared/quant.h), from ggml-common.h.
