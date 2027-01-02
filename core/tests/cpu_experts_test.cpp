@@ -1,5 +1,5 @@
 // CpuExperts on random blocks. compute_many keeps its one pool job (h_rows not 0) for every down type of the
-// deepseek41 Unsloth file and of the Flash-Next files, and gives each token the bits compute gives it. Against ggml's
+// deepseek41 Unsloth file and of the Flash-Next files, and gives each token its single-token result. Against ggml's
 // dots taken row by row, bit for bit: whole down, down in unequal parts, down in equal parts and a run repeated, with
 // compute_many's pool jobs counted to show which path it took. No card; skips (77) on a CPU without the features the
 // tests' ggml build uses (cmake/ggml.cmake).
@@ -133,12 +133,11 @@ std::vector<float> run_many(CpuExperts &cpu, const ExpertShape &s, const std::ve
   return y;
 }
 
-// compute on token 0's experts, whose y is that token's in compute_many.
+// Repeat token 0 alone, with the same order of experts.
 std::vector<float> run_one(CpuExperts &cpu, const ExpertShape &s, const std::vector<Expert> &experts,
                            const std::vector<std::vector<uint8_t>> &downs, uint32_t parts, uint16_t first, uint16_t second,
                            const std::vector<float> &w, const std::vector<float> &x, bool disk = false) {
-  std::vector<ExpertWeights> ews;
-  std::vector<float> ws;
+  std::vector<CpuExperts::Job> jobs;
   size_t j = 0;
   for (const auto &job : kJobs) {
     if (job.tok == 0) {
@@ -147,13 +146,12 @@ std::vector<float> run_one(CpuExperts &cpu, const ExpertShape &s, const std::vec
       ew.row_major_down = disk;
       ew.down_blocks[0] = first;
       ew.down_blocks[1] = second;
-      ews.push_back(ew);
-      ws.push_back(w[j]);
+      jobs.push_back({ew, 0, w[j]});
     }
     j++;
   }
   std::vector<float> y(s.n_embd);
-  cpu.compute(s, ews, ws, x.data(), y.data());
+  cpu.compute_many(s, jobs, 1, x.data(), s.n_embd, y.data(), s.n_embd);
   return y;
 }
 
@@ -198,7 +196,7 @@ void check_shape(CpuExperts &cpu, Pool &pool, ggml_type gate_type, ggml_type dow
   const std::vector<float> again = run_many(cpu, s, experts, whole, 1, 0, 0, w, x);
   EXPECT(differing(again, y) == 0, "%s: a repeated run differs in %u sums", name, differing(again, y));
   const std::vector<float> one = run_one(cpu, s, experts, whole, 1, 0, 0, w, x);
-  EXPECT(std::memcmp(one.data(), ref.data(), E * 4) == 0, "%s: compute differs from ggml's dots", name);
+  EXPECT(std::memcmp(one.data(), ref.data(), E * 4) == 0, "%s: single token differs from ggml's dots", name);
 
   const size_t drow = ggml_row_size(down_type, F), hblock = ggml_type_size(dt->vec_dot_type);
   if (unequal) {
@@ -208,7 +206,7 @@ void check_shape(CpuExperts &cpu, Pool &pool, ggml_type gate_type, ggml_type dow
     const std::vector<float> yp = run_many(cpu, s, experts, parts, 2, kFirstPart, kSecondPart, w, x);
     EXPECT(differing(yp, ref) == 0, "%s: down in 5 and 4 blocks differs from whole in %u sums", name, differing(yp, ref));
     const std::vector<float> onep = run_one(cpu, s, experts, parts, 2, kFirstPart, kSecondPart, w, x);
-    EXPECT(std::memcmp(onep.data(), ref.data(), E * 4) == 0, "%s: compute on parts differs from whole", name);
+    EXPECT(std::memcmp(onep.data(), ref.data(), E * 4) == 0, "%s: single token on parts differs from whole", name);
     // Why the parts are joined: one dot per part rounds differently from one dot over the row.
     const int Fb = (int)(kFirstPart * ggml_blck_size(down_type)), Fs = (int)F - Fb;
     const std::vector<float> added = reference(s, experts, w, x, [&](const uint8_t *row, const uint8_t *hq) {
@@ -239,13 +237,13 @@ void check_shape(CpuExperts &cpu, Pool &pool, ggml_type gate_type, ggml_type dow
     const auto single = run_one(cpu, s, experts, whole, 2, 0, 0, w, x, true);
     EXPECT(std::memcmp(single.data(), want.data(), E * 4) == 0, "%s: cold single-row result differs", name);
     const std::vector<float> onep = run_one(cpu, s, experts, parts, 2, 0, 0, w, x);
-    EXPECT(std::memcmp(onep.data(), want.data(), E * 4) == 0, "%s: compute on equal parts differs", name);
+    EXPECT(std::memcmp(onep.data(), want.data(), E * 4) == 0, "%s: single token on equal parts differs", name);
   }
   std::printf("%s, %u x %u: %llu pool jobs, %u rows of h at a time, same bits\n", name, E, F, (unsigned long long)want_jobs,
               want_h_rows);
 }
 
-// compute_many against compute at the files' down types, with an expert two tokens share.
+// Single tokens against batches at the files' down types, with an expert two tokens share.
 void check_file_down_types(CpuExperts &cpu) {
   const uint32_t E = 256, n_exp = 3, ntok = 2;
   for (const auto &c : kFileDownTypes) {
@@ -273,11 +271,12 @@ void check_file_down_types(CpuExperts &cpu) {
     EXPECT(cpu.compute_many(s, jobs, ntok, x.data(), E, got.data(), E) == n_exp, "shared expert counted twice");
     for (uint32_t t = 0; t < ntok; t++) {
       std::vector<float> want(E);
-      cpu.compute(s, {ew[pick[t][0]], ew[pick[t][1]]}, {w[t][0], w[t][1]}, x.data() + (size_t)t * E, want.data());
+      cpu.compute_many(s, {{ew[pick[t][0]], 0, w[t][0]}, {ew[pick[t][1]], 0, w[t][1]}},
+                       1, x.data() + (size_t)t * E, E, want.data(), E);
       EXPECT(std::memcmp(want.data(), got.data() + (size_t)t * E, E * sizeof(float)) == 0,
-             "%s down: compute_many's token %u differs from compute's", ggml_type_label(c.down_type), t);
+             "%s down: compute_many's token %u differs from a single token", ggml_type_label(c.down_type), t);
     }
-    std::printf("%-8s down, n_ff %u: %u rows of h at a time, compute_many equals compute bit for bit\n",
+    std::printf("%-8s down, n_ff %u: %u rows of h at a time, batches match single tokens bit for bit\n",
                 ggml_type_label(c.down_type), F, CpuExperts::h_rows(s));
   }
 }
@@ -294,7 +293,7 @@ void check_job_tiles(CpuExperts &cpu) {
   std::vector<CpuExperts::Job> jobs;
   for (uint32_t t = 0; t < n; ++t) {
     jobs.push_back({ew, t, 0.75f});
-    cpu.compute(shape, {ew}, {0.75f}, x.data() + t * xs, want.data() + t * ys);
+    cpu.compute_many(shape, {{ew, 0, 0.75f}}, 1, x.data() + t * xs, xs, want.data() + t * ys, ys);
   }
   cpu.compute_many(shape, jobs, n, x.data(), xs, got.data(), ys);
   EXPECT(differing(got, want) == 0, "strided tile or its tail changed a sum");
