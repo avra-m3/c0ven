@@ -250,6 +250,26 @@ int main() {
           "compact fills existing hole");
   }
 
+  // Each rank can free its block on only one layer. A different group has enough spares.
+  {
+    CacheBudget budget(10, 4, 3);
+    budget.spare = {0, 0, 1, 1};
+    budget.layers[0] = {{0, 10, 5, 1}, {1, 20, 6, 0}};
+    budget.layers[1] = {{0, 20, 6, 0}, {1, 10, 5, 1}};
+    budget.layers[2] = {{2, 10, 5, 1}, {3, 10, 5, 1}};
+    const std::vector<int32_t> ids = {0, 1, 2, -1};
+    const std::vector<LayerSlots> state = {{0, 0, ids}, {0, 0, ids}, {1, 0, ids}};
+    const std::vector<float> use = {1, 2, 3, 0, 2, 1, 3, 0, 0, 0, 0, 0};
+    const auto plan = budget.evictions({3, 4}, std::vector<size_t>{1, 1}, use, state);
+    check(plan.size() == 2, "both deficits and no eviction in the other group");
+    for (uint32_t i = 0; i < 2; ++i) {
+      const auto &ev = plan[i];
+      check(ev.layer == i && ev.keep_slots == 2 && ev.victims == std::vector<uint32_t>{i},
+            "evict the coldest expert of each constrained layer");
+      check(ev.moves.size() == 1 && ev.moves[0].from == 2 && ev.moves[0].to == i, "compact the shared survivors");
+    }
+  }
+
   // 3. Multi-block refill (512 experts, 2,176,000 B slots, 2 MiB blocks) and shared-group spare contention.
   {
     constexpr uint32_t experts = 512;

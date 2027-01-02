@@ -91,8 +91,8 @@ uint32_t Runtime::cache_slots(uint32_t l, size_t blocks) const {
   return slots;
 }
 
-// The fixed part is sized independently. A movable block is lent by every rank at once;
-// the common slot count is the smaller of the resulting capacities.
+// Every rank holds the same slots. Independently rounded fixed prefixes can leave
+// different numbers of blocks to borrow even for the same slot count.
 void Runtime::share_cards(bool first, const std::vector<uint64_t> &budget, std::vector<uint32_t> &count, Transition *tx) {
   const uint32_t ng = ngroups();
   const uint32_t nkv = (uint32_t)kv_unit_.size();
@@ -121,7 +121,7 @@ void Runtime::share_cards(bool first, const std::vector<uint64_t> &budget, std::
     return true;
   };
   if (first) group_floor_.assign(ng, 0);
-  std::vector<int64_t> free(ng, INT64_MAX);
+  std::vector<size_t> free(ng, SIZE_MAX);
   for (uint32_t g = 0; g < ng; g++) {
     uint32_t n = group_floor_[g];
     if (first) {
@@ -140,8 +140,8 @@ void Runtime::share_cards(bool first, const std::vector<uint64_t> &budget, std::
                                      : "the cards no longer have room for the KV pool and the cache they held before the sleep");
     for (uint32_t r = 0; r < group_width(g); ++r) {
       const auto &c = group_card(g, r);
-      const uint64_t blocks = (budget[c.dev] - staging(c, n)) / blk_ - fixed_blocks(c, n);
-      free[g] = std::min(free[g], int64_t(blocks));
+      const size_t blocks = (budget[c.dev] - staging(c, n)) / blk_ - fixed_blocks(c, n);
+      free[g] = std::min(free[g], blocks);
     }
   }
   nslots_cached_ = *std::min_element(group_floor_.begin(), group_floor_.end());
@@ -169,18 +169,15 @@ void Runtime::share_cards(bool first, const std::vector<uint64_t> &budget, std::
         size_t need = kv_now[g];
         for (uint32_t l = c.l0; l < c.l1; ++l)
           need += card_blocks_for(c, l, first ? slots : count[l]);
-        if (need > size_t(free[g])) return false;
+        if (need > free[g]) return false;
       }
       return true;
     };
     uint32_t n = group_floor_[g];
     if (!fits_cache(n))
       throw std::runtime_error("the cards no longer have room for the KV pool and the cache they held before the sleep");
-    if (first) {
-      const auto cap = opt_.experts_per_layer >= 0 ? std::min(shape_.experts, uint32_t(opt_.experts_per_layer))
-                                                   : shape_.experts;
-      while (n < cap && fits_cache(n + 1)) n++;
-    }
+    if (first)
+      while (n < shape_.experts && fits_cache(n + 1)) n++;
     for (uint32_t l = groups_[g].l0; l < groups_[g].l1; l++) target_slots[l] = first ? n : count[l];
   }
   auto capacity = std::vector<uint32_t>(shape_.layers, shape_.experts);
@@ -191,7 +188,7 @@ void Runtime::share_cards(bool first, const std::vector<uint64_t> &budget, std::
   }
   for (auto &card : cards_) {
     const auto g = card->g;
-    const size_t now = tx ? kv_now[g] : size_t(free[g]);
+    const size_t now = tx ? kv_now[g] : free[g];
     if (tx) tx->spare[card->dev] = free[g] - now;
     for (size_t i = 0; i < now; ++i) card->spare.push_back(rt_->vm_create(card->dev, blk_));
     card->cache.resize(shape_.layers);
@@ -513,7 +510,7 @@ void Runtime::log_share(const char *why, std::chrono::steady_clock::time_point t
   char ring[64] = "";
   if (kv_res_) std::snprintf(ring, sizeof ring, "; resident ring %u of %u pages, %u wanted", ring_own_, kv_res_, ring_want_);
   size_t spare_min = SIZE_MAX;
-  for (uint32_t g = 0; g < ngroups(); g++) spare_min = std::min(spare_min, group_card(g, 0).spare.size());
+  for (uint32_t g = 0; g < ngroups(); g++) spare_min = std::min(spare_min, group_spare(g));
   std::fprintf(stderr,
                "engine: %s%s: KV pages %u backed, %u in use%s; experts cached a layer %.1f (%u-%u, at least %u); %zu "
                "blocks spare\n",
