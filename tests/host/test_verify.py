@@ -19,6 +19,26 @@ from tools.verify_files import digest, encode
 from tools.verify_metrics import Snapshot
 
 
+def test_verification_inventory_covers_the_comparison_tools():
+    roles: dict[str, str] = json.loads(Path("tools/verify_inputs.json").read_bytes())
+    assert set(roles.values()) == {"import", "shared", "worker", "offline"}
+    assert all(name.isidentifier() and Path(f"tools/{name}.py").is_file() for name in roles)
+    for pattern in ("check*.py", "verify*.py"):
+        assert {p.stem for p in Path("tools").glob(pattern)} <= roles.keys()
+    # Import in isolation: test collection itself has already loaded unrelated tools.
+    imports = subprocess.check_output(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            "import sys; sys.path.insert(0, '.'); import tools.verify; "
+            "print(*(m[6:] for m in sys.modules if m.startswith('tools.')))",
+        ],
+        text=True,
+    )
+    assert set(imports.split()) == {name for name, role in roles.items() if role in {"import", "shared"}}
+
+
 def test_visible_order_and_mask(monkeypatch: pytest.MonkeyPatch):
     mask = "2,7,9"
     monkeypatch.setenv("ZE_AFFINITY_MASK", mask)
@@ -129,6 +149,7 @@ def _checkout(tree: Path) -> str:
 def _runner_files(runner: Path, links: dict[Path, Path]) -> None:
     for pattern in (
         "tools/*.py",
+        "tools/verify_inputs.json",
         "engine/__init__.py",
         "engine/gguf_files.py",
         "engine/host.py",
@@ -174,6 +195,7 @@ def _runner_files(runner: Path, links: dict[Path, Path]) -> None:
         "engine/safetensors.py",
         "tools/verify_hardware.py",
         "tools/verify_worker.py",
+        "tools/verify_inputs.json",
         "tools/verify_probe.py",
     ],
 )
@@ -192,6 +214,7 @@ def test_linked_runner_input(tmp_path: Path, name: str, monkeypatch: pytest.Monk
     command = [sys.executable, "-I", "tools/verify.py", *args]
     result = subprocess.run(command, cwd=linked, capture_output=True, text=True, check=False)
     assert result.returncode != 0
+    assert result.stderr.startswith("invalid runner:")
     assert f"linked or missing runner input: {name}" in result.stderr
     assert not marker.exists()
     assert not (linked / "out").exists()

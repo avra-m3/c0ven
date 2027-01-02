@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import subprocess
 from collections.abc import Sequence
@@ -61,46 +62,12 @@ WORK_FIELDS = (*WORK_COUNTERS, "plan_hash", "experts_cached", "sha", "tokens", "
 NEEDS_DECISION = 4
 _LARGE_LOSS = 25.0  # percent; never clear a scenario whose upper estimate reaches this
 # Unknown tools may feed the build or server. Exempt only the named offline modules.
+_INVENTORY = Path(__file__).with_name("verify_inputs.json")
 _OFFLINE_TOOLS = {
-    "tools/benchmark.py",
-    "tools/check.py",
-    "tools/check_cases.py",
-    "tools/check_child.py",
-    "tools/check_coverage.py",
-    "tools/check_ctest.py",
-    "tools/check_devices.py",
-    "tools/check_evidence.py",
-    "tools/check_fetch.py",
-    "tools/check_long.py",
-    "tools/check_metrics.py",
-    "tools/check_pr.py",
-    "tools/check_public.py",
-    "tools/check_report.py",
-    "tools/docs_links.py",
-    "tools/fixtures.py",
-    "tools/kl_set.py",
-    "tools/reference_prompts.py",
-    "tools/verify.py",
-    "tools/verify_budget.py",
-    "tools/verify_costs.py",
-    "tools/verify_execution.py",
-    "tools/verify_files.py",
-    "tools/verify_final.py",
-    "tools/verify_hardware.py",
-    "tools/verify_history.py",
-    "tools/verify_judge.py",
-    "tools/verify_live.py",
-    "tools/verify_metrics.py",
-    "tools/verify_mock.py",
-    "tools/verify_picks.py",
-    "tools/verify_pieces.py",
-    "tools/verify_probe.py",
-    "tools/verify_replay.py",
-    "tools/verify_report.py",
-    "tools/verify_resume.py",
-    "tools/verify_tape.py",
-    "tools/verify_worker.py",
-}
+    f"tools/{name}.py"
+    for name, role in json.loads(_INVENTORY.read_bytes()).items()
+    if role in {"import", "worker", "offline"}
+} | {"tools/verify_inputs.json"}
 
 
 def exit_code(regression: str, benefit: str) -> int:

@@ -373,6 +373,11 @@ initializers, and its reference inputs are regular tracked files in the clean ru
 the prompts, request definitions, long inputs and dependency lock. All three checkouts must be clean. `--b`
 overrides the current directory.
 
+[`tools/verify_inputs.json`](../tools/verify_inputs.json) lists the comparison tools by module name.
+The runner checks `import` and `shared` modules before importing them and tracks the separate `worker`
+script. The serving comparison ignores `import`, `worker` and other `offline` tools. It counts changes
+to `shared` modules and unlisted tools.
+
 Use the package form only in an already trusted checkout. Python runs `tools/__init__.py` before `-m tools.verify`
 or `import tools.verify` can check it. Creating and loading a plan both reject linked sources, but those checks
 cannot prevent code from running during an earlier import. To use B itself as the reviewed runner, run this in B:
