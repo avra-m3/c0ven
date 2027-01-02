@@ -1,4 +1,4 @@
-// Level 3 (docs/TESTING.md): Qwen4's prompt hyper-connections and MoE combine kernels (`kernels/models/qwen4/prompt.cl`)
+// Level 3 (docs/TESTING.md): Qwen4's prompt hyper-connections and MoE combine kernels (`kernels/shared/qwen-family/prompt.cl`)
 // on Xe2/HPG: (1) split `p_hc_mix` P2P exchange keeps identical BF16 activations and router selections/weights across
 // both cards on both halves of a T >= 2048 split (no FP16 double-rounding on the peer), (2) `p_hc_combine_norm` matches
 // a scalar reference with/without a peer partial and leaves rows outside `[r0, min(r1, pp.n))` untouched, and
