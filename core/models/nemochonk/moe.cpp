@@ -138,7 +138,7 @@ struct Lane {
   // One packet per layer: [rows,K,D] expert products followed by [rows,E] shared W2.
   float *products, *remote;
   float *outgoing = nullptr;
-  FFN::Scratch scratch{b.alloc<uint16_t>(FFN::tile * FFN::shared)};
+  FFN::Scratch scratch{};
   Router::Selection gate{b.alloc<float>(cap * N), b.alloc<int32_t>(cap * K), b.alloc<float>(cap * K)};
   uint64_t *ts = b.alloc<uint64_t>(2, true);
 
@@ -153,6 +153,8 @@ struct Lane {
         products(b.alloc<float>(cap * (K * D + (split ? E : 0)))),
         remote(nullptr) {
     router.hc.card = card;
+    const size_t width = std::max(r.hc.weights.dense_width, FFN::shared) / (split ? 2 : 1);
+    scratch.hidden = b.alloc<uint16_t>(FFN::tile * width);
     if (!split) return;
     if (r.hc.lib.peer_access()) {
       remote = static_cast<float *>(rt.alloc_usm(card, size_t(cap) * (K * D + E) * sizeof(float)));
@@ -450,7 +452,7 @@ struct Moe::Impl {
       list.barrier();
       hc.read(list, n, io[c].post, prefix + "ffn_connection.reader", prefix + "ffn_norm", nullptr, l.norm);
       auto *out_pkt = l.prompt_packet(n);
-      const bool shared_y2 = pair->peer_access() && l.scratch.peer_prompt(n);
+      const bool shared_y2 = pair->peer_access();
       l.ffn.record_partial(list, layer + 1, true, n, counts, l.norm, l.scratch, out_pkt + size_t(n) * D,
                            shared_y2 ? lane(1 - c).remote + size_t(n) * D : nullptr);
       if (!prefetched.staged.empty()) {
@@ -1021,6 +1023,8 @@ MoeTimes Moe::run_pair(uint32_t layer, uint32_t n, const uint16_t *pre0, const u
 }
 
 bool Moe::can_prefetch() const { return impl_->full_stage_slots > 0; }
+
+uint16_t *Moe::ffn_hidden(uint32_t card) const { return impl_->lane(card).scratch.hidden; }
 
 uint16_t *Moe::norm_buf(uint32_t card) const {
   return (card && impl_->second) ? impl_->second->norm : impl_->first.norm;

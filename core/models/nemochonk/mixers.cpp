@@ -965,7 +965,7 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
           target.window_state = row->state;
         }
         auto sc = s->scratch();
-        if (p2p && (!prompt || rows > 8)) {
+        if (p2p) {
           sc.peer_out = peer->remote[sum % 2];
           used_y2 = true;
         }
@@ -1017,7 +1017,7 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
         // The local candidate buffer dies at merge, before Wo writes its partial.
         if (pair) {
           scratch.out = static_cast<float *>(card.local.ptr);
-          if (p2p && (!prompt || rows > 8)) {
+          if (p2p) {
             scratch.peer_out = peer->remote[sum % 2];
             used_y2 = true;
           }

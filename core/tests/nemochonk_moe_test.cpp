@@ -248,6 +248,8 @@ void single_shortcut(ze::Runtime &rt, Router router, Residency &w) {
   Moe moe(rt, router, w, 1, 1);
   const auto *pre = moe.shortcut_norm_buf(0), *post = moe.norm_buf(0);
   EXPECT(pre != post, "post-mixer norm aliases its shortcut");
+  EXPECT(regions.at(uintptr_t(moe.ffn_hidden(0))) == size_t(FFN::tile) * w.dense_width * sizeof(uint16_t),
+         "wrong single-rank FFN scratch size");
   const int32_t ids[Router::used]{};
   const float scores[Router::used]{};
   const Routes forced{ids, scores};
@@ -309,6 +311,9 @@ void prefetch_cards(ze::Runtime &rt, Router router, Residency &w) {
   }
   Moe moe(rt, router, w, 1, 1);
   EXPECT(moe.can_prefetch(), "expected whole-layer prefetch");
+  for (uint32_t c : {0, 1})
+    EXPECT(regions.at(uintptr_t(moe.ffn_hidden(c))) == size_t(FFN::tile) * w.dense_width,
+           "wrong split FFN scratch size");
   std::vector<float> counts(Moe::layers * Router::experts);
   std::vector<uint32_t> profile(counts.size() - 1);
   invalid([&] { moe.enable_routing(nullptr, &counts, &profile); }, "truncated routing profile");
@@ -579,14 +584,12 @@ void List::launch(ze_kernel_handle_t, std::initializer_list<Arg> args, uint32_t,
 
 void ffn_tiles() {
   uint32_t counts[FFN::tile / 8 + 2], tiles[2];
-  FFN::Scratch scratch{nullptr, tiles};
   for (uint32_t tail : {0u, 1u, 8u, 9u}) {
     const uint32_t rows = FFN::tile + tail;
     FFN::set_counts(rows, counts, tiles);
     EXPECT(FFN::tile_count(rows) == 1 + unsigned(tail != 0) && tiles[0] == FFN::tile && (!tail || tiles[1] == tail),
            "wrong FFN tile counts: %u rows", rows);
     EXPECT(counts[(rows - 1) / 8] == (rows - 1) % 8 + 1, "wrong final matvec count: %u rows", rows);
-    EXPECT(scratch.peer_prompt(rows) == (!tail || tail > 8), "wrong peer path: %u rows", rows);
   }
 }
 

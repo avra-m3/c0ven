@@ -174,7 +174,7 @@ void exchanges(bool disabled, bool available) {
       m.run_pair(layer, 2048, rows, rows != 1, a.data(), b.data(), a.data(), b.data());
   }
   EXPECT(probes == 0, "mixer repeated the library's peer probe");
-  EXPECT(stores == (expect_peer ? 8u : 0u) && copies == (expect_peer ? 10u : 18u),
+  EXPECT(stores == (expect_peer ? 12u : 0u) && copies == (expect_peer ? 6u : 18u),
          "peer access %d: got %u direct stores and %u copies", expect_peer, stores, copies);
 }
 

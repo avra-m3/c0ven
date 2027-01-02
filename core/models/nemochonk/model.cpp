@@ -610,7 +610,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
           if (tag != '-') return;
           FFN dense{lib, weights, h.card};
           if (!pair) return dense.record(q, i, false, n, d.counts, d.norm, d.scratch, d.block);
-          if (lib.peer_access() && (n <= 8 || (prompt && d.scratch.peer_prompt(n)))) {
+          if (lib.peer_access()) {
             dense.record_partial(q, i, false, n, d.counts, d.norm, d.scratch, d.partial, lanes[1 - h.card].remote);
             active_pair->reduce_y2(h.card, chain ? round : 0, d.partial, d.remote, d.block, n * E);
           } else {
@@ -1593,8 +1593,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
         d.values = static_cast<float *>(rt.alloc_host(writers * k * 4));
         d.got = static_cast<uint32_t *>(rt.alloc_host(writers * 4));
       }
-      const size_t intermediate = FFN::tile * std::max(weights.dense_width, FFN::shared);
-      d.scratch = {bf(intermediate), d.ffn_counts};
+      d.scratch = {moe_->ffn_hidden(h.card), d.ffn_counts};
       if (pair) {
         d.partial = fp(rows * E);
         if (first) {
