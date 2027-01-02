@@ -87,16 +87,19 @@ the agent segment. `--prefix N` consumes the first N tokens through the prompt p
 Use the same prefix and placement on both runs.
 
 For indexed checkpoints, `--case slots` checks replay, checkpoints and page reuse. `--case mtp` exercises
-the embedded NextN head. `--case history` uses the first 2,056 tokens from the pinned set to cross the
-sparse attention boundary. It compares committed NextN K/V, index keys and full logits with independent
-replay from the target's final residuals. With a reserved arena, these checks keep every arena piece
-in huge pages and place excess experts on disk. `--case share` fills the KV pool, lends the released blocks to experts and
+the embedded NextN head. `--case share` fills the KV pool, lends the released blocks to experts and
 checks the cache after sleep and wake. It needs a whole KV pool and enough host experts to lend blocks.
 `--case dflash --dflash DIR` accepts zero or three of seven proposals and checks
 the committed recurrent state and KV against serial replay, including after sleep and wake. With a
 [vocabulary map](MODEL_FILES.md#a-smaller-dflash-output-vocabulary) it also checks the draft IDs.
 `--streamed` keeps eight KV cells per slot for slots, MTP or DFlash. Pass `--cards N` for a
 [larger group](OPTIONS.md#card-groups).
+
+`--case history` uses the first 2,056 tokens from the pinned set to cross the
+sparse attention boundary. It compares committed NextN K/V, index keys and full logits with independent
+replay from the target's final residuals. The untraced pass of `--case mtp` checks that replay
+is refused without changing any cells. With a reserved arena, the native checks keep every arena
+piece in huge pages and place excess experts on disk.
 
 ## Tolerances
 

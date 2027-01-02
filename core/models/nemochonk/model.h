@@ -49,7 +49,8 @@ DecodeReadback decode_readback(Model &model);
 std::vector<uint8_t> draft_cells(Model &model, uint32_t slot);
 
 // Offline replay only. Host BF16 target residuals [rows,3,3072] and rows+1 token IDs
-// start at position zero. Write products under NANO_TRACE_DIR. Return one list per
+// start at position zero. Requires an awake model opened with NANO_TRACE_DIR;
+// otherwise throws before submitting work. Write products there. Return one list per
 // prediction, in order. Reject a context too short for the whole three-step chain.
 // Overwrite the verifier's mapped slot zero. Return both replicas and the index through the first prediction in cells.
 std::vector<std::vector<Candidate>> replay_draft(Model &model, const uint16_t *residual, const int32_t *tokens,

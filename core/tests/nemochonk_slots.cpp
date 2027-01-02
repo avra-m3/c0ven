@@ -717,6 +717,19 @@ ReplayRun serving_drafts(Model &m, Trace *trace) {
     auto stalled = draft->advance({RowSource::prompt, 0, rows}, {&run, 1}, {&request, 1}, sampler);
     require(stalled.at(0).tokens.empty() && nemochonk::draft_cells(m, s).size() == 4 * cell_bytes(m),
             "unmapped draft or missing confirmed pair");
+    if (!trace && !s) {
+      // A valid two-row replay would fit the mapped page, but the serving model has no trace buffers.
+      const auto before = nemochonk::draft_cells(m, s);
+      std::array<uint16_t, 2 * 3 * 3072> residual{};
+      State cells{1};
+      try {
+        nemochonk::replay_draft(m, residual.data(), tokens, 2, cells);
+        throw std::logic_error("accepted untraced Nano replay");
+      } catch (const std::runtime_error &error) {
+        require(std::string_view(error.what()).find("NANO_TRACE_DIR") != std::string_view::npos, error.what());
+      }
+      require(cells == State{1} && nemochonk::draft_cells(m, s) == before, "untraced replay altered cells");
+    }
     m.set_pages(s, 1, pages.data() + 1, 5);
   }
   std::vector<Proposal> proposals;

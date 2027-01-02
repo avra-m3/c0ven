@@ -399,8 +399,8 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       missed |= stage->missed;
     }
     compute(slot, pos, tokens, n, input, result, batch, compact, *this);
-    if (final_residuals_only && trace.is_open()) trace.flush();
     check(slot, input == StepInput::decode ? "decode" : "prompt", pos, n, batch);
+    if (final_residuals_only && trace.is_open()) trace.flush();
   }
 
   // Regular lists borrow both sources through submission. Replay reads the same addresses.
@@ -1221,24 +1221,22 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
  public:
   bool final_residuals_only = false;
 
-  Candidates draft(const uint16_t *target, const int32_t *next, uint32_t pos, uint32_t n, uint32_t depth) {
-    if (!trace.is_open() || !n || n > capacity || (depth && n != 1)) unsupported();
-    auto result = draft_pass(next, pos, n, nullptr, 0, true, target, depth);
-    return depth ? std::move(result.front()) : Candidates{};
-  }
-
   Batch replay(const uint16_t *residual, const int32_t *tokens, uint32_t rows, std::vector<uint8_t> *cells) {
+    // Replay writes intermediate products and, on one card, needs the trace's private partials.
+    if (!trace.is_open()) throw std::runtime_error("Nano replay requires NANO_TRACE_DIR at open");
+    require_awake();
     if (history.empty() || !residual || !tokens || rows < 2 || rows > context - 2 || rows - 1 > capacity)
       throw std::invalid_argument("invalid Nano replay span");
     if (cells) writable(0, 0, rows + 2);
     for (uint32_t i = 0; i <= rows; ++i)
       if (uint32_t(tokens[i]) >= V) throw std::invalid_argument("invalid draft input token");
-    draft(residual, tokens + 1, 0, rows - 1, 0);
+    draft_pass(tokens + 1, 0, rows - 1, nullptr, 0, true, residual);
     Batch result;
     int32_t next = tokens[rows];
     for (uint32_t depth = 1; depth <= 3; ++depth) {
       const auto *target = depth == 1 ? residual + size_t(rows - 1) * 3 * E : nullptr;
-      result.push_back(draft(target, &next, rows + depth - 2, 1, depth));
+      auto batch = draft_pass(&next, rows + depth - 2, 1, nullptr, 0, true, target, depth);
+      result.push_back(std::move(batch.front()));
       if (cells && depth == 1) {
         cells->clear();
         mixers_->state_hash(0, rows, cells, true);
