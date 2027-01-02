@@ -523,7 +523,7 @@ int main() {
 
     auto *dW = static_cast<uint16_t *>(rt.alloc_device(card, W.size() * 2));
     auto *dX = static_cast<uint16_t *>(rt.alloc_device(card, X.size() * 2));
-    auto *ntok = static_cast<uint32_t *>(rt.alloc_host(4));
+    auto *ntok = static_cast<uint32_t *>(rt.alloc_host(2 * sizeof(uint32_t)));
     auto *y = static_cast<float *>(rt.alloc_host((size + N) * sizeof(float)));
     auto *peer = static_cast<float *>(rt.alloc_host((size + N) * sizeof(float)));
     auto *yb = static_cast<uint16_t *>(rt.alloc_host((size + N) * sizeof(uint16_t)));
@@ -533,8 +533,9 @@ int main() {
     for (uint32_t ks : {1u, 2u, 4u, 8u, 16u}) {
       // The compact kernel starts its DPAS blocks separately on Xe-HPG. Compare like with like.
       std::vector<float> full, compact_full;
-      auto run = [&](const char *module, uint32_t n, bool compact) {
-        *ntok = n;
+      auto run = [&](const char *module, uint32_t n, bool compact, uint32_t tiles = 1) {
+        ntok[0] = tiles == 1 ? n : STEP_NARROW_ROWS;
+        ntok[1] = n - ntok[0];
         std::fill_n(y, size + N, NAN);
         if (compact) std::fill_n(peer, size + N, NAN);
         std::fill_n(yb, size + N, 0x7fc0);
@@ -542,7 +543,7 @@ int main() {
         if (compact)
           L.launch(kernel, {dW, N, K, K, dX, ntok, y, N, 0u, 1.f, ks, yb, N, peer}, (N + 15) / 16, 1, 1, 16 * ks);
         else
-          L.launch(kernel, {dW, N, K, K, dX, ntok, y, N, 0u, 1.f, N, ks, yb}, (N + 15) / 16, 1, 1, 16 * ks);
+          L.launch(kernel, {dW, N, K, K, dX, ntok, y, N, 0u, 1.f, N, ks, yb}, (N + 15) / 16, tiles, 1, 16 * ks);
         L.synchronize();
         for (size_t i = 0; i < n * N; ++i) {
           EXPECT(std::isfinite(y[i]) && yb[i] == test::to_bf16(y[i]), "missing or misrounded output at %zu", i);
@@ -561,9 +562,8 @@ int main() {
       };
       for (uint32_t n = STEP_MAX_ROWS; n > 0; --n) {
         run("common", n, false);
-        if (n > STEP_NARROW_ROWS) continue;
-        run("common_r8", n, false);
-        if (ks <= 8) run("common_r8", n, true);
+        run("common_r8", n, false, n > STEP_NARROW_ROWS ? 2u : 1u);
+        if (n <= STEP_NARROW_ROWS && ks <= 8) run("common_r8", n, true);
       }
     }
     std::printf("mv_xmx_bf16 %ux%u: max error %g of %g\n", N, K, worst, big);
