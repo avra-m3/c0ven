@@ -11,19 +11,27 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Literal
 
 import protocol
 from frontend import tool_calls
-from frontend.body import array, boolean, number, obj
+from frontend.body import (
+    JSONObject,
+    array,
+    boolean,
+    number,
+    obj,
+    requested_effort,
+    settings,
+    streaming,
+    template_conversation,
+)
 from frontend.generate import BadRequest, End, Finish, Request, Result
 from frontend.images import ImageError, from_data_url
-from frontend.openai_api import EFFORTS as OPENAI_EFFORTS
-from frontend.openai_api import THINKING_OFF, check_json_output, settings_from, with_json_instruction
+from frontend.openai_api import check_json_output, with_json_instruction
 from frontend.output import Content, Piece, Reasoning, ToolCall, ToolCallStart
-from frontend.template import Conversation, Efforts, TextParts
+from frontend.template import Efforts, TextParts
 
-type JSONObject = dict[str, Any]
 type SSE = tuple[str, JSONObject]
 
 _TEXT_PARTS = ("input_text", "output_text", "text")
@@ -249,10 +257,7 @@ def _text_format(text: JSONObject) -> tuple[JSONObject, bool]:
 
 def _reasoning(body: JSONObject, efforts: Efforts) -> tuple[str | None, str | None]:
     reasoning = obj(body.get("reasoning") or {}, "reasoning")
-    effort = reasoning.get("effort")
-    accepted = OPENAI_EFFORTS + efforts.openai_extra
-    if effort is not None and (not isinstance(effort, str) or effort not in accepted):
-        raise BadRequest(f"reasoning.effort {effort!r} is not one of {list(accepted)}")
+    effort = requested_effort(reasoning.get("effort"), efforts, "reasoning.effort")
     summary = reasoning.get("summary")
     if summary is not None and (not isinstance(summary, str) or summary not in _SUMMARIES):
         raise BadRequest(f"reasoning.summary {summary!r} is not one of {list(_SUMMARIES)}")
@@ -295,12 +300,7 @@ def parse(body: JSONObject, defaults: protocol.Settings, efforts: Efforts) -> tu
     if check_json:
         messages = with_json_instruction(messages, fmt.get("schema") if fmt.get("type") == "json_schema" else None)
 
-    conversation = Conversation(
-        messages,
-        active_tools or None,
-        enable_thinking=False if effort in THINKING_OFF else None,
-        reasoning_effort=efforts.nearest(effort) if effort is not None and effort not in THINKING_OFF else None,
-    )
+    conversation = template_conversation(body, messages, active_tools, efforts, effort)
     max_tokens = number(body, "max_output_tokens", int)
     max_out = int(max_tokens) if max_tokens is not None else None
     user = body.get("user")
@@ -325,8 +325,8 @@ def parse(body: JSONObject, defaults: protocol.Settings, efforts: Efforts) -> tu
         "metadata": obj(metadata, "metadata") if metadata is not None else None,
     }
     schemas = tool_calls.schemas(active_tools)
-    request = Request(conversation, settings_from(body, defaults), max_out, (), schemas, tuple(images))
-    return request, boolean(body.get("stream")) is True, Meta(echo, check_json, summary is not None)
+    request = Request(conversation, settings(body, defaults), max_out, (), schemas, tuple(images))
+    return request, streaming(body), Meta(echo, check_json, summary is not None)
 
 
 def _id(prefix: str) -> str:

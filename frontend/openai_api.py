@@ -17,16 +17,22 @@ from typing import Any, cast
 
 import protocol
 from frontend import tool_calls, video
-from frontend.body import array, boolean, number, obj, settings
+from frontend.body import (
+    JSONObject,
+    array,
+    number,
+    obj,
+    requested_effort,
+    settings,
+    stop_strings,
+    streaming,
+    template_conversation,
+)
 from frontend.generate import BadRequest, End, Finish, Request, Result
 from frontend.images import ImageError, from_data_url
 from frontend.output import Content, Piece, Reasoning, ToolCall, ToolCallStart
 from frontend.template import Conversation, Efforts, TextParts
 
-type JSONObject = dict[str, Any]
-
-THINKING_OFF = ("none", "off")
-EFFORTS = (*THINKING_OFF, "minimal", "low", "medium", "high", "xhigh")
 JSON_INSTRUCTION = "Answer with a single JSON value only, with no other text."
 
 _FINISH = {
@@ -92,26 +98,6 @@ def _user_content(content: object, what: str, images: list[bytes], videos: list[
             case kind:
                 raise BadRequest(f"{what}: only text, image_url and video_url parts are supported, not {kind!r}")
     return items
-
-
-def settings_from(body: JSONObject, defaults: protocol.Settings) -> protocol.Settings:
-    values: dict[str, int | float] = {}
-    for key, name, kind in (
-        ("temperature", "temperature", float),
-        ("top_p", "top_p", float),
-        ("top_k", "top_k", int),
-        ("min_p", "min_p", float),
-        ("presence_penalty", "penalty_present", float),
-        ("frequency_penalty", "penalty_freq", float),
-        ("repetition_penalty", "penalty_repeat", float),
-        ("seed", "seed", int),
-    ):
-        value = number(body, key, kind)
-        if value is not None:
-            values[name] = value
-    if "seed" in values:
-        values["seed"] = int(values["seed"]) % 2**64
-    return settings(defaults, values)
 
 
 def _messages(raw: list[Any], images: list[bytes], videos: list[bytes]) -> list[JSONObject]:
@@ -180,49 +166,27 @@ def parse(body: JSONObject, defaults: protocol.Settings, efforts: Efforts) -> tu
     tools = [obj(t, "tools[]") for t in array(body.get("tools") or [], "tools")]
     if body.get("tool_choice") == "none":
         tools = []
-    kwargs = obj(body.get("chat_template_kwargs") or {}, "chat_template_kwargs")
-    effort = kwargs.get("reasoning_effort")
-    asked = body.get("reasoning_effort")
-    enable = None
-    if effort is not None:
-        if isinstance(effort, str) and effort in THINKING_OFF:
-            effort = None
-            enable = False
-    elif isinstance(asked, str):
-        accepted = EFFORTS + efforts.openai_extra
-        if asked not in accepted:
-            raise BadRequest(f"reasoning_effort {asked!r} is not one of {sorted(accepted)}")
-        if asked in THINKING_OFF:
-            enable = False
-        else:
-            effort = efforts.nearest(asked)
+    effort = requested_effort(body.get("reasoning_effort"), efforts)
     fmt = body.get("response_format")
     if isinstance(fmt, dict) and cast(JSONObject, fmt).get("type") in ("json_object", "json_schema"):
         json_schema = cast(JSONObject, fmt).get("json_schema")
         schema = cast(JSONObject, json_schema).get("schema") if isinstance(json_schema, dict) else None
         messages = with_json_instruction(messages, schema)
-    conversation = Conversation(
-        messages,
-        tools or None,
-        enable_thinking=boolean(kwargs.get("enable_thinking", enable)),
-        reasoning_effort=efforts.given(effort),
-        preserve_thinking=boolean(kwargs.get("preserve_thinking")),
-    )
-    stop = body.get("stop")
-    stops = (stop,) if isinstance(stop, str) else tuple(str(s) for s in array(stop or [], "stop"))
+    conversation = template_conversation(body, messages, tools, efforts, effort)
+    stops = stop_strings(body)
     max_tokens = number(body, "max_completion_tokens", int)
     if max_tokens is None:
         max_tokens = number(body, "max_tokens", int)
     request = Request(
         conversation,
-        settings_from(body, defaults),
+        settings(body, defaults),
         int(max_tokens) if max_tokens is not None else None,
         stops,
         tool_calls.schemas(tools),
         tuple(images),
         tuple(videos),
     )
-    return request, bool(body.get("stream"))
+    return request, streaming(body)
 
 
 def parse_completion(body: JSONObject, defaults: protocol.Settings) -> tuple[Request, bool, bool]:
@@ -239,9 +203,7 @@ def parse_completion(body: JSONObject, defaults: protocol.Settings) -> tuple[Req
             raise BadRequest(f"only {key}=1 is supported")
     if body.get("echo") or body.get("logprobs") is not None:
         raise BadRequest("echo and logprobs are not supported")
-    streaming = body.get("stream", False)
-    if not isinstance(streaming, bool):
-        raise BadRequest("stream must be a boolean")
+    stream = streaming(body)
     options = body.get("stream_options")
     usage = False if options is None else obj(options, "stream_options").get("include_usage", False)
     if not isinstance(usage, bool):
@@ -249,18 +211,15 @@ def parse_completion(body: JSONObject, defaults: protocol.Settings) -> tuple[Req
     limit = body.get("max_tokens")
     if limit is not None and type(limit) is not int:
         raise BadRequest("max_tokens must be an integer")
-    stop = body.get("stop")
-    stops = (stop,) if isinstance(stop, str) else tuple(array(stop, "stop")) if stop is not None else ()
-    if not all(isinstance(s, str) for s in stops):
-        raise BadRequest("stop must be a string or an array of strings")
+    stops = stop_strings(body)
     try:
         for text in (prefix, suffix, *stops):
             if text is not None:
                 text.encode("utf-8")
     except UnicodeEncodeError:
         raise BadRequest("prompt, suffix and stop must be valid UTF-8") from None
-    request = Request(Conversation([]), settings_from(body, defaults), limit, stops, raw_prompt=(prefix, suffix))
-    return request, streaming, usage
+    request = Request(Conversation([]), settings(body, defaults), limit, stops, raw_prompt=(prefix, suffix))
+    return request, stream, usage
 
 
 def with_json_instruction(messages: list[JSONObject], schema: object = None) -> list[JSONObject]:

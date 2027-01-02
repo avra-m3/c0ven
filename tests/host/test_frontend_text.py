@@ -9,7 +9,7 @@ import pytest
 from jinja2 import TemplateError
 from tokenizers import Tokenizer, models
 
-from frontend.openai_api import EFFORTS, THINKING_OFF
+from frontend.body import EFFORTS, THINKING_OFF
 from frontend.output import (
     DSML,
     DSML_FORMAT,

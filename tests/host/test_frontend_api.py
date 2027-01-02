@@ -1,4 +1,4 @@
-"""The two HTTP APIs, with a fake engine behind them."""
+"""The HTTP APIs, with a fake engine behind them."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ from frontend import app as app_module
 from frontend import generate as generate_module
 from frontend.app import KEEPALIVE, _kept_alive, create_app  # pyright: ignore[reportPrivateUsage]
 from frontend.model import Model
-from frontend.template import ChatTemplate, TextParts
+from frontend.template import ChatTemplate, Efforts, TextParts
 from frontend.tokenizer import encode
 from tests.helpers import BUDGET_TEMPLATE, LEVEL_TEMPLATE, TINY_TEMPLATE, FakeEngine, open_config
 
@@ -175,6 +175,29 @@ def test_api_keeps_text_parts_for_segment_encoding(model: Model, api: Any, body:
     assert isinstance(content, TextParts)
     assert content.parts == ("a", "b")
     assert content == "ab"
+
+
+@pytest.mark.parametrize("api", [openai_api, anthropic_api, responses_api])
+def test_template_options_and_model_efforts_are_shared(model: Model, api: Any):
+    efforts = Efforts(("low", "high", "max"), integers=True, openai_extra=("max",))
+    body: dict[str, Any] = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1, "reasoning_effort": "max"}
+    if api is responses_api:
+        body = {"input": "hi", "reasoning": {"effort": "max"}}
+    assert api.parse(body, model.defaults, efforts)[0].conversation.reasoning_effort == "max"
+    with pytest.raises(generate_module.BadRequest, match="effort"):
+        api.parse(body, model.defaults, Efforts(("low",), integers=False))
+    body["chat_template_kwargs"] = {"reasoning_effort": 31, "enable_thinking": True, "preserve_thinking": True}
+    conv = api.parse(body, model.defaults, efforts)[0].conversation
+    assert conv.reasoning_effort == 31
+    assert conv.enable_thinking is True
+    assert conv.preserve_thinking is True
+    body["chat_template_kwargs"] = {"reasoning_effort": "off"}
+    conv = api.parse(body, model.defaults, efforts)[0].conversation
+    assert conv.reasoning_effort is None
+    assert conv.enable_thinking is False
+    for key, value in (("chat_template_kwargs", False), ("stream", "false")):
+        with pytest.raises(generate_module.BadRequest, match=key):
+            api.parse({**body, key: value}, model.defaults, efforts)
 
 
 def test_openai_reasoning_and_content(client: TestClient, engine: FakeEngine):
