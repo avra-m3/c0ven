@@ -289,10 +289,10 @@ __kernel void p_attn_prep(__global float *Q, __global const float *K, __global c
                           __global const uint *ppos_all, uint pstride, __global half *qt, uint hp,
                           __global uchar *kh, __global uchar *vh, __global const uint *where, float fs, uint yl,
                           uint yh) {
-  __local float x[Q_ATT_D], y[Q_ATT_D], red[64];
+  __local float x[Q_ATT_D], red[64];
   __local uint4 blk[KV_HEAD_BYTES / 16];
   prepare_prompt_heads(Q, K, V, qn, kn, nq, nkv, kc, vc, pt, npp, runs, ppos_all, pstride, qt, hp, kh, vh, where,
-                       fs, yl, yh, x, y, red, blk);
+                       fs, yl, yh, x, red, blk);
 }
 
 __kernel void p_kv_flush(__global const uint4 *sk, __global const uint4 *sv, __global uchar *hk, __global uchar *hv,

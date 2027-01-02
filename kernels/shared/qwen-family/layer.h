@@ -313,8 +313,9 @@ __kernel void attn_prep(__global float *Q, __global const float *K, __global con
                         __global const uint *pt, uint npp, __global const StepPlan *plan,
                         __global const SlotRope *sr, __global uchar *kh, __global uchar *vh,
                         __global const uint *where, float fs, uint yl, uint yh) {
-  __local float x[Q_ATT_D], y[Q_ATT_D], red[64];
-  attn_prep_impl(Q, K, V, qn, kn, nq, nkv, kc, vc, pt, npp, plan, sr, kh, vh, where, fs, yl, yh, false, x, y, red);
+  __local float x[Q_ATT_D], red[64];
+  __local uint4 blk[KV_HEAD_BYTES / 16];
+  attn_prep_impl(Q, K, V, qn, kn, nq, nkv, kc, vc, pt, npp, plan, sr, kh, vh, where, fs, yl, yh, false, x, red, blk);
 }
 
 // Staged KV streaming variant of attn_prep: writes the step's Q8_0 K and V rows into compact pinned staging buffers kh, vh.
@@ -323,8 +324,9 @@ __kernel void attn_prep_staged(__global float *Q, __global const float *K, __glo
                                __global uchar *kc, __global uchar *vc, __global const uint *pt, uint npp,
                                __global const StepPlan *plan, __global const SlotRope *sr, __global uchar *kh,
                                __global uchar *vh, __global const uint *where, float fs, uint yl, uint yh) {
-  __local float x[Q_ATT_D], y[Q_ATT_D], red[64];
-  attn_prep_impl(Q, K, V, qn, kn, nq, nkv, kc, vc, pt, npp, plan, sr, kh, vh, where, fs, yl, yh, true, x, y, red);
+  __local float x[Q_ATT_D], red[64];
+  __local uint4 blk[KV_HEAD_BYTES / 16];
+  attn_prep_impl(Q, K, V, qn, kn, nq, nkv, kc, vc, pt, npp, plan, sr, kh, vh, where, fs, yl, yh, true, x, red, blk);
 }
 
 // The indexer's keys are split by position between the cards (docs/DESIGN.md, section 4): block b belongs to card

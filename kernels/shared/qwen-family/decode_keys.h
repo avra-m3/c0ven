@@ -11,7 +11,8 @@ static inline void attn_prep_impl(__global float *Q, __global const float *K, __
                                   __global uchar *kc, __global uchar *vc, __global const uint *pt, uint npp,
                                   __global const StepPlan *plan, __global const SlotRope *sr, __global uchar *kh,
                                   __global uchar *vh, __global const uint *where, float fs, uint yl, uint yh,
-                                  bool staged, __local float *x, __local float *y, __local float *red) {
+                                  bool staged, __local float *x, __local float *red,
+                                  __local uint4 *blk) {
   uint g = get_group_id(0), r = get_group_id(1), d = get_local_id(0);
   if (r >= plan->nrows) return;
   uint pos = plan->rows[r].pos;
@@ -34,19 +35,10 @@ static inline void attn_prep_impl(__global float *Q, __global const float *K, __
   const uint rs = kh ? where[page] : KV_NO_PAGE;
   ulong rcell = rs != KV_NO_PAGE ? (kv_cell(rs, pos) * nkv + c) * KV_HEAD_BYTES : 0;
   __global uchar *k1 = (kh ? kh : kc) + cell, *v1 = (vh ? vh : vc) + cell;
-  y[d] = rv;
+  const float value = V[((ulong)r * nkv + c) * Q_ATT_D + d];
+  q8_0_store_head(rv, d, red, blk, k1, rs != KV_NO_PAGE ? kc + rcell : 0);
   barrier(CLK_LOCAL_MEM_FENCE);
-  if (d < Q_ATT_D / 32) {
-    q8_0_store(y + 32 * d, k1 + d * Q8_BLOCK);
-    if (rs != KV_NO_PAGE) q8_0_store(y + 32 * d, kc + rcell + d * Q8_BLOCK);
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
-  y[d] = V[((ulong)r * nkv + c) * Q_ATT_D + d];
-  barrier(CLK_LOCAL_MEM_FENCE);
-  if (d < Q_ATT_D / 32) {
-    q8_0_store(y + 32 * d, v1 + d * Q8_BLOCK);
-    if (rs != KV_NO_PAGE) q8_0_store(y + 32 * d, vc + rcell + d * Q8_BLOCK);
-  }
+  q8_0_store_head(value, d, red, blk, v1, rs != KV_NO_PAGE ? vc + rcell : 0);
 }
 
 static inline void decode_index_key(__global float *iq, __global const float *qn, __global uchar *raw,
@@ -66,10 +58,8 @@ static inline void decode_index_key(__global float *iq, __global const float *qn
     return;
   }
   if (b % C != c) return;
-  x[d] = row[Q_IDX_H * Q_IDX_D + d];
-  barrier(CLK_LOCAL_MEM_FENCE);
   ulong lp = kv_cell(kv_page(pt, npp, plan->rows[r].slot, pos) / C, pos);
-  if (d < Q_IDX_D / 32) q8_0_store(x + 32 * d, raw + lp * IDX_KEY_BYTES + d * Q8_BLOCK);
+  q8_0_index(row[Q_IDX_H * Q_IDX_D + d], d, red, raw + lp * IDX_KEY_BYTES);
 }
 
 static inline void decode_index_pool(__global const uchar *raw, __global const uint *pt, uint npp,

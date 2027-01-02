@@ -17,7 +17,7 @@ static inline void prepare_prompt_heads(__global float *Q, __global const float 
                                         __global const PromptPlan *runs, __global const uint *ppos_all,
                                         uint pstride, __global half *qt, uint hp, __global uchar *kh,
                                         __global uchar *vh, __global const uint *where, float fs, uint yl, uint yh,
-                                        __local float x[Q_ATT_D], __local float y[Q_ATT_D], __local float red[64],
+                                        __local float x[Q_ATT_D], __local float red[64],
                                         __local uint4 blk[KV_HEAD_BYTES / 16]) {
   uint g = get_group_id(0), t = get_group_id(1), d = get_local_id(0);
   RUN_OF_ROW(t)
@@ -50,23 +50,10 @@ static inline void prepare_prompt_heads(__global float *Q, __global const float 
   ulong rcell = rs != KV_NO_PAGE ? (kv_cell(rs, pos) * nkv + c) * KV_HEAD_BYTES : 0;
   if (kh) cell = ((r0 + t) * nkv + c) * KV_HEAD_BYTES;
   __global uchar *k1 = (kh ? kh : kc) + cell, *v1 = (kh ? vh : vc) + cell;
-  y[d] = r;
+  const float value = V[((ulong)t * nkv + c) * Q_ATT_D + d];
+  q8_0_store_head(r, d, red, blk, k1, rs != KV_NO_PAGE ? kc + rcell : 0);
   barrier(CLK_LOCAL_MEM_FENCE);
-  if (kh) {
-    q8_0_store_head(y, blk, k1, d);
-    if (rs != KV_NO_PAGE && d < KV_HEAD_BYTES / 16) ((__global uint4 *)(kc + rcell))[d] = blk[d];
-  } else if (d < Q_ATT_D / 32) {
-    q8_0_store(y + 32 * d, k1 + d * Q8_BLOCK);
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
-  y[d] = V[((ulong)t * nkv + c) * Q_ATT_D + d];
-  barrier(CLK_LOCAL_MEM_FENCE);
-  if (kh) {
-    q8_0_store_head(y, blk, v1, d);
-    if (rs != KV_NO_PAGE && d < KV_HEAD_BYTES / 16) ((__global uint4 *)(vc + rcell))[d] = blk[d];
-  } else if (d < Q_ATT_D / 32) {
-    q8_0_store(y + 32 * d, v1 + d * Q8_BLOCK);
-  }
+  q8_0_store_head(value, d, red, blk, v1, rs != KV_NO_PAGE ? vc + rcell : 0);
 }
 
 // Flush 16 rows at once, with consecutive lanes writing consecutive 16-byte words to host pages.
@@ -105,10 +92,8 @@ static inline void prompt_index_key(__global float *iq, __global const float *qn
     return;
   }
   if (b % C != c) return;
-  x[d] = r[Q_IDX_H * Q_IDX_D + d];
-  barrier(CLK_LOCAL_MEM_FENCE);
   ulong lp = kv_cell(kv_page(pt, npp, pp->slot, pos) / C, pos);
-  if (d < Q_IDX_D / 32) q8_0_store(x + 32 * d, raw + lp * IDX_KEY_BYTES + d * Q8_BLOCK);
+  q8_0_index(r[Q_IDX_H * Q_IDX_D + d], d, red, raw + lp * IDX_KEY_BYTES);
 }
 
 static inline void prompt_index_pool(__global const uchar *raw, __global const uint *pt, uint npp,

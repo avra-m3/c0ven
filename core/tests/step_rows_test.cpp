@@ -49,6 +49,53 @@ std::vector<Group> host_groups(const std::vector<int32_t> &slots, uint32_t n) {
   return out;
 }
 
+void check_cache(ze::Runtime &rt, ze::Library &lib, ze::List &list, uint32_t card) {
+  struct Heads {
+    StepPlan plan;
+    SlotRope rope;
+    PromptPlan runs[PROMPT_MAX_RUNS];
+    uint32_t pos[4], where;
+    float k[Q_ATT_D], v[Q_ATT_D], norm[Q_ATT_D];
+    alignas(16) uint8_t kc[KV_HEAD_BYTES], vc[KV_HEAD_BYTES], kh[KV_HEAD_BYTES], vh[KV_HEAD_BYTES];
+  };
+  auto *p = static_cast<Heads *>(rt.alloc_host(sizeof(Heads)));
+  *p = {};
+  p->plan.nrows = p->runs[0].n = 1;
+  uint8_t expected[KV_HEAD_BYTES] = {};
+  // Leave one block zero. Vary the location of the maximum across the sub-groups of each other block.
+  for (uint32_t i = 0; i < Q_ATT_D; ++i) {
+    p->norm[i] = 1.0f;
+    p->k[i] = float(i % 7) - 3;
+    const uint32_t b = i / 32, j = i % 32;
+    if (!b) continue;
+    const auto v = j == b * 11 % 32 ? -127 : (int)j - 16;
+    p->v[i] = float(v * (1 << b));
+    expected[b * Q8_BLOCK + 1] = uint8_t((15 + b) << 2);
+    expected[b * Q8_BLOCK + 2 + j] = uint8_t(v);
+  }
+  for (bool exp : {false, true})
+    for (bool prompt : {false, true}) {
+      std::memset(p->vc, 0x55, KV_HEAD_BYTES);
+      std::memset(p->vh, 0xaa, KV_HEAD_BYTES);
+      std::memset(p->kc, 0x55, KV_HEAD_BYTES);
+      std::memset(p->kh, 0xaa, KV_HEAD_BYTES);
+      if (prompt)
+        list.launch(lib.get(card, exp ? "qwen4exp_prompt" : "qwen4_35b_prompt", "p_attn_prep"),
+                    {&p->k[0], &p->k[0], &p->v[0], &p->norm[0], &p->norm[0], 0u, 1u, &p->kc[0], &p->vc[0],
+                     nullptr, 1u, &p->runs[0], &p->pos[0], 4u, &p->k[0], 0u, &p->kh[0], &p->vh[0], &p->where,
+                     1.0f, 0u, 0u}, 1, 1, 1, Q_ATT_D);
+      else
+        list.launch(lib.get(card, exp ? "qwen4exp" : "qwen4_35b", "attn_prep_staged"),
+                    {&p->k[0], &p->k[0], &p->v[0], &p->norm[0], &p->norm[0], 0u, 1u, &p->kc[0], &p->vc[0],
+                     nullptr, 1u, &p->plan, &p->rope, &p->kh[0], &p->vh[0], &p->where, 1.0f, 0u, 0u}, 1, 1, 1, Q_ATT_D);
+      list.synchronize();
+      EXPECT(std::memcmp(p->kh, p->kc, KV_HEAD_BYTES) == 0, "resident keys differ from staging");
+      EXPECT(std::memcmp(p->vh, p->vc, KV_HEAD_BYTES) == 0, "resident values differ from staging");
+      EXPECT(std::memcmp(p->vh, expected, KV_HEAD_BYTES) == 0, "packed Q8 values or scales differ");
+    }
+  rt.free(p);
+}
+
 void check_stream(ze::Runtime &rt, ze::Library &lib, ze::List &list, uint32_t card) {
   struct Claim {
     StepPlan plan;
@@ -345,6 +392,7 @@ int main() {
   ze::List L(rt, card, ze::List::immediate);
   int failures = 0;
   check_stream(rt, lib, L, card);
+  check_cache(rt, lib, L, card);
   check_combine(rt, lib, L, card);
   check_matvec_bf16(rt, lib, L, card);
   if (lib.arch(card).prefer_simd16_bf16_mv) check_hpg_bf16(rt, lib, L, card);

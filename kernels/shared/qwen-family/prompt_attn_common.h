@@ -35,7 +35,8 @@ static inline void p_attn_rows_impl(
   uint n = ncells[r], i0 = s * Q_ATT_SPLIT;
   if (i0 >= n) return;
   uint m = min((uint)Q_ATT_SPLIT, n - i0);
-  for (uint h = 0; h < ATT_GQA; h++) q[h][d] = Q[((ulong)r * nq + c * ATT_GQA + h) * 2 * Q_ATT_D + d];
+  for (uint h = 0; h < ATT_GQA; h++)
+    q[h][(d & 15u) * 16u + (d >> 4)] = Q[((ulong)r * nq + c * ATT_GQA + h) * 2 * Q_ATT_D + d];
   __global const uint *cells = cells_all + (ulong)r * Q_IDX_CELLS + i0;
   if (d < m) {
     if (staged) {
@@ -57,9 +58,8 @@ static inline void p_attn_rows_impl(
     char16 v = vload16(0, (__global const char *)(blk + 2 + 16 * (lane % 2)));
     float kv[16] = {v.s0, v.s1, v.s2, v.s3, v.s4, v.s5, v.s6, v.s7, v.s8, v.s9, v.sa, v.sb, v.sc, v.sd, v.se, v.sf};
     for (uint h = 0; h < ATT_GQA; h++) {
-      __local const float *qh = &q[h][16 * lane];
       float part_ = 0.0f;
-      for (uint t = 0; t < 16; t++) part_ += qh[t] * kv[t];
+      __attribute__((opencl_unroll_hint)) for (uint t = 0; t < 16; t++) part_ += q[h][t * 16u + lane] * kv[t];
       float dot = sub_group_reduce_add(db * part_);
       if (lane == 0) p[h][i] = dot * Q_ATT_SCALE;
     }
