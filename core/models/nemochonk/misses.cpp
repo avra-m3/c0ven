@@ -140,8 +140,6 @@ void Misses::submit(std::span<const ResidentExpert> layer, std::span<const MissJ
     }
     group.push_back(job);
   }
-  p->stats.host_experts = p->host.size();
-  p->stats.disk_experts = p->disk.size();
   if (!p->disk.empty()) p->reads.prefetch(p->disk, p->planes());
   pending_ = std::move(p);
 }

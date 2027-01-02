@@ -20,7 +20,6 @@ struct MissStats {
     std::chrono::steady_clock::time_point begin, end;
   };
   uint64_t disk_bytes = 0;  // aligned read spans
-  uint64_t disk_experts = 0, host_experts = 0;  // distinct IDs
   double disk_seconds = 0, disk_wait_seconds = 0, cpu_seconds = 0;
   std::vector<Interval> disk, cpu;  // prefetch batches and CPU products; may overlap
 };

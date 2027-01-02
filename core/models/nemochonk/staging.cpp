@@ -60,7 +60,6 @@ Staging::Staging(StageBuffers &first, DiskBacking &reader, std::span<const Resid
 void Staging::prefetch(size_t index) {
   std::vector<std::vector<DiskSpan>> requests;
   for (auto *e : batches[index].experts) {
-    if (e->tier != Tier::disk) continue;
     requests.emplace_back(e->reads().begin(), e->reads().end());
   }
   reads = backing.prefetch(std::move(requests));
@@ -130,7 +129,6 @@ void Staging::run(ze::List &list, const ze::Card &card, ze::List *second, const 
         for (uint32_t c = 0; c < cards; ++c)
           ZE_CHECK(zeEventHostSynchronize(buffers[c]->events[2 * (i - 2) + 1], 60'000'000'000ull));
       const auto &experts = batches[i].experts;
-      size_t j = 0;
       auto copy = [&](auto append) {
         const auto start = Clock::now();
         try {
@@ -146,10 +144,9 @@ void Staging::run(ze::List &list, const ze::Card &card, ze::List *second, const 
       };
       if (experts.front()->tier == Tier::host) {
         copy([&] {
-          for (; j < experts.size() && experts[j]->tier == Tier::host; ++j) upload(i, j);
+          for (size_t j = 0; j < experts.size(); ++j) upload(i, j);
         });
-      }
-      if (j < experts.size()) {
+      } else {
         const bool pending = !reads.ready();
         const auto wait = Clock::now();
         auto batch = reads.get();
@@ -160,7 +157,7 @@ void Staging::run(ze::List &list, const ze::Card &card, ze::List *second, const 
         // Five leases remain live through copy completion. The other five can read ahead.
         if (i + 1 < t.stage_batches) prefetch(i + 1);
         copy([&] {
-          for (const auto &lease : batch.leases) upload(i, j++, &lease);
+          for (size_t j = 0; j < batch.leases.size(); ++j) upload(i, j, &batch.leases[j]);
         });
       }
       for (uint32_t c = 0; c < cards; ++c) {

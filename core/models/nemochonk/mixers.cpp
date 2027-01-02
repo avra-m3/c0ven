@@ -989,11 +989,9 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
             card.mqa.store_index(list, schedule_index, rows, plan->counts, pos + r, 0, input, kv, layer.index,
                                  index, multi, prompt ? &plan->prompt.n : nullptr);
           card.mqa.causal(list, pos + r, rows, selected, multi);
-        } else if (uses_index()) {
+        } else {
           card.mqa.select(list, schedule_index, rows, plan->counts, pos + r, 0, input, kv, layer.index,
                           selected, index, multi, prompt ? &plan->prompt.n : nullptr);
-        } else {
-          card.mqa.causal(list, pos + r, rows, selected);
         }
         if (raw) {
           // Merge reuses the score matrix. Read the compact columns with this tile's pitch first.

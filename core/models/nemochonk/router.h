@@ -21,10 +21,7 @@ struct Router {
     const uint32_t *ntok = nullptr;  // total rows for prompt gemm_bf16
   };
 
-  // Layer is the checkpoint mixer number preceding E. BF16 inputs to projections are
-  // padded to a multiple of eight rows. read and norm are [rows,E], down is [rows,latent].
-  void begin(ze::List &list, uint32_t layer, Batch batch, const uint16_t *pre_mixer, uint16_t *read,
-             uint16_t *norm, uint16_t *down, Selection selected) const;
+  // The checkpoint mixer preceding E. Projection inputs have storage for whole eight-row tiles.
   void gate(ze::List &list, uint32_t layer, Batch batch, const uint16_t *norm, Selection selected) const;
   // Kept separate so the disk reads can start as soon as gate IDs reach the host.
   void project_input(ze::List &list, uint32_t layer, Batch batch, const uint16_t *norm, uint16_t *down) const;

@@ -158,7 +158,6 @@ Residency::Residency(ze::Runtime &rt, const Weights &, const std::vector<LayerPl
       trunk[layer_prefix(i) + "attention." + name] = data;
   if (rt.ncards() == 2) trunk1 = trunk;
 }
-void Residency::Free::operator()(uint8_t *) const noexcept { std::abort(); }
 
 void exchanges(bool disabled, bool available) {
   setenv("ENGINE_NO_P2P", disabled ? "1" : "0", 1);

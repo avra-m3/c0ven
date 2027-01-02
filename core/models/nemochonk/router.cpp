@@ -18,14 +18,6 @@ void Router::gate(ze::List &list, uint32_t layer, Batch batch, const uint16_t *n
               {s.logits, bias, scale, s.ids, s.weights}, batch.rows, 1, 1, 16);
 }
 
-void Router::begin(ze::List &list, uint32_t layer, Batch batch, const uint16_t *pre_mixer, uint16_t *read,
-                   uint16_t *norm, uint16_t *down, Selection selected) const {
-  const auto p = layer_prefix(layer);
-  hc.read(list, batch.rows, pre_mixer, p + "shortcut_moe_reader", p + "shortcut_moe_pre_norm", read, norm);
-  gate(list, layer, batch, norm, selected);
-  project_input(list, layer, batch, norm, down);
-}
-
 void Router::project_input(ze::List &list, uint32_t layer, Batch batch, const uint16_t *norm, uint16_t *down) const {
   project(list, hc, batch, layer_prefix(layer) + "routed_expert_down_proj.weight", latent, E, norm, nullptr, down);
 }

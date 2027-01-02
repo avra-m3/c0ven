@@ -16,7 +16,7 @@ void measure_prefetch(MoeTimes &t, std::array<MissStats::Interval, 2> copies, Mi
 
 template <class Upload, class Sync>
 void copy_pair(Pool &pool, Upload upload, Sync sync) {
-  // Pool jobs cannot throw. Join both before the caller releases any GPU waits.
+  // A failed append can leave copies in flight. Join both before releasing any GPU waits.
   std::exception_ptr errors[2];
   pool.run(2, [&](uint64_t c) noexcept {
     try {
