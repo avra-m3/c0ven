@@ -438,6 +438,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     using Clock = std::chrono::steady_clock;
     using Ms = std::chrono::duration<double, std::milli>;
     std::optional<ze::ListProfile> profile;
+    moe_->time_products(bench || times.is_open());
     const bool detail = bench && slot == 0 && pos == trace_pos;
     if (bench || time_kernels) profile.emplace(detail || time_kernels ? trace_ticks : nullptr, max_launches);
     auto collect = [&] {
@@ -546,8 +547,6 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
             dflash_->capture(q, h.card, layer, rows, n, uint32_t(captured.size()));
       });
     }
-    // The chain and the local shortcut use separate inputs for routing and the shared FFN.
-    const bool separate_norms = chain || !pair;
     const bool fuse = !trace.is_open() && !parity;
     const bool prefetch = prompt && pair && !chain && !parity && moe_->can_prefetch();
     std::optional<Moe::Shortcut> shortcut;
@@ -583,11 +582,11 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
         in_moe([&] {
           if (pair)
             t = moe_->run_pair(layer, n, a.shortcut, b.shortcut, a.residual, b.residual, a.sum, b.sum, a.block, b.block,
-                               parity ? parity->force(n) : nullptr, prompt);
+                               parity ? parity->force(n) : nullptr, prompt, moe_norm_ready, moe_ffn_ready);
           else
             t = moe_->complete(std::move(shortcut.value()), a.residual, a.sum, a.block, moe_ffn_ready);
         });
-        moe_ffn_ready = false;
+        moe_norm_ready = moe_ffn_ready = false;
         if (parity) parity->routes(list, *moe_, n, peer_trace ? &*peer_trace : nullptr);
         account(i, t);
       } else {
@@ -628,7 +627,8 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
               const auto *forced = parity ? parity->force(n) : nullptr;
               shortcut.emplace(moe_->route(i, n, a.residual, forced, prompt, moe_norm_ready));
             });
-          if (!chain) moe_norm_ready = false;
+          if (!pair) moe_norm_ready = false;
+          if (prefetch_moe) moe_norm_ready = true;
           const auto before_mix = bench ? Clock::now() : Clock::time_point{};
           if (parity && tag == '*') parity->capture(*mixers_, pos, n, batch);
           if (pair) {
@@ -646,14 +646,14 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       if (fuse && i + 1 < end_ && !routed_next) {
         const char next_tag = pattern[i + 1];
         const auto next_base = "layers." + std::to_string(i + 1) + (next_tag == '-' ? ".ffn" : ".attention");
-        const bool fuse_moe = (separate_norms || prefetch) && i + 2 < end_ && pattern[i + 2] == 'E';
+        const bool fuse_moe = i + 2 < end_ && pattern[i + 2] == 'E';
         const auto moe_prefix = fuse_moe ? layer_prefix(i + 1) : std::string{};
         record([&](ze::List &q, Lane &d, const Connections &h) {
           if (fuse_moe) {
             h.write_read(q, n, d.residual, base + "_connection.writer", d.block,
                          next_base + "_connection.reader", next_base + "_norm", d.norm,
                          moe_prefix + "shortcut_moe_reader", moe_prefix + "shortcut_moe_pre_norm",
-                         separate_norms ? moe_->shortcut_norm_buf(h.card) : moe_->norm_buf(h.card));
+                         moe_->shortcut_norm_buf(h.card));
           } else {
             h.write_read(q, n, d.residual, base + "_connection.writer", d.block,
                          next_base + "_connection.reader", next_base + "_norm", d.norm);
@@ -661,7 +661,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
         });
         norm_ready = true;
         moe_norm_ready = fuse_moe;
-      } else if (fuse && routed_next && separate_norms) {
+      } else if (fuse && routed_next) {
         const auto moe_prefix = layer_prefix(i);
         record([&](ze::List &q, Lane &d, const Connections &h) {
           h.write_read(q, n, d.residual, base + "_connection.writer", d.block,
