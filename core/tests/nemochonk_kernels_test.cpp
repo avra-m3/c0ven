@@ -2,9 +2,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <iterator>
 #include <numeric>
 #include <random>
+#include <string>
 #include <vector>
 
 #include "models/shared/kernel_layout.h"
@@ -391,6 +393,40 @@ static float a8_scale(const uint8_t *row, uint32_t n, uint32_t i) {
   return scale;
 }
 
+// One nonzero W1 weight selects a dot where tanh contraction changes the A8 scale but not the codes.
+static void check_full_w1(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
+  constexpr uint32_t n = MOE_WG_ROWS, k = 32, stride = k + k / 8, hidden = n + n / 8, ranks = 4;
+  constexpr float dot = 0x1.2d44a6p+1f;
+  const float capped = float(16 * std::tanh(double(dot) / 16));
+  const float scale = capped * capped / 127;
+  auto *w = host<uint8_t>(rt, n * k / 2 + n), *x = host<uint8_t>(rt, stride);
+  w[0] = 2;  // E2M1 +1, E8M0 scale 1.
+  std::fill_n(w + n * k / 2, n, 127);
+  x[0] = 1;
+  x[1] = 127;
+  std::memcpy(x + k, &dot, sizeof(dot));
+  auto *group = host<MoeGroup>(rt, 1);
+  auto *count = host<uint32_t>(rt, 1);
+  *count = 1;
+  auto *h = host<uint8_t>(rt, ranks * hidden);
+  std::vector<uint8_t> want(ranks * hidden, 0xff);
+  const void *none = nullptr;
+  for (uint32_t g = 1; g <= ranks; ++g) {
+    *group = {0, g, {0, 1, 2, 3}};
+    std::fill_n(h, ranks * hidden, 0xff);
+    list.launch(lib.get(0, "moe_mxfp4_w1_g" + std::to_string(g), "moe_w1_act_a8"),
+                {w, uint64_t(0), group, count, n, k / 32, uint64_t(0), x, k, stride, ranks, h, none},
+                1, 1, 1, 16 * MOE_WG_ROWS / MOE_DOWN_ROWS(QT_MXFP4, g));
+    list.synchronize();
+    auto *row = want.data() + (g - 1) * hidden;
+    std::fill_n(row, hidden, 0);
+    row[0] = 127;
+    std::memcpy(row + n, &scale, sizeof(scale));
+    check_bytes("full W1", h, want);
+  }
+  for (void *p : {(void *)w, (void *)x, (void *)group, (void *)count, (void *)h}) rt.free(p);
+}
+
 // Four blocks: one BF16 step below, at and above a power-of-two scale boundary, then all zeros.
 static void scale_boundaries(ggml_bf16_t *w, ggml_bf16_t *x) {
   constexpr float midpoints[] = {.25f, .75f, 1.25f, 1.75f, 2.5f, 3.5f, 5.f};
@@ -568,4 +604,5 @@ int main() {
   check_gdp_padding(rt, lib, list);
   check_mxfp4(rt, lib, list, false);
   check_mxfp4(rt, lib, list, true);
+  check_full_w1(rt, lib, list);
 }
