@@ -267,8 +267,8 @@ struct NanoPromptLayout {
 };
 
 inline NanoPromptLayout select_nano_prompt(const ze::ArchProfile &arch, uint32_t heads, uint32_t rows) {
-  const uint32_t tiles = rows * (heads / 8);
-  return {arch.is_hpg() ? tiles : (tiles + 7) / 8, 16 * arch.xmx_sg};
+  const uint32_t groups = arch.is_hpg() ? rows * (heads / 4) : (rows * (heads / 8) + 7) / 8;
+  return {groups, 16 * arch.xmx_sg};
 }
 
 struct VisionAttnLayout {

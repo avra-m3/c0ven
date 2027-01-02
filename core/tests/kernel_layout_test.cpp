@@ -239,7 +239,9 @@ int main() {
     EXPECT(pa.local_x == 256 && pa.rows_per_wg == 8, "prompt attention geometry");
     const auto hp = kl::select_nano_prompt(acm_g12, 16, 9);
     const auto xe = kl::select_nano_prompt(b60, 16, 9);
-    EXPECT(hp.groups == 18 && hp.local_x == 128 && xe.groups == 3 && xe.local_x == 256, "Nano prompt geometry");
+    EXPECT(hp.groups == 36 && hp.local_x == 128 && xe.groups == 3 && xe.local_x == 256, "Nano prompt geometry");
+    EXPECT(kl::select_nano_prompt(acm_g10, 8, 9).groups == 18 && kl::select_nano_prompt(b60, 8, 9).groups == 2,
+           "two-card Nano prompt geometry");
     const auto va = kl::select_vision_attn(acm_g12);
     EXPECT(va.local_x == 16 && va.rows_per_wg == 16, "vision attention geometry");
 

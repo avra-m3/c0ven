@@ -26,7 +26,7 @@ static T *host(ze::Runtime &rt, size_t count) {
 
 static void check_attention(ze::Runtime &rt, ze::Library &lib, ze::List &list, uint32_t heads) {
   constexpr uint32_t width = 256, budget = 2048, pages = budget / KV_PAGE_CELLS;
-  constexpr uint32_t lengths[] = {1, 63, 64, 65, 67, 129, 2048};
+  constexpr uint32_t lengths[] = {1, 63, 64, 65, 67, 129, 2047, 2048};
   constexpr uint32_t rows = std::size(lengths);
   const uint32_t size = rows * heads * width;
   auto *step = host<StepPlan>(rt, 1);
@@ -42,7 +42,7 @@ static void check_attention(ze::Runtime &rt, ze::Library &lib, ze::List &list, u
   for (uint32_t p = 0; p < pages; ++p) pt[p] = pages - 1 - p;
   for (uint32_t i = 0; i < budget; ++i) {
     const auto cell = kv_cell(pt[i / KV_PAGE_CELLS], i);
-    k[cell * width] = ggml_fp32_to_bf16(i == 64 ? 1.f : 0.f);
+    k[cell * width] = k[cell * width + width - 1] = ggml_fp32_to_bf16(i == 64 ? 1.f : 0.f);
     for (uint32_t d = 0; d < width; ++d)
       v[cell * width + d] = ggml_fp32_to_bf16((i < 64 ? 1.f : -1.f) * (d % 3 ? -1.f : 1.f));
   }
@@ -50,24 +50,34 @@ static void check_attention(ze::Runtime &rt, ze::Library &lib, ze::List &list, u
     counts[r] = lengths[r];
     step->rows[r].pos = counts[r] - 1;
     for (uint32_t i = 0; i < counts[r]; ++i) cells[r * budget + i] = i;
-    for (uint32_t h = 0; h < heads; ++h)
-      q[(r * heads + h) * width] = ggml_fp32_to_bf16(h % 2 ? 32.f : 0.f);
+    // The first and last channels cancel except on a different head in each four-head tile.
+    for (uint32_t h = 0; h < heads; ++h) {
+      const uint32_t at = (r * heads + h) * width;
+      q[at] = ggml_fp32_to_bf16(16.f);
+      q[at + width - 1] = ggml_fp32_to_bf16(h % 4 == h / 4 ? 16.f : -16.f);
+    }
   }
   auto kernel = [&](const char *name) { return lib.get(0, "attention_bf16", name); };
   list.launch(kernel("attn_transpose"), {q, qt}, heads, rows, 1, width);
   const auto grid = kernel_layout::select_nano_prompt(lib.arch(0), heads, rows);
-  list.launch(kernel("p_attn_xmx"), {qt, pt, k, v, heads, heads, 1u, cells, counts, prompt, prefill, pages, budget, nullptr, nullptr, budget},
+  const auto attn = kernel("p_attn_xmx");
+  if (lib.arch(0).is_hpg()) {
+    ze_kernel_properties_t props = {ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES};
+    ZE_CHECK(zeKernelGetProperties(attn, &props));
+    EXPECT(props.localMemSize <= 32768 && props.spillMemSize == 0, "Xe-HPG prompt: SLM %u, spills %u",
+           props.localMemSize, props.spillMemSize);
+  }
+  list.launch(attn, {qt, pt, k, v, heads, heads, 1u, cells, counts, prompt, prefill, pages, budget, nullptr, nullptr, budget},
               1, grid.groups, 1, grid.local_x);
   list.launch(kernel(heads == 8 ? "attn_split8" : "attn_split"),
               {q, k, v, pt, pages, heads, 1u, cells, counts, step, part, nullptr, nullptr, budget}, 1, rows, budget / 64, width);
   list.launch(kernel(heads == 8 ? "attn_merge8" : "attn_merge"), {heads, counts, step, part, decode},
               heads, rows, 1, width);
   list.synchronize();
-  // Even heads have uniform scores. Odd heads put their maximum in the second 64-cell block.
   auto bf = [](float x) { return ggml_bf16_to_fp32(ggml_fp32_to_bf16(x)); };
   for (uint32_t r = 0; r < rows; ++r)
     for (uint32_t h = 0; h < heads; ++h) {
-      const double peak = h % 2 ? std::exp(2.) : 1.;
+      const double peak = h % 4 == h / 4 ? std::exp(2.) : 1.;
       const double sum = lengths[r] + (lengths[r] > 64 ? peak - 1. : 0.);
       double result = 0.;
       for (uint32_t i = 0; i < lengths[r]; ++i)

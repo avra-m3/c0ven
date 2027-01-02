@@ -4,7 +4,7 @@ engine_add_kernel_module(router_bf16 SOURCE kernels/models/nemochonk/router_bf16
 engine_add_kernel_module(index_bf16 SOURCE kernels/models/nemochonk/index_bf16.cl OPTIONS ${nano_include})
 engine_add_kernel_module(attention_bf16 SOURCE_XE2 kernels/models/nemochonk/attention_bf16.cl
                          SOURCE_XE_HPG kernels/models/nemochonk/xe_hpg/attention_bf16.cl
-                         OPTIONS ${nano_large})
+                         OPTIONS ${nano_include} OPTIONS_XE2 -cl-intel-256-GRF-per-thread)
 engine_add_kernel_module(gdn_bf16 SOURCE kernels/models/nemochonk/gdn_bf16.cl OPTIONS ${nano_large} ${test_kernels})
 engine_add_kernel_module(gdp_chunk SOURCE_XE2 kernels/models/nemochonk/gdp_chunk.cl
                          SOURCE_XE_HPG kernels/models/nemochonk/xe_hpg/gdp_chunk.cl
