@@ -50,7 +50,7 @@ void MQA::select(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
   project(list, *this, prefix + "weights_proj.weight", rows, counts, ntok, 4, E, input, s.weights);
   const uint32_t pages = (length + KV_PAGE_CELLS - 1) / KV_PAGE_CELLS;
   const uint32_t span = ((pages + cards - 1) / cards) * KV_PAGE_CELLS;
-  if (!step && rows >= 2 && (uintptr_t(s.query) & 63u) == 0) {
+  if (!step && rows >= 2 && !lib.arch(card).is_hpg() && (uintptr_t(s.query) & 63u) == 0) {
     list.launch(kernel("index_scores_xmx"),
                 {s.query, index_cache, s.weights, cache.pages, cache.npp, slot, rows, length, s.scores, cards, card,
                  cache.host_index, cache.resident},
@@ -66,7 +66,7 @@ void MQA::select(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
     if (!s.candidates) throw std::invalid_argument("missing index candidates");
     list.launch(kernel("index_candidates"), {s.scores, length, pos, budget, card, s.candidates, step}, rows, 1, 1, 1024);
   } else {
-    list.launch(kernel("index_select"), {s.scores, length, pos, budget, selected.cells, selected.count, s.best},
+    list.launch(kernel("index_select"), {s.scores, length, pos, budget, selected.cells, selected.count, s.best, step},
                 rows, 1, 1, 1024);
   }
 }

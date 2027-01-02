@@ -86,7 +86,7 @@ class Moe {
 
   // Synchronous. Inputs and outputs are device BF16. forced, if supplied, holds host
   // [rows,10] pairs. Otherwise use the shortcut gate. selected stays valid until the next run.
-  // Set prompt for prompt rows. Multiple rows always use prompt tiles, even during decode.
+  // Set prompt for prompt rows. A single rank takes up to kRows decode rows together.
   MoeTimes run(uint32_t layer, uint32_t rows, const uint16_t *pre, const uint16_t *post,
                uint16_t *routed, uint16_t *output, const Routes *forced, bool prompt = false);
   // Both cards supply the same residuals and receive the same routed and combined outputs.

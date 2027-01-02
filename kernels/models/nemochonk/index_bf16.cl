@@ -164,9 +164,10 @@ REQD_SG __kernel void index_join(__global const uint *a, __global const uint *b,
 }
 
 REQD_SG __kernel void index_select(__global const float *scores, uint length, uint pos, uint budget,
-                                   __global uint *cells, __global uint *count, __global float *best) {
+                                   __global uint *cells, __global uint *count, __global float *best,
+                                   __global const StepPlan *step) {
   __local uint hist[TOPK_HIST], scan[TOPK_WG];
-  uint r = get_group_id(0), n = pos + r + 1;
+  uint r = get_group_id(0), n = (step ? step->rows[r].pos : pos + r) + 1;
   cells += (ulong)r * budget;
   if (n <= budget) {
     causal_cells(n, get_local_id(0), get_local_size(0), cells, count + r);

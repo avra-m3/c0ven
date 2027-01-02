@@ -315,6 +315,7 @@ class Model {
     uint32_t n;
     int32_t p1, p2, p3 = kNoToken;
     uint32_t draft_rows = 0;  // suffix to project into the drafter's ring during this pass
+    bool writer = false;  // one decode row beside a prompt, not the last row of a prompt
   };
   // Runs of 1 to PROMPT_MAX_RUNS sequences, each of them once, in one pass, at most prompt_chunk() rows. Returns each
   // run's last token's largest logits. next: with one run, the tokens of the chunk expected to follow (next_n of them),

@@ -61,7 +61,7 @@ struct MQA {
              const void *remote, float *scores, const StepPlan *step = nullptr) const;
 
   void causal(ze::List &list, uint32_t pos, uint32_t rows, Selection selected, const StepPlan *step = nullptr) const;
-  // One prompt run or a decode step with one row per slot.
+  // One prompt run or a decode step with one row or verification run per slot.
   // counts gives valid rows per XMX tile. Pad input and context to the next eight rows.
   // On two cards, use half the query heads, pass null output and reduce scratch.out.
   void record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *counts, const PromptPlan *prompt,

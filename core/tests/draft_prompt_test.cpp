@@ -98,6 +98,7 @@ struct PromptModel : test::FakeModel {
     if (enabled) provider = std::make_unique<PromptProvider>(o, captured);
   }
   uint32_t commit_count = 0;
+  std::vector<uint32_t> writers;
   bool ambiguous = false;
   std::vector<Row> captured;
   std::unique_ptr<PromptProvider> provider;
@@ -110,6 +111,7 @@ struct PromptModel : test::FakeModel {
     std::vector<std::vector<Candidate>> out;
     for (uint32_t i = 0; i < n; i++) {
       const auto &r = runs[i];
+      if (r.writer) writers.push_back(r.slot);
       if (provider)
         for (uint32_t j = 0; j < r.n; j++) captured.emplace_back(r.slot, r.pos0 + j, r.tokens[j]);
       out.push_back({{prediction(r.tokens[r.n - 1]), 1}});
@@ -199,6 +201,7 @@ void lifecycle(bool on) {
   EXPECT((wait_plan(e) == std::vector<Token>{{1, 1, 14}}), "window sample");
   submit(e, 0, 0, 1, false);
   EXPECT((wait_plan(e) == std::vector<Token>{{0, 28, 13}, {1, 2, 15}}), "chunk and writer samples");
+  EXPECT(model->writers == std::vector<uint32_t>{1}, "writer lost or prompt mistaken for a writer");
   if (d) {
     EXPECT(d->passes.size() == 3, "extra prompt work");
     const auto &p = d->passes[1], &w = d->passes[2];

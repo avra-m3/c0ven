@@ -730,10 +730,8 @@ struct engine_ctx {
     return true;
   }
 
-  // Writing slots whose next token joins the chunk as a run of one row, while the chunk has runs to spare: they get a
-  // token from the chunk instead of waiting it out, and the chunk has staged every expert their rows route to, so the
-  // CPU computes none. A short run attends from the 8-bit cache as the decode step does (prompt_attn.cl, p_attn_rows).
-  // None joins a chunk that already has prompt_chunk rows. Under mu.
+  // A writer gets its next token without waiting out the chunk. Keep its identity:
+  // a one-row prompt can use different expert products. Under mu.
   void add_writers(std::vector<Piece> &pieces) {
     uint32_t rows = 0;
     for (const Piece &pi : pieces) rows += pi.n;
@@ -804,8 +802,7 @@ struct engine_ctx {
     }
   }
 
-  // Pieces of different slots through the prompt path as one chunk: the experts are staged once for all their rows
-  // (Model::prompt_runs). Writing slots join it while it has runs to spare (add_writers). Runs on the engine thread.
+  // Runs on the engine thread. The order of the pieces also indexes the drafter's captured rows.
   void prompt_chunk(uint32_t plan, std::vector<Piece> &pieces) {
     {
       std::lock_guard<std::mutex> lk(mu);
@@ -814,7 +811,7 @@ struct engine_ctx {
     std::vector<engine::Model::PromptRun> runs;
     uint32_t n = 0, wrote = 0;
     for (const Piece &pi : pieces) {
-      runs.push_back({pi.slot, pi.pos0, pi.toks.data(), pi.n, pi.p1, pi.p2, pi.p3, pi.draft_rows});
+      runs.push_back({pi.slot, pi.pos0, pi.toks.data(), pi.n, pi.p1, pi.p2, pi.p3, pi.draft_rows, pi.writer});
       n += pi.n;
       wrote += pi.writer;
     }
