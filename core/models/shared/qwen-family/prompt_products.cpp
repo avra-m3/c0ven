@@ -128,7 +128,7 @@ void Runtime::load_prompt(Card &card, const Vision &contract) {
   }
   P.ncells = u32(T);
   P.cand = u32(T * shape_.idx_cand());
-  if (card.C == 1 || card.p2p) P.cand_peer = u32(T * shape_.idx_cand());
+  if (card.C > 1 && card.p2p) P.cand_peer = u32(T * shape_.idx_cand());
   P.merged = f32(T * 2 * shape_.idx_capacity());
   P.apart = f32((uint64_t)PROMPT_MAX_RUNS * PROMPT_SHORT_RUN * card.nq * shape_.att_splits() * (shape_.att_key + 2));
   P.hp = card.nkv * layout.att_slots;
@@ -158,7 +158,7 @@ void Runtime::load_prompt(Card &card, const Vision &contract) {
   // The shared expert runs after attention or DeltaNet releases region B.
   P.s = reuse ? P.m : f32(T * shape_.embd);
   P.part = u16(T * shape_.embd);
-  if (card.C == 1 || card.p2p) {
+  if (card.C > 1 && card.p2p) {
     P.recv[0] = u16(T * shape_.embd);
     P.recv[1] = u16(T * shape_.embd);
   }

@@ -166,7 +166,7 @@ struct Runtime::Card {
   uint64_t ple_stride = 0;
   uint8_t *grids = nullptr;
   // Scratch.
-  float *R, *n, *lr, *a, *inj[2], *x, *m, *z, *ab, *gb, *u, *o, *Q, *Kt, *Vt, *idxq, *scores, *bscores, *att;
+  float *R, *n, *lr, *a, *inj[2], *x, *m, *z, *ab, *o, *Q, *Kt, *Vt, *idxq, *scores, *bscores, *att;
   uint16_t *xb16 = nullptr;  // STEP_MAX_ROWS rows of Shape::hc_dim() bf16 activations, for mv_xmx_bf16
   uint16_t *lrb16 = nullptr;  // STEP_MAX_ROWS rows of Shape::hc_lr bf16, for hc_up_mix_xmx
   uint16_t *xbf16 = nullptr;  // STEP_MAX_ROWS rows of x as bf16 (hc_up_mix_xmx writes them), for the BF16 products

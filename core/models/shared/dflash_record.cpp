@@ -6,6 +6,45 @@
 
 namespace engine::shared {
 
+DflashHostBuffers::DflashHostBuffers(ze::Runtime &rt, const DflashShape &shape, uint32_t width, uint32_t top,
+                                     Input input, bool peer)
+    : cards(width), k(top), context_event(cards > 1 ? 2 * shape.layers : 0), embed_event(context_event + 1),
+      events(rt, (embed_event + (cards > 1 && input == Input::sharded)) * cards) {
+  shape.validate_cards(cards);
+  ctx = static_cast<DraftPlan *>(rt.alloc_host(sizeof(DraftPlan)));
+  block = static_cast<DraftPlan *>(rt.alloc_host(sizeof(DraftPlan)));
+  *ctx = {};
+  *block = {};
+  const size_t rows = cards * STEP_MAX_ROWS, batch = size_t(STEP_MAX_ROWS) * shape.embd;
+  indices = static_cast<uint32_t *>(rt.alloc_host(rows * k * sizeof(uint32_t)));
+  counts = static_cast<uint32_t *>(rt.alloc_host(rows * sizeof(uint32_t)));
+  values = static_cast<float *>(rt.alloc_host(rows * k * sizeof(float)));
+  if (input == Input::host || cards > 1) embed = static_cast<float *>(rt.alloc_host(batch * sizeof(float)));
+  if (cards > 1 && !peer)
+    staged = static_cast<float *>(rt.alloc_host(2 * shape.layers * cards * batch * sizeof(float)));
+}
+
+void DflashHostBuffers::prepare(bool empty) {
+  for (uint32_t i = 0; i < events.size(); ++i) ZE_CHECK(zeEventHostReset(events[i]));
+  if (empty)
+    for (uint32_t c = 0; c < cards; ++c) ZE_CHECK(zeEventHostSignal(ready(c)));
+}
+
+// Submitted lists form a suffix. Only missing block senders need host signals;
+// each context fence is local to a card that submitted its context first.
+void DflashHostBuffers::cancel(std::span<ze::List *> contexts, std::span<ze::List *> blocks) noexcept {
+  if (ze::queue_stuck()) return;
+  try {
+    if (!blocks.empty())
+      for (uint32_t i = 0; i < events.size(); ++i)
+        if (i / cards != context_event && i % cards < cards - blocks.size()) ZE_CHECK(zeEventHostSignal(events[i]));
+    for (auto *q : blocks) q->synchronize();
+    for (auto *q : contexts) q->synchronize();
+  } catch (...) {
+    ze::mark_stuck();
+  }
+}
+
 void DflashRecorder::record(ze::List &L, DflashCardBuffers &D, uint32_t W, bool block,
                             ze::EventPool &events, float *staged, float *local, float *remote) const {
   const uint32_t c = card, C = cards, E = shape.embd;

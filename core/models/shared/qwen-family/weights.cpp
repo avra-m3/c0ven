@@ -366,8 +366,6 @@ void Runtime::load_card(Card &card, Transition *tx) {
   card.m = fbuf(card.nch);
   card.z = fbuf(card.nvh * shape_.gdn_d);
   card.ab = fbuf(2 * card.nvh);
-  card.gb = fbuf(2 * card.nvh);
-  card.u = fbuf(card.nch);
   card.o = fbuf(std::max(card.nvh * shape_.gdn_d, card.nq * shape_.att_key));
   card.Q = fbuf(card.nq * 2 * shape_.att_key);
   card.Kt = fbuf(card.nkv * shape_.att_key);

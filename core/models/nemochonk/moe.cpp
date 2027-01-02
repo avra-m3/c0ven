@@ -948,6 +948,7 @@ double Moe::service(Pair &chain) {
       service_layer(i);
     }
   } catch (...) {
+    if (ze::queue_stuck()) throw;
     // A read or routing error must not strand either queue waiting for an answer.
     for (; i < layers; ++i) {
       auto &p = m.packets[i];

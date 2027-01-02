@@ -354,6 +354,25 @@ void Vision::encode(const Image &im, float *out, ze::Library &lib, Pool &pool) {
     if (index >= 2) V.copy->wait({ev(1, index - 2, c)});
     V.copy->copy(V.slot[index % 2], src, weights_.bytes(index), ev(0, index, c));
   };
+  auto drain = [&] {
+    for (uint32_t c = 0; c < C; c++) {
+      cards_[c]->list->synchronize();
+      cards_[c]->copy->synchronize();
+    }
+  };
+  // All producers precede their waits, so even a partial set of appends can drain.
+  struct Pending {
+    decltype(drain) &finish;
+    bool done = false;
+    ~Pending() {
+      if (done || ze::queue_stuck()) return;
+      try {
+        finish();
+      } catch (...) {
+        ze::mark_stuck();
+      }
+    }
+  } pending{drain};
   for (uint32_t c = 0; c < C; c++) {
     VisionCard &V = *cards_[c];
     stage(c, 0);
@@ -440,10 +459,8 @@ void Vision::encode(const Image &im, float *out, ze::Library &lib, Pool &pool) {
     L.launch(vk(c, "v_bias"), {V.y, V.b2, s.out, T, V.y}, (s.out + 63) / 64, T, 1, 64);
     L.copy(out + (size_t)w0[c] * s.out, V.y, (size_t)T * s.out * 4);
   }
-  for (uint32_t c = 0; c < C; c++) {
-    cards_[c]->list->synchronize();
-    cards_[c]->copy->synchronize();
-  }
+  drain();
+  pending.done = true;
 }
 
 void Vision::set_images(uint32_t slot, std::span<const Image> images, uint32_t context,

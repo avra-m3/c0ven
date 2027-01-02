@@ -95,7 +95,7 @@ void Runtime::record_mtp_list(Card &card, uint32_t W, uint32_t Wr, bool chain, M
     L.launch(q4("attn_merge"), {card.Q, split.nq, card.ncells, pr, card.att, card.o, no_a8}, split.nq, Wr, 1,
              s.head_dim);
     const shared::DecodeGroup group{c, C};
-    const auto p1 = group.staged(card.yo, mex1_, 0, (size_t)STEP_MAX_ROWS * E, (*mevents_)[c]);
+    const auto p1 = group.staged(card.yo, mex1_, 0, (size_t)STEP_MAX_ROWS * E, C > 1 ? (*mevents_)[c] : nullptr);
     to_bf16(card.o, split.nq * s.head_dim, nrest, card.xb16, Wr);
     bf16mv(W, M.o, E, split.nq * s.head_dim, card.xb16, nrest, p1.output, p1.signal());
     exchange(0, p1.rows, card.inj[0] + s.hc_lr);
@@ -126,7 +126,7 @@ void Runtime::record_mtp_list(Card &card, uint32_t W, uint32_t Wr, bool chain, M
     L.launch(q4("swiglu_rows"), {card.shg, card.shu, split.ff, pr, card.shh}, (split.ff + 63) / 64, Wr, 1, 64);
     to_bf16(card.shh, split.ff, nrest, card.xb16, Wr);
     bf16mv(W, M.sh_down, E, split.ff, card.xb16, nrest, card.s);
-    const auto p2 = group.staged(card.yo, mex2_, 0, (size_t)STEP_MAX_ROWS * E, (*mevents_)[C + c]);
+    const auto p2 = group.staged(card.yo, mex2_, 0, (size_t)STEP_MAX_ROWS * E, C > 1 ? (*mevents_)[C + c] : nullptr);
     const float *nocpu = nullptr;
     L.launch(q4("moe_combine"), {card.y, card.w, card.slots, card.s, card.rl, nocpu, nmiss, pr, p2.output, s.experts},
              E / 64, Wr, 1, 64, 1, 1, p2.signal());
@@ -177,14 +177,35 @@ std::vector<std::vector<Candidate>> Runtime::run_mtp(const StepIn *rows, uint32_
     mrest_->nrows = nkeep;
   }
   const uint32_t lg = ngroups() - 1, C = last_width();
-  for (uint32_t i = 0; i < mevents_->size(); i++) ZE_CHECK(zeEventHostReset((*mevents_)[i]));
-  std::vector<ze::List *> lists;
+  if (mevents_ && Wr)
+    for (uint32_t i = 0; i < mevents_->size(); i++) ZE_CHECK(zeEventHostReset((*mevents_)[i]));
+  std::array<ze::List *, kMaxCards> lists{};
   for (uint32_t c = 0; c < C; c++) {
     Card &card = group_card(lg, c);
-    lists.push_back(chain ? card.mtp->chains.at(W).get() : card.mtp->lists.at(W * 16 + Wr).get());
+    lists[c] = chain ? card.mtp->chains.at(W).get() : card.mtp->lists.at(W * 16 + Wr).get();
   }
-  for (uint32_t c = C; c-- > 0;) lists[c]->execute();
-  for (uint32_t c = 0; c < C; c++) lists[c]->synchronize();
+  uint32_t first = C;
+  try {
+    while (first) {
+      lists[first - 1]->execute();
+      --first;
+    }
+    for (uint32_t c = 0; c < C; c++) lists[c]->synchronize();
+  } catch (...) {
+    if (first < C && !ze::queue_stuck()) {
+      try {
+        if (Wr)
+          for (uint32_t c = 0; c < first; ++c) {
+            ZE_CHECK(zeEventHostSignal((*mevents_)[c]));
+            ZE_CHECK(zeEventHostSignal((*mevents_)[C + c]));
+          }
+        for (uint32_t c = first; c < C; ++c) lists[c]->synchronize();
+      } catch (...) {
+        ze::mark_stuck();
+      }
+    }
+    throw;
+  }
   std::vector<std::vector<Candidate>> out(Wr ? nkeep : 0);
   for (uint32_t r = 0; r < out.size(); r++) {
     auto &o = out[r];

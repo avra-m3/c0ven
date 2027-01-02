@@ -29,6 +29,7 @@
 #include "models/shared/expert_movement.h"
 #include "models/shared/dflash_drafter.h"
 #include "models/shared/dflash_loader.h"
+#include "models/shared/dflash_record.h"
 #include "models/shared/kv_vm.h"
 #include "models/shared/kv_stream.h"
 #include "models/shared/event_decode.h"
@@ -290,9 +291,9 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   void init_decode_events();
   template <class Job>
   void run_decode(uint32_t key, bool kvs, const StepIn *rows, uint32_t n, StepInput input);
-  template <class Job, class Compute, class Stage>
-  [[gnu::noinline]] void run_decode_events(uint32_t key, bool kvs, const StepIn *rows, uint32_t n, Compute &&compute,
-                                           Stage &&stage);
+  template <class Gather, class Signal, class Compute, class Stage>
+  [[gnu::noinline]] void run_decode_events(uint32_t key, bool kvs, Gather gather_ngram_rows,
+                                           Signal signal_ngram, Compute &&compute, Stage &&stage);
   void record_head(ze::List &L, Card &card, const StepPlan *plan, uint32_t width);
   // Provider reads: from contains original row indices in the producing target pass.
   std::vector<std::vector<Candidate>> mtp_target_rows(RowSource source, const StepIn *rows, uint32_t n,
@@ -494,12 +495,7 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   bool df_on_ = false;
   shared::DraftVocab df_vocab_;
   DfConfig dfc_{};  // with df_on_
-  DraftPlan *dfcplan_ = nullptr, *dfbplan_ = nullptr;
-  float *dfembed_ = nullptr;
-  float *dfex_ = nullptr;  // the exchanges' partial sums, [2 layers][card][STEP_MAX_ROWS][embd]
-  uint32_t *dtop_idx_ = nullptr, *dtop_n_ = nullptr;
-  float *dtop_val_ = nullptr;
-  std::unique_ptr<ze::EventPool> devents_;
+  std::optional<shared::DflashHostBuffers> df_host_;
   uint16_t *pdf_feat_host_ = nullptr;  // prompt taps from earlier groups, packed by suffix
   PromptPlan *dfprompt_ = nullptr;  // packed row count, then each run's suffix in the context product
   std::vector<uint32_t> dffirst_;  // [slot] the first position its ring holds

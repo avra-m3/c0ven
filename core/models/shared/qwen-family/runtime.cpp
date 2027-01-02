@@ -35,13 +35,13 @@ ze_kernel_handle_t Runtime::kernel(uint32_t card, const std::string &module, con
   return lib_->get(card, module, name);
 }
 
-uint32_t Runtime::ev(uint32_t layer, uint32_t which) const { return layer * (2 * page_classes_ + 2) + which; }
-uint32_t Runtime::ngram_ev() const { return shape_.layers * (2 * page_classes_ + 2); }
+uint32_t Runtime::ev(uint32_t layer, uint32_t which) const { return layer * (2 * page_classes_) + which; }
+uint32_t Runtime::ngram_ev() const { return page_classes_ > 1 ? ev(shape_.layers, 0) : 0; }
 uint32_t Runtime::idx_ev(uint32_t attn, uint32_t c) const {
-  return shape_.layers * (2 * page_classes_ + 2) + 1 + attn * page_classes_ + c;
+  return ngram_ev() + 1 + attn * page_classes_ + c;
 }
 uint32_t Runtime::handoff_ev(uint32_t dev) const {
-  return shape_.layers * (2 * page_classes_ + 2) + 1 + shape_.attn_layers() * page_classes_ + dev;
+  return idx_ev(page_classes_ > 1 ? shape_.attn_layers() : 0, dev);
 }
 uint32_t Runtime::df_tap_ev(uint32_t k) const { return handoff_ev(0) + ncards_ + k; }
 
@@ -210,7 +210,8 @@ void Runtime::initialize(const std::string &path, const Binding &binding, Transi
       phandoff_host_ = static_cast<float *>(rt_->alloc_host((size_t)tmax_ * shape_.hc_dim() * 4));
   }
   if (dflash) init_dflash(binding.feature, tx);
-  events_ = std::make_unique<ze::EventPool>(*rt_, handoff_ev(0) + ncards_ + dfc_.shape.layers);
+  const auto event_count = ngroups() > 1 ? df_tap_ev(dfc_.shape.layers) : handoff_ev(0);
+  events_ = std::make_unique<ze::EventPool>(*rt_, event_count);
   if (mtp_shape_) {
     mplan_ = static_cast<StepPlan *>(rt_->alloc_host(sizeof(StepPlan)));
     std::memset(mplan_, 0, sizeof(StepPlan));
@@ -225,7 +226,7 @@ void Runtime::initialize(const std::string &path, const Binding &binding, Transi
     mtop_idx_ = static_cast<uint32_t *>(rt_->alloc_host((size_t)last_w * STEP_MAX_ROWS * opt_.candidates * 4));
     mtop_val_ = static_cast<float *>(rt_->alloc_host((size_t)last_w * STEP_MAX_ROWS * opt_.candidates * 4));
     mtop_n_ = static_cast<uint32_t *>(rt_->alloc_host(last_w * STEP_MAX_ROWS * 4));
-    mevents_ = std::make_unique<ze::EventPool>(*rt_, 2 * last_w);
+    if (last_w > 1) mevents_ = std::make_unique<ze::EventPool>(*rt_, 2 * last_w);
   }
   use_.assign(banks_->experts(), 0.0f);
   if (tx) {
