@@ -3,6 +3,7 @@ Flash-Next's plan and report are held to literal values."""
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -13,232 +14,149 @@ from engine.host import Card, Host
 from engine.memory_plan import GIB, SSD_TIER_HEADROOM, ModelMemory, PlanError, PlanOptions, plan
 from engine.models.qwen4exp.memory import model_memory
 from engine.models.qwen4exp.tensors import from_tsv
+from engine.models.shared.banks import BankLayout, ExpertBank
 from engine.process import report
 from tests.helpers import plan_options
 
 MIB = 2**20
 TABLE = from_tsv()
 
-# qwen4exp's plan for each set of options, as literals: (options, the plan's fields). A change here changes Flash-Next.
+# Flash-Next on two cards with one 32K slot. Each case below gives the fields that differ.
+PLAN_32K = {
+    "cards": 2,
+    "usable_vram": 24385683456,
+    "layers": 48,
+    "weights_per_card": 2845525248,
+    "draft_per_card": 831015936,
+    "working_per_card": 2558428938,
+    "reserve_per_sequence": 317677568,
+    "reserve_per_card": 317677568,
+    "free_per_card": 17833035766,
+    "experts_cached": 16992,
+    "experts_total": 24576,
+    "arena_bytes": 15519897600,
+    "streamed_kv_bytes": 0,
+    "checkpoint_bytes": 947257344,
+    "pages": 8192,
+    "kv_resident_cells": 0,
+    "ngram_bytes": 28800138240,
+}
 GOLDEN = [
     (
         plan_options(),
-        {
-            "cards": 2,
-            "usable_vram": 24385683456,
-            "layers": 48,
-            "weights_per_card": 2845525248,
-            "draft_per_card": 831015936,
-            "working_per_card": 3641607946,
+        PLAN_32K
+        | {
+            "working_per_card": 3373172490,
             "reserve_per_sequence": 504848384,
             "reserve_per_card": 504848384,
-            "free_per_card": 16562685942,
-            "experts_cached": 15706,
-            "experts_total": 24576,
-            "arena_bytes": 18151568000,
-            "streamed_kv_bytes": 3458203648,
-            "checkpoint_bytes": 947257344,
+            "free_per_card": 16831121398,
+            "experts_cached": 15936,
+            "arena_bytes": 17680896000,
+            "streamed_kv_bytes": 3422552064,
             "pages": 65536,
             "kv_resident_cells": 32768,
-            "ngram_bytes": 28800138240,
         },
     ),
-    (
-        plan_options(slots=1, context=32768),
-        {
-            "cards": 2,
-            "usable_vram": 24385683456,
-            "layers": 48,
-            "weights_per_card": 2845525248,
-            "draft_per_card": 831015936,
-            "working_per_card": 2591983370,
-            "reserve_per_sequence": 317677568,
-            "reserve_per_card": 317677568,
-            "free_per_card": 17799481334,
-            "experts_cached": 16984,
-            "experts_total": 24576,
-            "arena_bytes": 15536268800,
-            "streamed_kv_bytes": 35651584,
-            "checkpoint_bytes": 947257344,
-            "pages": 8192,
-            "kv_resident_cells": 32768,
-            "ngram_bytes": 28800138240,
-        },
-    ),
+    (plan_options(slots=1, context=32768), PLAN_32K),
     (
         plan_options(slots=4, context=32768),
-        {
-            "cards": 2,
-            "usable_vram": 24385683456,
-            "layers": 48,
-            "weights_per_card": 2845525248,
-            "draft_per_card": 831015936,
-            "working_per_card": 2673772298,
-            "reserve_per_sequence": 317677568,
+        PLAN_32K
+        | {
+            "working_per_card": 2640217866,
             "reserve_per_card": 1270710272,
-            "free_per_card": 16764659702,
-            "experts_cached": 15915,
-            "experts_total": 24576,
-            "arena_bytes": 17723870400,
-            "streamed_kv_bytes": 142606336,
-            "checkpoint_bytes": 947257344,
+            "free_per_card": 16798214134,
+            "experts_cached": 15936,
+            "arena_bytes": 17680896000,
             "pages": 32768,
-            "kv_resident_cells": 32768,
-            "ngram_bytes": 28800138240,
         },
     ),
     (
         plan_options(slots=4, context=262144),
-        {
-            "cards": 2,
-            "usable_vram": 24385683456,
-            "layers": 48,
-            "weights_per_card": 2845525248,
-            "draft_per_card": 831015936,
-            "working_per_card": 4670261002,
+        PLAN_32K
+        | {
+            "working_per_card": 4401825546,
             "reserve_per_sequence": 504848384,
             "reserve_per_card": 2019393536,
-            "free_per_card": 14019487734,
-            "experts_cached": 13078,
-            "experts_total": 24576,
-            "arena_bytes": 23529507200,
-            "streamed_kv_bytes": 13832814592,
-            "checkpoint_bytes": 947257344,
+            "free_per_card": 14287923190,
+            "experts_cached": 13344,
+            "arena_bytes": 22985164800,
+            "streamed_kv_bytes": 13690208256,
             "pages": 262144,
             "kv_resident_cells": 32768,
-            "ngram_bytes": 28800138240,
         },
     ),
     (
         plan_options(slots=2, context=65536, draft=False),
-        {
-            "cards": 2,
-            "usable_vram": 24385683456,
-            "layers": 48,
-            "weights_per_card": 2845525248,
+        PLAN_32K
+        | {
             "draft_per_card": 0,
-            "working_per_card": 2742978314,
+            "working_per_card": 2675869450,
             "reserve_per_sequence": 344416256,
             "reserve_per_card": 688832512,
-            "free_per_card": 18108347382,
-            "experts_cached": 17303,
-            "experts_total": 24576,
-            "arena_bytes": 14883467200,
-            "streamed_kv_bytes": 1782579200,
-            "checkpoint_bytes": 947257344,
+            "free_per_card": 18175456246,
+            "experts_cached": 17328,
+            "arena_bytes": 14832307200,
+            "streamed_kv_bytes": 1711276032,
             "pages": 32768,
             "kv_resident_cells": 32768,
-            "ngram_bytes": 28800138240,
         },
     ),
     (
         plan_options(slots=4, context=32768, kv_tokens=262144),
-        {
-            "cards": 2,
-            "usable_vram": 24385683456,
-            "layers": 48,
-            "weights_per_card": 2845525248,
-            "draft_per_card": 831015936,
-            "working_per_card": 2889778954,
-            "reserve_per_sequence": 317677568,
+        PLAN_32K
+        | {
+            "working_per_card": 2856224522,
             "reserve_per_card": 1270710272,
-            "free_per_card": 16548653046,
-            "experts_cached": 15691,
-            "experts_total": 24576,
-            "arena_bytes": 18182264000,
-            "streamed_kv_bytes": 3565158400,
-            "checkpoint_bytes": 947257344,
+            "free_per_card": 16582207478,
+            "experts_cached": 15696,
+            "arena_bytes": 18172032000,
+            "streamed_kv_bytes": 3422552064,
             "pages": 65536,
             "kv_resident_cells": 32768,
-            "ngram_bytes": 28800138240,
         },
     ),
     (
         plan_options(slots=1, context=32768, cards=1),
-        {
+        PLAN_32K
+        | {
             "cards": 1,
-            "usable_vram": 24385683456,
-            "layers": 48,
             "weights_per_card": 4176540160,
             "draft_per_card": 1593527296,
-            "working_per_card": 3017793536,
+            "working_per_card": 2950684672,
             "reserve_per_sequence": 634986496,
             "reserve_per_card": 634986496,
-            "free_per_card": 14962835968,
-            "experts_cached": 6322,
-            "experts_total": 24576,
-            "arena_bytes": 37354985600,
-            "streamed_kv_bytes": 35651584,
+            "free_per_card": 15029944832,
+            "experts_cached": 6336,
+            "arena_bytes": 37326336000,
             "checkpoint_bytes": 944308224,
-            "pages": 8192,
-            "kv_resident_cells": 32768,
-            "ngram_bytes": 28800138240,
         },
     ),
     (
         plan_options(slots=1, context=262144, usable_vram=34359738368),
-        {
-            "cards": 2,
+        PLAN_32K
+        | {
             "usable_vram": 34359738368,
-            "layers": 48,
-            "weights_per_card": 2845525248,
-            "draft_per_card": 831015936,
-            "working_per_card": 3641607946,
-            "reserve_per_sequence": 504848384,
-            "reserve_per_card": 504848384,
-            "free_per_card": 26536740854,
+            "working_per_card": 3373172490,
+            "reserve_per_sequence": 2002214912,
+            "reserve_per_card": 2002214912,
+            "free_per_card": 25307809782,
             "experts_cached": 24576,
-            "experts_total": 24576,
             "arena_bytes": 0,
-            "streamed_kv_bytes": 3458203648,
-            "checkpoint_bytes": 947257344,
+            "streamed_kv_bytes": 0,
             "pages": 65536,
-            "kv_resident_cells": 32768,
-            "ngram_bytes": 28800138240,
+            "kv_resident_cells": 0,
         },
     ),
-    (
-        plan_options(slots=1, context=32768, ngram_in_ram=True, host_memory=68719476736, ram_max=51539607552),
-        {
-            "cards": 2,
-            "usable_vram": 24385683456,
-            "layers": 48,
-            "weights_per_card": 2845525248,
-            "draft_per_card": 831015936,
-            "working_per_card": 2591983370,
-            "reserve_per_sequence": 317677568,
-            "reserve_per_card": 317677568,
-            "free_per_card": 17799481334,
-            "experts_cached": 16984,
-            "experts_total": 24576,
-            "arena_bytes": 15536268800,
-            "streamed_kv_bytes": 35651584,
-            "checkpoint_bytes": 947257344,
-            "pages": 8192,
-            "kv_resident_cells": 32768,
-            "ngram_bytes": 28800138240,
-        },
-    ),
+    (plan_options(slots=1, context=32768, ngram_in_ram=True, host_memory=68719476736, ram_max=51539607552), PLAN_32K),
     (
         plan_options(slots=1, context=32768, working_per_card=570077184, checkpoints=0),
-        {
-            "cards": 2,
-            "usable_vram": 24385683456,
-            "layers": 48,
-            "weights_per_card": 2845525248,
-            "draft_per_card": 831015936,
+        PLAN_32K
+        | {
             "working_per_card": 570077184,
-            "reserve_per_sequence": 317677568,
-            "reserve_per_card": 317677568,
             "free_per_card": 19821387520,
-            "experts_cached": 19073,
-            "experts_total": 24576,
-            "arena_bytes": 11261339200,
-            "streamed_kv_bytes": 35651584,
+            "experts_cached": 19056,
+            "arena_bytes": 11296128000,
             "checkpoint_bytes": 0,
-            "pages": 8192,
-            "kv_resident_cells": 32768,
-            "ngram_bytes": 28800138240,
         },
     ),
 ]
@@ -248,29 +166,29 @@ GOLDEN_ROWS = [
     ("usable VRAM per card", "24,385,683,456 B (22.71 GiB)"),
     ("weights per card", "2,845,525,248 B (2.65 GiB)"),
     ("draft layer per card", "831,015,936 B (0.77 GiB)"),
-    ("working memory per card (estimate)", "3,641,607,946 B (3.39 GiB)"),
+    ("working memory per card (estimate)", "3,373,172,490 B (3.14 GiB)"),
     ("reserve per sequence per card", "504,848,384 B (0.47 GiB)"),
-    ("free for experts per card", "16,562,685,942 B (15.43 GiB)"),
-    ("experts cached", "15,706 of 24,576"),
-    ("host arena", "18,151,568,000 B (16.90 GiB)"),
-    ("streamed KV", "3,458,203,648 B (3.22 GiB)"),
+    ("free for experts per card", "16,831,121,398 B (15.68 GiB)"),
+    ("experts cached", "15,936 of 24,576"),
+    ("host arena", "17,680,896,000 B (16.47 GiB)"),
+    ("streamed KV", "3,422,552,064 B (3.19 GiB)"),
     ("checkpoints", "8 x 118,407,168 B"),
-    ("pinned host memory", "22,557,028,992 B (21.01 GiB)"),
+    ("pinned host memory", "22,050,705,408 B (20.54 GiB)"),
     ("n-gram table", "28,800,138,240 B (26.82 GiB), read from the file"),
-    ("host memory with working set (estimate)", "25,778,254,464 B (24.01 GiB)"),
+    ("host memory with working set (estimate)", "25,271,930,880 B (23.54 GiB)"),
     ("KV pages", "65,536 of 4 cells"),
 ]
 
 GOLDEN_FIT = {
     "fit_card0": "Arc_Pro_B60,22.71GiB,IP_20.1.0,20_Xe_cores,PCIe_4.0_x8/22.71GiB/-",
     "fit_card1": "Arc_Pro_B60,22.71GiB,IP_20.1.0,20_Xe_cores,PCIe_4.0_x8/22.71GiB/-",
-    "fit_experts": "-/327/389",
-    "fit_working": "-/3.39GiB/3.39GiB",
-    "fit_mem_available": "64.00GiB/24.01GiB/1.00GiB",
+    "fit_experts": "-/332/389",
+    "fit_working": "-/3.14GiB/3.14GiB",
+    "fit_mem_available": "64.00GiB/23.54GiB/1.00GiB",
     "fit_memory_max": "-/-/-",
     "fit_ram_max": "-/-/-",
-    "fit_arena": "-/16.90GiB/13.00GiB",
-    "fit_pinned": "-/21.01GiB/-",
+    "fit_arena": "-/16.47GiB/13.00GiB",
+    "fit_pinned": "-/20.54GiB/-",
     "fit_swap": "8.00GiB,cgroup:-/-/-",
     "fit_memlock": "unlimited/-/-",
     "fit_cpu": "Test_CPU,32_CPUs,16_cores,quota:none/16_workers_by_cores/16_workers",
@@ -319,9 +237,7 @@ def test_qwen4exps_fit_report_is_what_it_was():
         checkpoints=8,
         experts_cached=389,
         vram_used=(),
-        vram_free=(),
         host_pinned=13 * GIB,
-        timing_fd=-1,
         version="t",
         host_read_bytes_per_s=32.7e9,
         loader_threads=8,
@@ -340,6 +256,11 @@ def test_qwen4exps_fit_report_is_what_it_was():
     assert fit.info(rows) == GOLDEN_FIT
 
 
+def _banks(count: int) -> BankLayout:
+    target = tuple(ExpertBank(i, i, 100, 6, 8, 32, 8) for i in range(count))
+    return BankLayout(target, tuple(range(count + 1)))
+
+
 def three_tiers(**more: object) -> ModelMemory:
     """Four layers of 100 experts, 8 MiB each in the first two layers and 12 MiB in the last two; 3 GiB of weights and
     working memory leave each 4 GiB card 1 GiB for experts. The host's other figures are 1 GiB of rings and caches."""
@@ -348,8 +269,8 @@ def three_tiers(**more: object) -> ModelMemory:
         "weights_per_card": 2 * GIB,
         "draft_per_card": 0,
         "working_per_card": GIB,
-        "layers": 4,
-        "experts": 400,
+        "banks": _banks(4),
+        "packed_cache": True,
         "expert_bytes": 10 * MIB,
         "kv_cell_per_card": 0,
         "indexer_cell_per_card": 0,
@@ -367,7 +288,6 @@ def three_tiers(**more: object) -> ModelMemory:
         "engram_cache": 256 * MIB,
         "ssd_staging_ring": 256 * MIB,
         "prompt_host_ring": 512 * MIB,
-        "routes_per_row": 6,
     }
     return ModelMemory(**{**sizes, **more})  # pyright: ignore[reportArgumentType]
 
@@ -392,6 +312,22 @@ def test_three_tiers_from_what_the_host_has():
     assert t.bytes_of(t.ssd) == 940 * MIB
     assert p.host_bytes == p.arena_bytes + GIB + GIB
     assert any(name == "SSD tier, experts a layer" and value.startswith("4-37,") for name, value in p.rows())
+
+
+@pytest.mark.parametrize("limit", [0, 17, 100])
+def test_fixed_expert_cap_moves_the_rest_to_the_lower_tiers(limit: int):
+    p = plan(three_tiers(), replace(options(27), experts_per_layer=limit))
+    t = p.tiers
+    assert t is not None
+    assert t.vram == tuple(min(limit, count) for count in (64, 64, 42, 43))
+    assert t.arena == (32, 32, 21, 21)
+    assert all(g + h + d == 100 for g, h, d in zip(t.vram, t.arena, t.ssd, strict=True))
+
+
+@pytest.mark.parametrize("limit", [-1, 101])
+def test_invalid_expert_cap(limit: int):
+    with pytest.raises(PlanError, match="--experts"):
+        plan(three_tiers(), replace(options(27), experts_per_layer=limit))
 
 
 def test_the_arena_is_capped_by_what_is_left_to_hold():
@@ -472,7 +408,7 @@ def test_unequal_cards_get_exact_weights(fuller: int):
 @pytest.mark.parametrize("free", [(28 * MIB, 27 * MIB), (27 * MIB, 28 * MIB), (27 * MIB, 27 * MIB)])
 def test_a_roomier_card_never_costs_vram_experts(free: tuple[int, int]):
     """The fill runs on the smallest budget: 1 MiB more on one card does not lose an expert that both cards can hold."""
-    sizes = {"layers": 2, "experts": 200, "layer_expert_bytes": (14 * MIB, 16 * MIB)}
+    sizes = {"banks": _banks(2), "layer_expert_bytes": (14 * MIB, 16 * MIB)}
     p = plan(three_tiers(card_weights=(3 * GIB - free[0], 3 * GIB - free[1]), **sizes), options(None))
     assert p.card_free == free
     t = p.tiers
@@ -483,8 +419,15 @@ def test_a_roomier_card_never_costs_vram_experts(free: tuple[int, int]):
 
 @pytest.mark.parametrize("weights", [(2 * GIB, GIB), (GIB, 2 * GIB)])
 def test_unequal_cards_with_one_count(weights: tuple[int, int]):
-    """A model without per-layer sizes keeps the one count, from the fuller card."""
-    m = three_tiers(card_weights=weights, layer_expert_bytes=(), ssd_tier=False, engram_cache=0, ssd_staging_ring=0)
+    """A uniform cache uses the count from the fuller card."""
+    m = three_tiers(
+        card_weights=weights,
+        layer_expert_bytes=(),
+        uniform_cache=True,
+        ssd_tier=False,
+        engram_cache=0,
+        ssd_staging_ring=0,
+    )
     p = plan(m, options(None))
     assert p.card_layer_experts == ()
     assert p.experts_cached == GIB // (5 * MIB)
@@ -506,10 +449,9 @@ def test_figures_of_the_wrong_length_are_an_error(more: dict[str, object]):
         three_tiers(**more)
 
 
-@pytest.mark.parametrize("experts", [2, 0])
-def test_a_layer_with_no_expert_is_an_error(experts: int):
-    with pytest.raises(ValueError, match="at least one"):
-        three_tiers(experts=experts)
+def test_memory_requires_a_bank_layout():
+    with pytest.raises(ValueError, match="expert bank layout"):
+        three_tiers(banks=None)
 
 
 def test_the_report_at_uniform_routing():
@@ -544,25 +486,16 @@ def test_the_report_from_a_hit_curve():
     assert reads == pytest.approx(6 * 4 * shares[2])
 
 
-def test_no_routes_given_leaves_the_reads_unknown():
-    rows = {r.key: r for r in fit.tier_rows(plan(three_tiers(routes_per_row=0), options(27)))}
-    assert rows["ssd_token"].plan == ""
-
-
-def test_the_cores_count_is_the_truth_in_the_report():
-    """The core caches 40 a layer: VRAM scales to it, the arena keeps its experts, the SSD takes the rest."""
+def test_the_cores_mean_does_not_determine_any_tier_size():
     p = plan(three_tiers(), options(27))
     t = p.tiers
     assert t is not None
-    core = t.with_core(40)
-    assert core.vram == (48, 48, 32, 32)
-    assert core.arena == t.arena
-    assert core.ssd == (20, 20, 47, 47)
-    row = next(r for r in fit.tier_rows(p, 40) if r.key == "tier_vram")
-    assert row.plan.startswith("42-64_a_layer")
-    assert row.core.startswith("32-48_a_layer")
-    assert t.with_core(1000).vram == (100,) * 4
-    assert t.with_core(1000).arena == (0,) * 4
+    assert t.bytes_of((48, 48, 32, 32)) != t.bytes_of((32, 32, 48, 48))
+    for mean in (40, sum(t.vram) // 4):
+        rows = {row.key: row for row in fit.tier_rows(p, mean)}
+        assert rows["tier_vram"].plan.startswith("42-64_a_layer")
+        assert rows["tier_vram"].core == f"{mean}_a_layer,mean"
+        assert not any(rows[key].core for key in ("tier_arena", "tier_ssd", "ssd_token"))
 
 
 def test_huge_pages_are_reported_as_the_whole_process():
@@ -599,21 +532,18 @@ def test_the_report_after_a_load_holds_the_tiers(monkeypatch: pytest.MonkeyPatch
         checkpoints=0,
         experts_cached=40,
         vram_used=(),
-        vram_free=(),
         host_pinned=GIB,
-        timing_fd=-1,
         version="t",
     )
     rows = {r.key: r for r in report(the_host, [card, card], p, 2, facts)[0]}
-    assert rows["tier_vram"].core.startswith("32-48_a_layer")
+    assert rows["tier_vram"].core == "40_a_layer,mean"
     assert rows["process_huge"].host == "3.00GiB"
 
 
-def test_prompt_staging_is_priced_in_experts():
-    """10 MiB mean expert, 5 MiB a card: 400 MiB a card over 4 layers is 20; 512 MiB of ring over 4 layers is 12."""
+def test_prompt_staging_reports_device_and_host_bytes():
     m = three_tiers(prompt_staging_per_card=400 * MIB)
     rows = {r.key: r for r in fit.tier_rows(plan(m, options(27)))}
-    assert rows["prompt_staging"].plan == "20_VRAM,12_arena"
+    assert rows["prompt_staging"].plan == "0.39GiB_VRAM,0.50GiB_arena"
     assert plan(m, options(27)).free_per_card == GIB - 400 * MIB
 
 
@@ -624,13 +554,227 @@ def test_anon_huge_pages(tmp_path: Path):
     assert fit.anon_huge_pages(tmp_path / "none") is None
 
 
-def test_every_new_figure_is_unset_for_flash_next():
+def test_flash_next_only_allocates_the_ring_when_experts_spill():
     m = model_memory(TABLE)
-    assert (m.card_weights, m.layer_expert_bytes, m.hit_curve, m.ssd_tier) == ((), (), (), False)
-    assert (m.engram_cache, m.ssd_staging_ring, m.prompt_staging_per_card, m.prompt_host_ring, m.routes_per_row) == (
-        0,
-        0,
-        0,
-        0,
-        0,
+    assert m.ssd_tier
+    assert len(set(m.layer_expert_bytes)) > 1
+    assert sum(m.layer_expert_bytes) * (m.experts // m.layers) == m.expert_bytes * m.experts
+    assert {b.used for b in m.banks.target} == {TABLE.field(f"{TABLE.architecture}.expert_used_count")}
+    full = plan(m, plan_options(host_memory=64 * GIB))
+    assert not full.ssd_staging_bytes
+    assert full.tiers is None
+    cold = plan(m, plan_options(ram_max=12 * GIB))
+    assert cold.tiers
+    assert cold.ssd_staging_bytes == m.ssd_staging_ring > 0
+    assert cold.host_bytes <= 12 * GIB
+    assert cold.experts_cached == sum(cold.tiers.vram)
+    assert sum(cold.tiers.arena) > 0
+    assert sum(cold.tiers.ssd) > 0
+    for v, h, s in zip(cold.tiers.vram, cold.tiers.arena, cold.tiers.ssd, strict=True):
+        assert v + h + s == m.experts // m.layers
+
+
+def test_exact_piece_memlock_excludes_trimmed_alignment_padding():
+    model = model_memory(TABLE)
+    opts = plan_options(host_memory=100 * GIB, hugetlb_pool=0)
+    assert not plan(model, replace(opts, arena_memlock=GIB - 1)).arena_bytes
+    assert 0 < plan(model, replace(opts, arena_memlock=GIB)).arena_bytes <= GIB
+
+
+@pytest.mark.parametrize("pieces", [0, 3])
+def test_memlock_limits_ordinary_not_reserved_arena_pieces(pieces: int):
+    m = model_memory(TABLE)
+    p = plan(m, plan_options(host_memory=100 * GIB, arena_memlock=8 * MIB, hugetlb_pool=pieces * GIB))
+    assert p.tiers
+    assert sum(p.tiers.ssd)
+    assert p.arena_bytes <= pieces * GIB
+    assert p.arena_hugetlb_claim == pieces * GIB
+    assert p.arena_bytes >= pieces * GIB - 4 * max(m.layer_expert_bytes)
+
+
+def bank_ledger(counts: tuple[int, int]) -> ModelMemory:
+    target = (ExpertBank(12, 1, counts[0], 4, 8, 64, 8), ExpertBank(19, 4, counts[1], 8, 8, 32, 8))
+    draft = (ExpertBank(20, 0, 16, 2, 4, 16, 4),)
+    return three_tiers(
+        cards=1,
+        packed_cache=False,
+        banks=BankLayout(target, (0, 3, 6), draft),
+        weights_per_card=0,
+        working_per_card=0,
+        expert_bytes=0,
+        layer_expert_bytes=(MIB, 2 * MIB),
+        engram_cache=0,
+        ssd_staging_ring=0,
+        prompt_host_ring=0,
     )
+
+
+@pytest.mark.parametrize(
+    ("counts", "size", "vram"),
+    [((160, 160), 480, (160, 160)), ((64, 256), 576, (64, 218)), ((256, 64), 384, (256, 64))],
+)
+def test_bank_ledgers(counts: tuple[int, int], size: int, vram: tuple[int, int]):
+    model = bank_ledger(counts)
+    opts = replace(options(None), cards=1, usable_vram=500 * MIB)
+    for limit in (None, 0, 128):
+        placed = plan(model, replace(opts, experts_per_layer=limit))
+        t = placed.tiers
+        assert t is not None
+        assert t.bytes_of(counts) == size * MIB
+        assert t.bytes_of(t.vram) <= 500 * MIB
+        assert t.vram == (vram if limit is None else tuple(min(n, limit) for n in counts))
+        assert t.arena == (0, 0)
+        assert t.ssd == tuple(e - g for e, g in zip(counts, t.vram, strict=True))
+        assert placed.experts_cached == sum(t.vram)
+        assert placed.experts_total == sum(counts)
+    disk = plan(model, replace(opts, experts_per_layer=0)).tiers
+    assert disk is not None
+    assert disk.ssd_per_token() == (12, 20 * MIB)
+    with pytest.raises(PlanError, match="--experts"):
+        plan(model, replace(opts, experts_per_layer=max(counts) + 1))
+
+
+def test_different_k_weights_the_profile_and_traffic():
+    model = replace(bank_ledger((64, 256)), hit_curve=((0.5, 0.75),))
+    p = plan(model, replace(options(None), cards=1, usable_vram=320 * MIB))
+    t = p.tiers
+    assert t is not None
+    assert t.vram == (64, 128)
+    assert t.routing_shares() == pytest.approx((10 / 12, 0, 2 / 12))
+    assert t.ssd_per_token() == (2, 4 * MIB)
+    assert next(r for r in fit.tier_rows(p) if r.key == "ssd_token").plan.startswith("2.0_reads")
+
+
+def test_rank_slices_round_each_bank_before_the_next():
+    model = replace(
+        bank_ledger((64, 256)), cards=2, rank_slot_bytes=((MIB // 4, 3 * MIB // 4), (MIB // 2, 3 * MIB // 2))
+    )
+    opts = replace(
+        options(None), cards=2, usable_vram=144 * MIB, card_vram=(144 * MIB, 448 * MIB), vm_blocks=(8 * MIB, 32 * MIB)
+    )
+    for delta in (-1, 0, 1):
+        p = plan(model, replace(opts, card_vram=(144 * MIB, 448 * MIB + delta)))
+        t = p.tiers
+        assert t is not None
+        assert t.vram[0] == 64
+        assert t.vram[1] == (234 if delta < 0 else 256)
+        for rank, block in enumerate(opts.vm_blocks):
+            payload = (n * row[rank] for n, row in zip(t.vram, model.rank_slot_bytes, strict=True))
+            assert sum(-(-n // block) * block for n in payload) <= p.card_free[rank]
+    empty = plan(model, replace(opts, card_vram=(144 * MIB, 1))).tiers
+    assert empty is not None
+    assert empty.vram == (0, 0)
+    with pytest.raises(ValueError, match="each rank"):
+        replace(model, rank_slot_bytes=((1,), (1, 2)))
+    with pytest.raises(ValueError, match="coupled"):
+        replace(model, uniform_cache=True)
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("stage", [20 * MIB, 21 * MIB])
+def test_cache_can_be_cheaper_than_staging(grouped: bool, stage: int):
+    m = three_tiers(
+        uniform_cache=True,
+        staging_per_uncached=stage,
+        groups=((0, 1),) if grouped else (),
+        group_layers=((0, 4),) if grouped else (),
+    )
+    budget = 3 * GIB + 2000 * MIB
+    full = replace(options(None), usable_vram=budget)
+    p = plan(m, full)
+    assert p.experts_cached == m.experts
+    assert not p.prompt_staging_per_card
+    with pytest.raises(PlanError, match="prompt staging"):
+        plan(m, replace(full, usable_vram=budget - 1))
+    if stage > 20 * MIB:
+        with pytest.raises(PlanError, match="--experts"):
+            plan(m, replace(full, experts_per_layer=99))
+
+
+@pytest.mark.parametrize("ranked", [False, True])
+def test_full_cache_still_rejects_more_experts_than_the_bank(ranked: bool):
+    m = three_tiers(uniform_cache=True, staging_per_uncached=2 * MIB, ssd_tier=False)
+    if ranked:
+        m = replace(m, rank_slot_bytes=tuple((size // 2, size // 2) for size in m.expert_sizes))
+    opts = replace(options(None), usable_vram=8 * GIB, experts_per_layer=100)
+    full = plan(m, opts)
+    assert full.experts_cached == m.experts
+    assert full.prompt_staging_per_card == 0
+    assert full.arena_bytes == 0
+    with pytest.raises(PlanError, match="--experts must be between 0 and 100"):
+        plan(m, replace(opts, experts_per_layer=200))
+
+
+def test_uniform_plan_counts_only_whole_cache_columns():
+    m = three_tiers(uniform_cache=True, staging_per_uncached=2 * MIB, ssd_tier=False)
+    p = plan(m, options(None))
+    width = (GIB - 100 * 2 * MIB) // (18 * MIB)
+    assert p.experts_cached == width * 4
+    assert p.prompt_staging_per_card == (100 - width) * 2 * MIB
+    assert p.arena_bytes == (100 - width) * 40 * MIB
+
+
+def test_ranked_cache_uses_the_shared_staging_rate_when_no_card_overrides_it():
+    model = replace(
+        bank_ledger((32, 32)),
+        cards=2,
+        uniform_cache=True,
+        rank_slot_bytes=((MIB // 4, 3 * MIB // 4), (MIB // 2, 3 * MIB // 2)),
+        ssd_tier=False,
+    )
+    opts = replace(options(None), cards=2, usable_vram=24 * MIB, card_vram=(24 * MIB, 58 * MIB), vm_blocks=(MIB, MIB))
+    # Rank 1 fits 25 columns without staging. At 24, 54 MiB of weights and 4 MiB of staging fit exactly.
+    assert plan(model, opts).experts_cached == 50
+    scalar = replace(model, staging_per_uncached=MIB // 2)
+    cards = replace(model, uniform_cache=False, card_staging_per_uncached=(MIB // 2,) * 2)
+    p = plan(scalar, opts)
+    assert p == plan(cards, opts)
+    assert p.experts_cached == 48
+    assert p.prompt_staging_per_card == 4 * MIB
+    assert p.arena_bytes == 24 * MIB
+    with pytest.raises(ValueError, match="staging"):
+        replace(model, card_staging_per_uncached=(MIB,))
+
+
+def test_smaller_common_cache_must_still_fit_both_staging_slots():
+    model = replace(
+        bank_ledger((32, 32)),
+        cards=2,
+        uniform_cache=True,
+        rank_slot_bytes=((MIB // 4, 3 * MIB // 4), (MIB // 2, 3 * MIB // 2)),
+        card_staging_per_uncached=(MIB // 2, MIB // 4),
+    )
+    opts = replace(
+        options(None), cards=2, usable_vram=24 * MIB, card_vram=(24 * MIB, 69 * MIB), vm_blocks=(8 * MIB, MIB)
+    )
+    # Rank 0 fits 32, but rank 1 fits only 30. Until 16 the first rank
+    # cannot drop a block, so it has no free space to stage the difference.
+    result = plan(model, opts)
+    assert result.experts_cached == 2 * 16
+    reverse = replace(
+        model,
+        rank_slot_bytes=tuple(row[::-1] for row in model.rank_slot_bytes),
+        card_staging_per_uncached=model.card_staging_per_uncached[::-1],
+    )
+    swapped = replace(opts, card_vram=opts.card_vram[::-1], vm_blocks=opts.vm_blocks[::-1])
+    assert plan(reverse, swapped).experts_cached == result.experts_cached
+
+
+def test_bank_counts_set_full_kv_boundary():
+    m = replace(
+        bank_ledger((64, 256)),
+        host_kv_only_if_streamed=True,
+        kv_cell_per_card=1024,
+        kv_cell_host=1024,
+        resident_cells=64,
+        min_stream_pages=4,
+    )
+    opts = replace(options(None), cards=1, context=4096, vm_blocks=(2 * MIB,))
+    minimum = (576 + 4) * MIB
+    for delta in (-1, 0, 1):
+        p = plan(m, replace(opts, usable_vram=minimum + delta))
+        assert p.kv_resident_cells == (64 if delta < 0 else 0)
+        assert p.streamed_kv_bytes == (4 * MIB if delta < 0 else 0)
+    with pytest.raises(PlanError, match="resident pages"):
+        plan(m, replace(opts, kv_resident=12))
+    assert plan(m, replace(opts, kv_resident=16)).kv_resident_cells == 16

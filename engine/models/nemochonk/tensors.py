@@ -1,4 +1,4 @@
-"""NemoChonk Nano's physical tensors, including the weights skipped by the text engine."""
+"""Nano tensors in the layout split between cards, plus any skipped safetensors weights."""
 
 from __future__ import annotations
 
@@ -6,7 +6,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
-from engine.safetensors import Index, Tensor, read_headers, read_index, read_json
+from engine.models.nemochonk.gguf import gguf_draft, gguf_planes
+from engine.models.shared.banks import BankLayout, ExpertBank
+from engine.safetensors import Index, Tensor, index_path, is_safetensors, read_headers, read_index, read_json
 
 LAYER_PATTERN = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
 # The target and MTP use the same attention kernels (core/models/nemochonk/weights.cpp).
@@ -108,7 +110,8 @@ _DRAFT: dict[str, Any] = {
 
 @dataclass(frozen=True, slots=True)
 class FileTensor(Tensor):
-    """Stored tensor, role, file layer (-1 outside text layers) and whether its bytes occupy resident storage."""
+    """Tensor, role, file layer (-1 outside text layers) and whether its bytes need storage.
+    GGUF shapes and sizes describe the unpacked layout; offsets are for planning, not direct reads."""
 
     role: str
     layer: int
@@ -117,11 +120,30 @@ class FileTensor(Tensor):
 
 @dataclass(frozen=True, slots=True)
 class TensorTable:
-    """Paths indexed by FileTensor.shard, all physical tensors in file order and the checkpoint's params.json."""
+    """Paths indexed by FileTensor.shard, logical tensors and the parameters used to plan this checkpoint."""
 
     shard_paths: tuple[Path, ...]
     tensors: tuple[FileTensor, ...]
     params: dict[str, Any]
+
+
+def bank_layout(table: TensorTable, *, mtp: bool = False) -> BankLayout:
+    """Return the checked table's target schedule, with a separate NextN bank if mtp.
+    The mixer preceding each E supplies the checkpoint layer. Raise ValueError for an invalid schedule.
+    """
+    pattern = table.params["hybrid_layer_pattern"]
+    moe = table.params["moe"]
+    latent = moe["expert_latent_dim"]
+
+    def bank(key: int, layer: int) -> ExpertBank:
+        return ExpertBank(
+            key, layer, moe["num_experts"], moe["num_experts_per_tok"], latent, moe["expert_hidden_dim"], latent
+        )
+
+    positions = tuple(i for i, tag in enumerate(pattern) if tag == "E")
+    target = tuple(bank(i - 1, i - 1) for i in positions)
+    cuts = (0, *(i + 1 for i in positions[:-1]), len(pattern))
+    return BankLayout(target, cuts, (bank(len(pattern), 0),) if mtp else ())
 
 
 def _check(actual: dict[str, Any], expected: dict[str, Any], prefix: str = "") -> None:
@@ -135,14 +157,40 @@ def _check(actual: dict[str, Any], expected: dict[str, Any], prefix: str = "") -
             raise ValueError(f"unsupported Nano parameter: {prefix}{key}")
 
 
+def _check_shape(params: dict[str, Any]) -> None:
+    # The two card halves must each fill complete activation and draft head work groups.
+    for key, multiple, minimum in (("hidden_dim", 256, 256), ("vocab_size", 64, 1256)):
+        size = params.get(key)
+        if type(size) is not int or size % multiple or not minimum <= size <= _NANO[key]:
+            raise ValueError(f"unsupported Nano parameter: {key}")
+    pattern = params.get("hybrid_layer_pattern")
+    if (
+        not isinstance(pattern, str)
+        or sorted(pattern) != sorted(LAYER_PATTERN)
+        or pattern[0] == "-"
+        or "--" in pattern
+        or any(tag == "E" and (not i or pattern[i - 1] not in "M*") for i, tag in enumerate(pattern))
+    ):
+        raise ValueError("unsupported Nano parameter: hybrid_layer_pattern")
+    sharing = ",".join("full" if tag == "*" else "off" for tag in pattern)
+    required = dict(_NANO, dsa={**_DSA, "sharing": sharing}, hybrid_layer_pattern=pattern)
+    del required["hidden_dim"], required["vocab_size"]
+    _check(params, required)
+
+
 def _checkpoint(model: Path, *, draft: bool = False) -> tuple[Index, dict[str, Any]]:
     root = model if model.is_dir() else model.parent
     params = read_json(root / "params.json")
-    _check(params, _NANO)
+    _check_shape(params)
     if draft:
         _check(params, _DRAFT)
+    for prefix in ("", "mtp.") if draft else ("",):
+        dsa = (params["mtp"] if prefix else params)["dsa"]
+        for flag in ("fp8_indexer", "fp8_kv_cache"):
+            if type(dsa.get(flag, False)) is not bool:
+                raise ValueError(f"unsupported Nano parameter: {prefix}dsa.{flag}")
     context = params.get("max_position_embeddings")
-    if type(context) is not int or context <= 0:
+    if type(context) is not int or not 0 < context < 2**32:
         raise ValueError("max_position_embeddings must be a positive integer")
     return read_index(model), params
 
@@ -156,8 +204,19 @@ def recognize(model: Path) -> bool:
     return True
 
 
-def _classify(params: dict[str, Any], headers: tuple[Tensor, ...], draft: bool = False) -> tuple[FileTensor, ...]:
+def indexed_family(model: Path) -> str:
+    """Return the setup key for an indexed Nano directory, index or shard. Reject other parameters."""
+    if not recognize(model):
+        raise ValueError(f"unsupported safetensors checkpoint: {model}")
+    return "nemochonk"
+
+
+def _classify(
+    params: dict[str, Any], headers: tuple[Tensor, ...], draft: bool = False, *, gguf: bool = False
+) -> tuple[FileTensor, ...]:
     remaining = {t.name: t for t in headers}
+    if len(remaining) != len(headers):
+        raise ValueError("duplicate Nano tensor")
     classified: dict[str, FileTensor] = {}
     dim = params["dim"]
     residuals = params["residual"]["wide_residual"]["num_residuals"]
@@ -183,8 +242,9 @@ def _classify(params: dict[str, Any], headers: tuple[Tensor, ...], draft: bool =
             add(f"{base}.weight", rows, cols // 2, dtype="U8", kind="mxfp4.weight")
             add(f"{base}.weight_scale", rows, cols // block, dtype="U8", kind="mxfp4.weight_scale")
         else:
-            add(f"{base}.weight", rows, cols, kind="fp8.weight")
-            add(f"{base}.qscale_weight", rows, cols // block, dtype="F32", kind="fp8.qscale_weight")
+            add(f"{base}.weight", rows, cols, kind="projection" if gguf else "fp8.weight")
+            if not gguf:
+                add(f"{base}.qscale_weight", rows, cols // block, dtype="F32", kind="fp8.qscale_weight")
 
     def connection(base: str) -> None:
         for key in ("reader.read_logit", "writer.write_logit", "writer.discount.retention_logit"):
@@ -284,8 +344,32 @@ def _classify(params: dict[str, Any], headers: tuple[Tensor, ...], draft: bool =
     return tuple(classified[t.name] for t in headers)
 
 
-def read_table(model: Path, *, draft: bool = False) -> TensorTable:
-    """Read a directory, index or shard. With draft, validate and include the shared-depth MTP block.
+def same_checkpoint(model: Path, draft: Path) -> bool:
+    """Whether draft names the target directory, its index or one of its indexed shards.
+    Raise OSError or ValueError for an unreadable or invalid target index."""
+    root = model if model.is_dir() else model.parent
+    if draft.is_dir():
+        return root.resolve() == draft.resolve()
+    if root.resolve() != draft.parent.resolve():
+        return False
+    if draft.name == index_path(model).name:
+        return True
+    return any(draft.name == path.name for path in read_index(model).shard_paths)
+
+
+def read_table(model: Path, *, draft: bool | Path = False) -> TensorTable:
+    """Read safetensors or GGUF. A true draft selects automatic MTP; a path names the checkpoint or companion.
     Raise ValueError for invalid or incomplete requested weights, OSError on I/O."""
+    if not is_safetensors(model):
+        head = draft if isinstance(draft, Path) else gguf_draft(model, LAYER_PATTERN) if draft else None
+        if draft and not head:
+            raise ValueError("no Nano MTP layer")
+        paths, headers, context = gguf_planes(model, LAYER_PATTERN, head)
+        params = {**_NANO, "max_position_embeddings": context}
+        return TensorTable(paths, _classify(params, headers, bool(draft), gguf=True), params)
+    if isinstance(draft, Path):
+        if not same_checkpoint(model, draft):
+            raise ValueError("Nano requires the same checkpoint for target and draft")
+        draft = True
     index, params = _checkpoint(model, draft=draft)
     return TensorTable(index.shard_paths, _classify(params, read_headers(index), draft), params)

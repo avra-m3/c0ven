@@ -8,8 +8,6 @@ from dataclasses import dataclass
 from engine.api.interface import SplitKind
 from engine.models.nemochonk.tensors import LAYER_PATTERN, FileTensor
 
-# Only these layers have a single KV head. The same wk and wv names elsewhere project GDP heads.
-_SINGLE_KV = {i for i, kind in enumerate(LAYER_PATTERN) if kind == "*"}
 _GLOBAL = {
     "tok_embeddings.weight": SplitKind.COLUMNS,
     "output.weight": SplitKind.ROWS,
@@ -60,8 +58,8 @@ _WHOLE = {
 }
 
 
-def split_of(name: str) -> SplitKind:
-    """Split of a loaded text tensor by full file name. Raises KeyError for unknown names."""
+def split_of(name: str, pattern: str = LAYER_PATTERN) -> SplitKind:
+    """Split of a loaded text tensor by name and target layer pattern. Raises KeyError for unknown names."""
     if name in _GLOBAL:
         return _GLOBAL[name]
     if match := re.fullmatch(r"(?:mtp_)?layers\.(\d+)\.(.+)", name):
@@ -69,7 +67,8 @@ def split_of(name: str) -> SplitKind:
         if expert := re.fullmatch(r"experts\.\d+\.(w[12])\.weight(?:_scale)?", part):
             return SplitKind.EXPERT_ROWS if expert[1] == "w1" else SplitKind.EXPERT_COLUMNS
         if part in ("attention.wk.weight", "attention.wv.weight"):
-            return SplitKind.WHOLE if name.startswith("mtp_") or int(layer) in _SINGLE_KV else SplitKind.ROWS
+            single = name.startswith("mtp_") or pattern[int(layer) : int(layer) + 1] == "*"
+            return SplitKind.WHOLE if single else SplitKind.ROWS
         if part in _ROWS:
             return SplitKind.ROWS
         if part in _COLUMNS:
@@ -95,14 +94,14 @@ class CardSlice:
         return self.rows * self.row_bytes
 
 
-def card_slice(t: FileTensor, card: int, cards: int) -> CardSlice:
-    """Physical slice of loaded tensor `t` for zero-based `card` of one or two `cards`.
+def card_slice(t: FileTensor, card: int, cards: int, pattern: str = LAYER_PATTERN) -> CardSlice:
+    """Physical slice of loaded tensor `t` for zero-based `card` of one or two `cards` under target layer `pattern`.
     Raises KeyError for unknown names, ValueError for invalid cards, unloaded tensors or uneven splits."""
     if cards not in (1, 2) or not 0 <= card < cards:
         raise ValueError(f"invalid card {card} of {cards}")
     if not t.loaded:
         raise ValueError(f"not loaded: {t.name}")
-    kind = split_of(t.name)
+    kind = split_of(t.name, pattern)
     if kind is SplitKind.WHOLE:
         return CardSlice(t.offset, 1, t.nbytes, t.nbytes)
     rows = t.shape[0]
@@ -127,11 +126,12 @@ def card_slice(t: FileTensor, card: int, cards: int) -> CardSlice:
     return CardSlice(t.offset + card * size, 1, size, size)
 
 
-def bytes_per_card(t: FileTensor, cards: int) -> int:
-    """Resident bytes of `t` on each of one or two `cards`, zero for skipped tensors and cached experts.
+def bytes_per_card(t: FileTensor, cards: int, pattern: str = LAYER_PATTERN) -> int:
+    """Resident bytes of `t` on each of one or two `cards` under target layer `pattern`.
+    Return zero for skipped tensors and cached experts.
     Raises KeyError for unknown loaded names and ValueError for invalid counts or uneven splits."""
     if cards not in (1, 2):
         raise ValueError(f"expected one or two cards, got {cards}")
     if not t.loaded or t.role.startswith("text.mxfp4."):
         return 0
-    return card_slice(t, 0, cards).nbytes
+    return card_slice(t, 0, cards, pattern).nbytes

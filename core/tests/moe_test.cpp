@@ -13,37 +13,15 @@
 #include "ggml.h"
 #include "load/gguf.h"
 #include "load/runs.h"
+#include "models/shared/align.h"
+#include "models/shared/quant_ops.h"
 #include "moe_tile.h"
 #include "quant.h"
+#include "quant_reference.h"
 #include "test_util.h"
 #include "ze/library.h"
 
 using namespace engine;
-
-namespace {
-
-// The a8 rule of kernels/common.cl, on the host.
-std::vector<uint8_t> quantize_a8(const std::vector<float> &x) {
-  size_t K = x.size();
-  std::vector<uint8_t> a(K + K / 8);
-  for (size_t u = 0; u < K / 32; u++) {
-    float amax = 0;
-    for (int i = 0; i < 32; i++) amax = std::fmax(amax, std::fabs(x[32 * u + i]));
-    float d = amax / 127.0f, id = d != 0 ? 1.0f / d : 0.0f;
-    for (int i = 0; i < 32; i++) a[32 * u + i] = (uint8_t)(int8_t)std::round(x[32 * u + i] * id);
-    std::memcpy(a.data() + K + 4 * u, &d, 4);
-  }
-  return a;
-}
-
-std::string lower(std::string s) {
-  for (auto &c : s) c = (char)std::tolower(c);
-  return s;
-}
-
-uint64_t align256(uint64_t x) { return (x + 255) & ~255ull; }
-
-}  // namespace
 
 int main() {
   if (test::gpus() == 0) return test::no_gpu();
@@ -98,7 +76,7 @@ int main() {
         }
         const uint32_t rows = down ? DOWN_ROWS : GU_ROWS, K = down ? (random ? FF_RANDOM : FF) : EMBD;
         const uint32_t bpr = K / quant_block_values(type);
-        const uint64_t n = (uint64_t)rows * bpr, mat = align256(runs_bytes(type, n));
+        const uint64_t n = (uint64_t)rows * bpr, mat = shared::align256(runs_bytes(type, n));
         const uint64_t slot_bytes = down ? mat : 2 * mat, up_off = mat;
         std::vector<uint8_t> host(E * slot_bytes);
         for (uint32_t e = 0; e < E; e++) {
@@ -152,7 +130,7 @@ int main() {
           for (uint32_t i = 0; i < (down ? nasg : A); i++) {
             std::vector<float> x(K);
             for (auto &v : x) v = normal(rng) * (down ? 0.1f : 1.0f);
-            auto a = quantize_a8(x);
+            auto a = test::quantize_a8(x);
             act.insert(act.end(), a.begin(), a.end());
           }
           const uint32_t stride = K + K / 8;
@@ -174,8 +152,8 @@ int main() {
           std::fill(ref, ref + nout, NAN);
           std::fill(got, got + nout, NAN);
 
-          std::string mv = lower(std::string("matvec_") + ggml_type_label(type) + (down ? "_l4" : "_l16"));
-          std::string mm = lower(std::string("moe_") + ggml_type_label(type) + "_g" + std::to_string(A));
+          std::string mv = model_ops::mv_module(type, down ? 4 : 16);
+          std::string mm = "moe_" + model_ops::lower_label(type) + "_g" + std::to_string(A);
           uint64_t off = 0;
           auto grouped = [&](const std::string &module, float *out) {
             if (down)

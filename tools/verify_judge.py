@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import hashlib
+import json
 import math
 import subprocess
 from collections.abc import Sequence
@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import mean, median
 from typing import TYPE_CHECKING, cast
+
+from tools.verify_files import file_digest, git_output
 
 if TYPE_CHECKING:
     from tools.check import Rec, Run
@@ -45,6 +47,7 @@ WORK_COUNTERS = (
     "lookup_drafts",
     "lookup_accepted",
     "swap_rounds",
+    "swap_rounds_skipped",
     "swaps",
     "idle_rounds",
     "draft_passes",
@@ -60,45 +63,12 @@ WORK_FIELDS = (*WORK_COUNTERS, "plan_hash", "experts_cached", "sha", "tokens", "
 NEEDS_DECISION = 4
 _LARGE_LOSS = 25.0  # percent; never clear a scenario whose upper estimate reaches this
 # Unknown tools may feed the build or server. Exempt only the named offline modules.
+_INVENTORY = Path(__file__).with_name("verify_inputs.json")
 _OFFLINE_TOOLS = {
-    "tools/check.py",
-    "tools/check_cases.py",
-    "tools/check_child.py",
-    "tools/check_coverage.py",
-    "tools/check_ctest.py",
-    "tools/check_devices.py",
-    "tools/check_evidence.py",
-    "tools/check_fetch.py",
-    "tools/check_long.py",
-    "tools/check_metrics.py",
-    "tools/check_pr.py",
-    "tools/check_public.py",
-    "tools/check_report.py",
-    "tools/docs_links.py",
-    "tools/fixtures.py",
-    "tools/kl_set.py",
-    "tools/reference_prompts.py",
-    "tools/verify.py",
-    "tools/verify_budget.py",
-    "tools/verify_costs.py",
-    "tools/verify_execution.py",
-    "tools/verify_files.py",
-    "tools/verify_final.py",
-    "tools/verify_hardware.py",
-    "tools/verify_history.py",
-    "tools/verify_judge.py",
-    "tools/verify_live.py",
-    "tools/verify_metrics.py",
-    "tools/verify_mock.py",
-    "tools/verify_picks.py",
-    "tools/verify_pieces.py",
-    "tools/verify_probe.py",
-    "tools/verify_replay.py",
-    "tools/verify_report.py",
-    "tools/verify_resume.py",
-    "tools/verify_tape.py",
-    "tools/verify_worker.py",
-}
+    f"tools/{name}.py"
+    for name, role in json.loads(_INVENTORY.read_bytes()).items()
+    if role in {"import", "worker", "offline"}
+} | {"tools/verify_inputs.json"}
 
 
 def exit_code(regression: str, benefit: str) -> int:
@@ -111,16 +81,13 @@ def exit_code(regression: str, benefit: str) -> int:
 
 
 def _sources(tree: Path) -> dict[str, str]:
-    def git(*args: str) -> str:
-        return subprocess.check_output(["git", "-C", str(tree), *args], text=True, stderr=subprocess.PIPE)
-
-    if Path(git("rev-parse", "--show-toplevel").strip()).resolve() != tree or git(
-        "status", "--porcelain", "--untracked-files=normal"
+    if Path(git_output(tree, "rev-parse", "--show-toplevel").strip()).resolve() != tree or git_output(
+        tree, "status", "--porcelain", "--untracked-files=normal"
     ):
         raise ValueError("dirty checkout")
     # Compare the trees themselves: a baseline checkout need not contain the candidate commit.
     files: dict[str, str] = {}
-    for entry in git("ls-tree", "-rz", "HEAD").split("\0"):
+    for entry in git_output(tree, "ls-tree", "-rz", "HEAD").split("\0"):
         if not entry:
             continue
         obj, name = entry.split("\t", 1)
@@ -151,15 +118,11 @@ def _settings(tree: Path) -> set[str]:
     return flags
 
 
-def _binaries(tree: Path) -> dict[Path, bytes]:
+def _binaries(tree: Path) -> dict[Path, str]:
     build = tree / "build"
     libraries = list((build / "core").glob("libengine*.so"))
     kernels = [p for p in (build / "kernels").rglob("*") if p.suffix in {".bin", ".spv", ".options"}]
-    result: dict[Path, bytes] = {}
-    for path in libraries + kernels:
-        with path.open("rb") as stream:
-            result[path.relative_to(build)] = hashlib.file_digest(stream, "sha256").digest()
-    return result
+    return {path.relative_to(build): file_digest(path) for path in libraries + kernels}
 
 
 def impact(a: Path, b: Path, *, mock: bool = False) -> tuple[str, list[str]]:
@@ -303,6 +266,10 @@ def _matching_work(runs: Sequence[Run], result: Decision) -> bool:
         if pattern is None:
             result.regression = "inconclusive"
             result.notes.append("Missing work evidence")
+            return False
+        if pattern["swap_rounds_skipped"]:
+            result.regression = "inconclusive"
+            result.notes.append("Fixed work deferred an exchange")
             return False
         patterns.append(pattern)
     base = patterns[0]

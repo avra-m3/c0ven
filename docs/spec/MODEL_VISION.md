@@ -1,5 +1,9 @@
 # Model spec, part 3: images and video
 
+Sections 1–9 describe Qwen with the Flash-Next projector. For another projector, the encoder dimensions
+and patch layout come from [its file](../MODEL_FILES.md#the-image-encoder).
+See [Nano](#nano) for its own encoder and prompt layout.
+
 **llama.cpp commit (pinned):** [`3cf03257f219afbe7334045ff7c6a06ac68c627d`](https://github.com/ggml-org/llama.cpp/tree/3cf03257f219afbe7334045ff7c6a06ac68c627d),
 as in [part 1](MODEL_LAYER.md) and [part 2](MODEL_IO.md). Every `file:line` without another prefix is in that tree.
 
@@ -398,3 +402,27 @@ engine's largest image (`N` = 16,384, 4,096 tokens): 13.8 and 33.4, 47 TFLOP.
   compared.
 - **A video's tokens through the text model.** The reference for video covers a pair's rows from the encoder
   ([the video reference record](../measurements/MEASUREMENTS.md#2026-10-17-video-pair-reference)), as for images.
+
+## Nano
+
+Nano uses [Mistral's Pixtral encoder](https://github.com/mistral/Mistral5-NemoChonk-Preview/blob/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/model_executor/models/pixtral.py#L903-L1423).
+Its [parameters](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/734979ee6f2e51b194a223139ce58b00f7a6dde2/params.json)
+select a patch merger and the tanh approximation to GELU. It takes still images only.
+
+Composite transparency on white. Scale the longest side down to 1,540 pixels if necessary and
+round each side up to a multiple of 28. Each 28 by 28 square is one window. If the grid exceeds
+1,024 windows, shrink both sides by the square root of the ratio of the limit to the window count,
+rounding down to whole windows, at least one along each side. Resize by pixel area and round to
+8-bit RGB. Each window holds four 14 by 14 patches in reading order. The host pass divides their
+channels by 255, subtracts (0.48145466, 0.4578275, 0.40821073) and divides by
+(0.26862954, 0.26130258, 0.27577711).
+
+The patch convolution projects each patch to 2,048 values. Apply RMSNorm, then 30 blocks of
+full attention and gated SiLU feed-forward, each with a pre-norm and residual. The 16 heads rotate
+adjacent pairs: even frequencies use the patch row, odd frequencies the column, in separate halves
+of the head. After the last RMSNorm, lay out four neighbours of each channel together. Project the
+8,192 values back to 2,048, then to 3,072, through GELU and a final 3,072 by 3,072 matrix.
+
+Each row of windows gives one `[IMG]` (10) per window followed by `[IMG_BREAK]` (12), or `[IMG_END]`
+(13) on the last row. The projected BF16 rows replace only the `[IMG]` embeddings, in each of the
+target's three streams and in the draft layer's shifted input. Text positions count every token.

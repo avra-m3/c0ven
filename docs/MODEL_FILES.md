@@ -14,8 +14,32 @@ The default file is ISTA-DASLab's GSQ-RCO IQ3_S GGUF of Qwen3.8-Flash-Next
 At load the engine reads the model's sizes and trained context from the file
 ([ADR-0062](adr/0062-a-models-shape-comes-from-its-file.md)).
 It stops, naming each problem, if a size that is still fixed at build time differs, if the sizes do not fit together, or
-if they do not divide equally between the cards. The kernels are built for 512 and 256 experts a layer, so a file of
-another count stops the same way ([ADR-0063](adr/0063-a-kernel-module-for-each-expert-count.md)).
+if they do not divide equally between the cards. The [Qwen routers](adr/0122-runtime-qwen-routers.md) read the
+expert count from the checkpoint. Each layer must have one router row per expert and enough experts to select
+10 per token on Flash-Next or 8 on Qwen4.
+
+## Qwen safetensors
+
+Give `--model` the checkpoint directory, its `model.safetensors.index.json` or any shard in that index.
+Keep all the listed shards and `config.json` together. The front end reads `tokenizer.json` and
+`chat_template.jinja` from the root of [Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/tree/812d96e10a0dd82b69d749e68693698cf6c36daa)
+or from [Qwen4's tokenizer-compat/](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/c93e56b88723044caa5fb44d752795e41f7a0cc8/tokenizer-compat).
+Use `--tokenizer` and `--chat-template` for other paths.
+
+Set `ENGINE_CACHE_DIR` to a writable directory on a drive that supports `O_DIRECT`. On first open the
+engine packs the BF16 checkpoint into `$ENGINE_CACHE_DIR/packed/`. The decoder needs an *estimated*
+189 GB for Flash-Next or 60 GB for Qwen4, from the tensor shapes times their packed block sizes, rounded
+up. The image encoder and MTP layer need extra space for their own weights if selected.
+The planner reads the index, headers, configuration and n-gram hash parameters without packing.
+
+The engine quantises experts, large matrix products, embeddings, the output head and n-grams to Q8_0.
+This can change the output. A GGUF goes straight to the core without this conversion.
+Source file changes or a new packing layout create a new cache entry. Remove unused entries while the
+engine is stopped.
+
+The checkpoint supplies its own image encoder and MTP layer. A `dflash/` directory inside the checkpoint
+takes precedence over MTP. Use `--engine-arg=--draft-dir=<path>` for another drafter.
+`--engine-arg=--no-vision` and `--engine-arg=--no-draft` skip the corresponding weights.
 
 ## The model directory
 
@@ -48,14 +72,15 @@ For GGUF files, `--model` takes the path of any shard. From that path the engine
 | Part | Where the engine looks | To change it |
 | --- | --- | --- |
 | The other shards | beside it, by name | - |
-| The drafter | `dflash/` beside the model when it holds `model.safetensors` and `config.json`, else the model GGUF's embedded MTP block (`nextn_predict_layers` with `blk.<layers>.nextn.*`), else `mtp/` when it holds `mtp-manifest.json`; a `dflash/` with only `dflash-manifest.json` is refused | `--engine-arg=--draft-dir=<dir-or-model-gguf>`; `--engine-arg=--no-draft` decodes without it |
-| The image encoder | the one `mmproj-*.gguf` beside the model; with two or more, none | `--engine-arg=--vision=<file>`; `--engine-arg=--no-vision` reads no images |
-| The tokenizer and chat template | the GGUF's metadata | `--tokenizer <tokenizer.json>`, `--chat-template <chat_template.jinja>` |
+| The drafter | `dflash/` beside the model when it holds `model.safetensors` and `config.json`, else [MTP](#the-mtp-layer) in the model, a companion GGUF or `mtp/`; a `dflash/` with only `dflash-manifest.json` is refused | `--engine-arg=--draft-dir=<path>`; `--engine-arg=--no-draft` decodes without it |
+| The image encoder | the only `mmproj-*.gguf` beside the model | `--vision <path>`; `--no-vision` reads no images |
+| The tokenizer and chat template | the GGUF's metadata, except for [Nano's built-in template](#nemochonk-nano) | `--tokenizer <file>`, `--chat-template <chat_template.jinja>` |
 
 Without `--tokenizer`, the front end builds the tokenizer from the GGUF's vocabulary, merges and token types, with
 the pre-tokenizer that `tokenizer.ggml.pre` names. `qwen35` (Flash-Next) uses NFC normalization. `qwen4` uses the
 same splits without normalization and takes a whole piece when it is in the vocabulary. `joyai-llm` uses DeepSeek-V3's
-splits without normalization. For other values or a missing key, give the model's `tokenizer.json`.
+splits without normalization. Nano needs `tekken-num3` or a matching `tekken.json` supplied with `--tokenizer`.
+For other models with an unknown or missing key, give the model's `tokenizer.json`.
 
 A missing drafter or encoder is not an error: the engine runs without it. The core takes a directory that holds
 `model.safetensors` and `config.json` as DFlash 2's and any other as the MTP layer's. It refuses a directory that
@@ -65,7 +90,7 @@ holds `dflash-manifest.json` without them (so does the server's choice of `dflas
 Use drafter weights trained for the target and its token IDs. The loaders check the tensor layout and card split;
 they do not identify the target checkpoint or compare tokenizers.
 
-At each load the engine quantises the draft layer's experts from BF16, which takes tens of seconds. Set
+With a raw MTP directory the engine quantises the experts from BF16 at load, which takes tens of seconds. Set
 `ENGINE_CACHE_DIR` to a writable directory to keep the result between loads. The cache is keyed by the bytes of
 `mtp-manifest.json`, the expert type and the card split, and a file that does not match is written again
 ([DEVELOPING.md](DEVELOPING.md)).
@@ -84,7 +109,27 @@ The tests find the same directory through `FLASH_MODEL_DIR`, by default `/models
 ## Getting the files
 
 `python -m tools.model_fetch` downloads a model file, the image encoder and the DFlash 2 drafter for you
-([quick start](../README.md#3-download-it)). The sections below say what it fetches, and how to do it by hand.
+([quick start](../README.md#3-download-it)). Give it a Flash-Next quant such as `IQ3_S` or one of these names:
+
+| Name | Target | Default directory |
+| --- | --- | --- |
+| `qwen4` | Qwen4 UD-Q4_K_XL | `/models/qwen4` |
+| `qwen4-q6` | Qwen4 UD-Q6_K_XL | `/models/qwen4` |
+| `nano` | indexed Nano safetensors, including Tekken, vision and NextN | `/models/nano` |
+| `nano-gguf` | Nano MXFP4 GGUF | `/models/nano-gguf` |
+
+`--dir` names the exact destination. Use separate directories for different families. The downloader checks
+existing files against the pinned sizes and SHA-256 sums. `--no-vision` skips a separate projector and
+`--no-draft` skips DFlash. Neither removes embedded tensors.
+
+For a GGUF with the Nano NextN companion:
+
+```sh
+python -m tools.model_fetch nano-gguf --dir /models/nano-gguf --no-draft
+python -m tools.mtp_fetch nano --dir /models/nano-gguf
+```
+
+For indexed Nano the shards already include the head.
 
 ### The model
 
@@ -127,7 +172,7 @@ Their speed and agreement with IQ3_S are in [measurements/MEASUREMENTS.md](measu
 closer to the BF16 checkpoint ([CHOOSING_A_MODEL.md](CHOOSING_A_MODEL.md)). The engine's tests, references and the
 README's figures stay on IQ3_S. No other file from that repository has been loaded
 ([below](#unsloths-other-files)). Put the
-image encoder's file, `dflash/` and `mtp/` beside it as for IQ3_S; Unsloth's own MTP files are not read.
+image encoder and drafter beside it as for IQ3_S. [Unsloth MTP heads](#the-mtp-layer) can replace `mtp/`.
 
 ```bash
 base=https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/766911a6b7369840a91dbcd95f9f997acaab6cd6/UD-IQ4_XS
@@ -186,14 +231,12 @@ select the [following layer](https://github.com/sgl-project/sglang/blob/b69214f3
 The Qwen4 DFlash drafter stores its sliding keys and values in FP16 and accumulates attention in FP32.
 Its `sliding_window` is 2,048 positions. The [prompt path](adr/0102-qwen4-dflash-prompt-window.md) fills that
 window from the rows the target reads, including image rows.
-For raw MTP, [fetch the Qwen4 head](#the-mtp-layer) when the GGUF omits the embedded NextN block. Its router has 256
-experts and a 2,048-value embedding; the Flash-Next head cannot be used. When the GGUF embeds a NextN block
-(`blk.40.nextn.*`), the engine loads it directly without a separate `mtp/` directory (standalone MTP GGUFs are not
-read). Without embedded or separate draft weights it uses the decoder alone.
+For [MTP](#the-mtp-layer) use a Qwen4 head. Its router takes a 2,048-value embedding.
+The Flash-Next head cannot be used.
 
 #### A smaller DFlash output vocabulary
 
-With `draft-vocab.u32` in the Qwen4 DFlash directory, the drafter scores only the listed target
+All three targets accept `draft-vocab.u32` in the DFlash directory. With it, the drafter scores only the listed target
 token IDs. The target still verifies against its full vocabulary. Without the file the drafter scores
 the full vocabulary too. The file contains 1 to 65,536 strictly increasing unsigned 32-bit IDs in
 little-endian order, with no header. A truncated file, a duplicate or an out-of-range ID fails the load.
@@ -207,7 +250,8 @@ uv run python -m tools.dflash_vocab --tokenizer /path/to/tokenizer.json --covera
   --output /path/to/staging/draft-vocab.u32 /path/to/code /path/to/prose /path/to/extraction
 ```
 
-Use the tokenizer whose IDs match the served target GGUF. Each corpus is a UTF-8 document or a directory
+Use the target's `tokenizer.json` for Qwen or `tekken.json` for Nano. The IDs must match the served checkpoint.
+Each corpus is a UTF-8 document or a directory
 of `.txt` documents, searched recursively. The tool tokenizes each file whole, preserving line breaks and
 without adding special tokens. It reserves the tokenizer's special IDs, whitespace-only tokens and tokens
 containing control characters, including newline and tab. For each corpus it adds the most frequent remaining
@@ -216,7 +260,7 @@ By default it then fills remaining map slots up to `--max-ids` (`65,536`) using 
 frequency across observed corpus tokens; pass `--no-fill` to stop at the coverage target. It writes the union in ID
 order and reports its size and coverage for each corpus. If the coverage target exceeds `--max-ids`, the command fails.
 
-When `draft-vocab.u32` is present, the Qwen4 DFlash drafter keeps the default `0.5` draft probability floor
+When `draft-vocab.u32` is present, the DFlash drafter keeps the default `0.5` draft probability floor
 (overridable via `draft_min_p` if a smaller map needs a tighter floor). Check held-out completion coverage using the
 target's emitted token IDs: count the occurrences found in the map and divide by all completion token occurrences.
 Missing IDs cannot be drafted. Coverage alone does not predict acceptance or speed. Compare both on held-out requests
@@ -224,10 +268,23 @@ with and without the map before placing it beside the DFlash weights.
 
 ### NemoChonk Nano
 
-The engine reads Mistral's own checkpoint of
-[NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/734979ee6f2e51b194a223139ce58b00f7a6dde2),
-not a GGUF ([ADR-0104](adr/0104-nemochonk-loads-from-safetensors.md)). Keep these files in one directory and give
-`--model` the directory, the index or any shard:
+For GGUF, give `--model` the [MXFP4 file](https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF/tree/f3fb9c7ea5b4f026692ac12c81666e7692a6ed2b)
+or any shard. The file supplies the Tekken vocabulary. The routed experts must be GGML MXFP4 in both
+directions. The trunk takes Q8_0, BF16, F16 or F32; router biases are F32. The mixed Q2_K file is unsupported.
+The planner counts the [restored weights](adr/0111-nano-gguf.md), not the file size.
+
+For either target format, put the [Nano DFlash 2](https://huggingface.co/tlwu/NemoChonk-Nano-95B-A7B-DFlash2/tree/9ab9d4aa5aa89e631f4f2e8b640e96e03943abd6)
+`model.safetensors` and `config.json` in `dflash/` beside the GGUF or inside the safetensors directory.
+Use `--engine-arg=--draft-dir=/path/to/dflash` for another directory. It takes precedence over MTP.
+The [verifier](adr/0116-nano-dflash.md) takes up to seven proposals per block. The target scores every proposal. The drafter uses the target's output head and the [DFlash 2 selector](#the-dflash-2-drafter).
+
+Without DFlash, the [last group](OPTIONS.md#card-groups) can use a GGUF's embedded NextN block or look for a companion named `mtp-` followed by the
+target file name. For a split target such as `model-00001-of-00002.gguf`, the engine checks `mtp-model.gguf`
+before a matching set of `mtp-` shards. For another location, pass `--engine-arg=--draft-dir=/path/to/mtp-model.gguf`.
+Use `--no-draft` to load only the target.
+
+For [Mistral's safetensors](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/734979ee6f2e51b194a223139ce58b00f7a6dde2),
+keep these files in one directory and give `--model` the directory, the index or any shard:
 
 | File | What it holds |
 | --- | --- |
@@ -236,22 +293,44 @@ not a GGUF ([ADR-0104](adr/0104-nemochonk-loads-from-safetensors.md)). Keep thes
 | `params.json` | the model's sizes, which the engine checks at load |
 | `tekken.json` | the tokenizer; the chat template is built in |
 
-The [inventory](model/nemochonk_inventory.md) lists the tensors.
+The [inventory](model/nemochonk_inventory.md) lists the tensors. For indexed weights, the
+[shape checks](adr/0128-nano-shape.md) accept smaller dense layers and vocabularies. The Tekken
+vocabulary must match the embedding table. DFlash needs the original vocabulary and layer order.
 
-- It runs on one or two cards. The draft layer is used on two cards only; one card decodes one token a step.
-- `--context` is a multiple of 4 up to 131,072, which is also the default.
-- KV stays on the cards without a host copy. Expert placement is fixed, so unused KV memory stays with the
-  cache. `--kv-disk` is refused.
-- `--sleep-mode` is `exit`, and `keep` is refused.
-- It reads text only. The engine does not load the checkpoint's image weights.
-- Nano rejects tool definitions, tool calls and tool results.
-- The chat template accepts `low`, `high` and `max` reasoning effort. `off` and `none` select `low` and do
-  not disable thinking.
-- `--chat-template` is refused. `--tokenizer` takes a `tekken.json` with Nano's vocabulary size and control IDs.
+For still images, put
+[`mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`](https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF/blob/f3fb9c7ea5b4f026692ac12c81666e7692a6ed2b/mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf)
+beside the GGUF text model. The server uses the only `mmproj-*.gguf` there. With indexed weights it
+detects the embedded [Pixtral encoder](spec/MODEL_VISION.md#nano). To choose a projector or an indexed
+checkpoint, pass `--vision <path>`. Use `--no-vision` to skip the encoder and its host memory allowance.
+
+- The built-in MTP layer runs on one rank or a pair. Without a compatible drafter, Nano decodes one token a step.
+- `--context` is a multiple of 4 up to the smaller of the checkpoint limit and 1,048,576.
+  A separate MTP file can lower this limit. The default rounds down to a whole page. A smaller context leaves room for more experts.
+- The [KV pool](OPTIONS.md) can stream keys, values and index keys from host memory. A checkpoint can spill to the [disk tier](CACHING.md#the-disk-tier).
+- The built-in template uses Tekken v15 controls for tools and reasoning. It accepts `low`, `high` (default) and
+  `max`. A request for `medium` maps to `high`. Chat Completions keeps system and developer messages in order.
+  Tools and settings follow any initial system messages. With [thinking disabled](API.md#reasoning-effort),
+  the prompt sets `reasoning_effort` to `null` and ends in an empty
+  `[THINK][/THINK]` block. This asks for an immediate answer. If the model opens another reasoning block, its
+  tokens count against the output limit but the server omits them from the reply.
+- `--tokenizer` takes a `tekken.json` with Nano's vocabulary size and control IDs. In a
+  [custom template](OPTIONS.md), write controls in template text, for example
+  `[INST]{{ message.content }}[/INST]`, or print `bos_token` and `eos_token` directly.
+  Control spellings in quoted expressions, messages, argument values and results stay ordinary text.
 
 ### The image encoder
 
-The same repository at revision `1c04b8102ca5346f1faf4d9914503e378d713021`
+Both Qwen models read a `qwen3vl_merger` projector. Its `clip.vision.*` keys or the indexed checkpoint's
+`vision_config` give the encoder dimensions. The position table must form a square grid. The projection
+width must match the text embedding width. The encoder width is a multiple of 32, the feed-forward
+width a multiple of 16. Each head has the same width, divisible by four for 2D RoPE.
+
+The patch side is at most 256 pixels and the merge side at most 32 patches. Layer count, widths
+(including the merged row) and grid side are in 1–65535. The encoder takes RGB with mean and standard
+deviation 0.5 per channel and two temporal filters. The GGUF holds BF16 attention, feed-forward and
+merger matrices; its other weights are F32 ([ADR-0120](adr/0120-qwen-projector-geometry.md)).
+
+The Flash-Next projector is in the ISTA-DASLab repository at revision `1c04b8102ca5346f1faf4d9914503e378d713021`
 ([ADR-0031](adr/0031-images-through-the-prompt-path.md)), at its top level:
 
 ```bash
@@ -263,13 +342,26 @@ is in [spec/MODEL_VISION.md](spec/MODEL_VISION.md).
 
 ### The MTP layer
 
-When the model GGUF embeds a NextN prediction block (`nextn_predict_layers` and `blk.<layers>.nextn.*`), the engine
-reads the MTP layer directly from the GGUF and prefers it to a separate `mtp/` directory (while still preferring
-`dflash/` when present). Quantised MTP experts in the GGUF are packed directly without re-quantising; unquantised
-BF16/F16/F32 experts are quantised to IQ4_NL at load.
+For Qwen, the search order after `dflash/` is the target's own MTP layer, a
+[standalone GGUF](adr/0119-standalone-qwen-mtp.md), then `mtp/` with `mtp-manifest.json`. Without any
+of these the target decodes alone.
 
-Fetching the MTP tensors separately is a fallback for released GGUFs that leave the NextN block out: `tools.mtp_fetch`
-takes it from the BF16 checkpoint.
+For a standalone head, pass the GGUF file itself, for example
+`--engine-arg=--draft-dir=/models/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf`.
+The engine also looks for `mtp-` followed by the target file name beside the target. Otherwise it checks
+the model directory, then `MTP/` and `mtp/` inside it. In the first directory with `mtp.gguf` or
+`mtp-*.gguf`, it takes a single head. If there are several, it skips them. Shards count as one file.
+
+Unsloth publishes [Flash-Next heads](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/766911a6b7369840a91dbcd95f9f997acaab6cd6/MTP)
+and a [Qwen4 head](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c/MTP).
+Both the `shared-` and self-contained files use the target's token embedding and output projection.
+The engine checks the dimensions of any copies in the head but does not load them.
+
+A GGUF head declares `nextn_predict_layers`. Its NextN tensors start at `blk.<decoder layers>.nextn.`.
+A standalone file holds one block and may instead number it `blk.0.` with `block_count` of 1.
+The loader packs quantised experts directly and quantises BF16, F16 and F32 experts to IQ4_NL.
+
+For raw BF16 weights, `tools.mtp_fetch` reads only the MTP tensors from the published checkpoint.
 
 Run the command for your model from the checkout, with the server stopped. Give `--dir` the `mtp/` directory
 beside the GGUF. If `dflash/` is present, [select the MTP directory explicitly](#pointing-the-engine-at-the-files).
@@ -296,14 +388,15 @@ safetensors order), `shard`, `file_range` (absolute start and exclusive end in b
 There is no enclosing `tensors` key.
 
 The loader checks the byte length of each raw tensor it uses, including the experts when their cache is present.
-If the directory has a manifest, its BF16 shapes must match the raw layout. The router can have 256 or 512 expert
-rows independently of the target's router. The head borrows the target's residual streams, embedding, output head and
-decode scratch. Its attention dimensions, hyper-connection rank and expert width must fit that layout. Each card
-takes equal shares of the attention heads and expert width, with a multiple of 64 expert values per card.
+If the directory has a manifest, its BF16 shapes must match the raw layout. The number of router rows gives the
+head's expert count, which can differ from the target's. The head borrows the target's residual streams,
+embedding, output head and decode scratch. Its attention dimensions, hyper-connection rank and expert width
+must fit that layout. Each card takes equal shares of the attention heads and expert width, with a multiple of
+64 expert values per card.
 
 ### The DFlash 2 drafter
 
-DFlash 2 is a separate small model trained to draft for Qwen3.8-Flash-Next: five dense layers that read the main
+The DFlash 2 checkpoint for Qwen3.8-Flash-Next has five dense layers that read the main
 model's hidden states and propose up to 7 tokens in one pass. It comes from
 [`incoai/Qwen3.8-Flash-Next-DFlash2`](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) at revision
 `a22a1744e85c17364dcc54a6a420af7135d4c7f6`. Put two of its files in `dflash/` as they are:
@@ -323,10 +416,28 @@ done
 sha256sum model.safetensors config.json
 ```
 
-The core reads each tensor's byte range from the file's header and does not load the tensors whose names start with
-`candidate_selector.`: the engine does not use the checkpoint's candidate selector.
+The [candidate selector](adr/0123-dflash-selector.md) takes the best `selector_top_k` tokens across the
+output head's shards. It scores them again using the preceding token, starting with the block's anchor.
+The sampler's pick becomes the next predecessor.
 
-The engine takes the mask token (248,077) and the main model's layers it reads (5, 15, 25, 35 and 45) from
-`config.json`. Its kernels are built for the drafter's sizes (`core/models/qwen4exp/layout.h`): hidden size
-2,560, 32 query and 8 KV heads of 128, MLP 7,680, RMS norms with eps 1e-6 and no +1, RoPE base 10,000, a window of
-2,048, a block of 8 rows. The load checks each against `config.json` and stops when one differs.
+For a selector, set `selector_rank` and `selector_top_k` in `dflash_config`. The rank must fit the hidden
+width. The target and drafter must have the same `vocab_size`. The BF16 tensors under `candidate_selector.` are
+`hidden_projection.weight` (rank by hidden width), `predecessor_codebook` and `successor_codebook` (vocabulary
+by rank). Either codebook name can end in `.weight`. Without a selector, omit both settings and all three
+tensors. The sampler then uses the output head's scores directly.
+
+The engine reads the [drafter's sizes](adr/0121-dflash-geometry.md), mask token and target layers from
+`config.json`. It checks each BF16 tensor against those sizes. The hidden size must match the target's
+embedding width. Give one target layer ID per draft layer, in increasing order. Flash-Next reads each
+selected layer's output, [Qwen4](#qwen4-35b-a3b) the following layer's attention input.
+[Nano](#nemochonk-nano) takes attention inputs and the final readout.
+
+Each KV head serves a whole number of query heads. Both head counts must divide evenly across the
+cards in the last group. A head has 32 to 256 values in multiples of 32. Each card's share of the MLP
+width must also be a multiple of 32. The convolution has two taps. Its group size must divide the
+hidden size. The window must hold at least eight positions.
+
+All three targets read `dflash_config.mask_token_id` and `is_causal` from `config.json`.
+The mask token must belong to the target vocabulary. When `is_causal` is absent or false,
+each row sees the full eight-row block. With `true`, it sees only itself and the preceding rows.
+A causal block can be longer. The engine uses the first eight rows, including the anchor.

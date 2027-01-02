@@ -10,6 +10,7 @@
 #include "moe_tile.h"
 #include "quant.h"
 #include "step/width.h"
+#include "ze/allocation.h"
 
 namespace engine::nemochonk {
 namespace {
@@ -24,15 +25,10 @@ constexpr size_t metadata(size_t jobs) {
 }  // namespace
 
 struct Experts::Scratch {
-  struct Free {
-    ze::Runtime &rt;
-    void operator()(uint8_t *p) const noexcept { rt.release(p, "Nano expert scratch"); }
-  };
-
   ze::Library &lib;
   uint32_t card, max_rows, capacity, local_hidden;
   uint64_t slot_stride;
-  std::unique_ptr<uint8_t, Free> host, device;
+  ze::Allocation host, device;
 
   void fused_tiles(ze::List &list, const uint8_t *cache, const void *tiles, const uint32_t *num, uint32_t count,
                    const uint32_t *asg, const void *packed, float *output) {
@@ -46,36 +42,39 @@ struct Experts::Scratch {
                 width / 128, count, 1, 128);
   }
 
-  void decode_product(ze::List &list, const uint8_t *cache, const void *groups, const uint32_t *num,
-                      uint32_t n, uint32_t count, uint32_t largest, uint32_t out, uint32_t k,
-                      uint64_t offset, float *output, bool clear = false) {
-    auto *fp = reinterpret_cast<float *>(device.get());
-    auto *packed = device.get() + capacity * local_hidden * sizeof(float);
-    const uint32_t blocks = k / 32, stride = k + k / 8;
-    list.launch(lib.get(card, "common_r8", "quantize_a8"), {fp, k, k, n, packed}, n * blocks / 4, 1, 1, 64);
-    // Dynamic dispatch skips missed ranks. The activation and next quantization still span all ranks.
-    if (clear) {
-      const uint32_t zero = 0;
-      list.fill(output, &zero, sizeof(zero), n * out * sizeof(float));
-    }
-    const void *grids = nullptr;  // MXFP4's table is part of the kernel.
-    list.launch(lib.get(card, "moe_mxfp4_g" + std::to_string(largest), "moe_down_g"),
-                {cache, slot_stride, groups, num, out, blocks, offset, packed, k, stride, output, grids},
-                out / MOE_WG_ROWS, count, 1, 16 * MOE_WG_ROWS / MOE_DOWN_ROWS(QT_MXFP4, largest));
+  void decode(ze::List &list, const uint8_t *cache, uint32_t rows, const void *groups, const uint32_t *num,
+              uint32_t count, uint32_t largest, const uint16_t *input, float *output) {
+    auto *packed_in = device.get();
+    auto *packed_h = device.get() + capacity * local_hidden * sizeof(float);
+    const uint32_t in_blocks = width / 32u, in_stride = width + width / 8u;
+    const uint32_t h_blocks = local_hidden / 32u, h_stride = local_hidden + local_hidden / 8u;
+    list.launch(lib.get(card, "moe_mxfp4", "moe_quantize_bf16_a8"),
+                {input, width, rows, packed_in}, (rows * in_blocks + 3u) / 4u, 1, 1, 64);
+    const void *grids = nullptr;
+    const uint32_t local_wg = 16u * MOE_WG_ROWS / MOE_DOWN_ROWS(QT_MXFP4, largest);
+    const auto group = std::to_string(largest);
+    const auto *w1 = local_hidden == hidden ? "moe_mxfp4_w1_g" : "moe_mxfp4_g";
+    list.launch(lib.get(card, w1 + group, "moe_w1_act_a8"),
+                {cache, slot_stride, groups, num, local_hidden, in_blocks, uint64_t(0),
+                 packed_in, width, in_stride, ranks, packed_h, grids},
+                local_hidden / MOE_WG_ROWS, count, 1, local_wg);
+    list.launch(lib.get(card, "moe_mxfp4_g" + group, "moe_down_g"),
+                {cache, slot_stride, groups, num, width, h_blocks, slot_stride / 2,
+                 packed_h, local_hidden, h_stride, output, grids},
+                width / MOE_WG_ROWS, count, 1, local_wg);
   }
 
   // The list consumes each host slice later, but can reuse the same device space in order.
-  Scratch(ze::Runtime &rt, ze::Library &library, uint32_t id, uint32_t rows, uint32_t parts)
+  Scratch(ze::Runtime &rt, ze::Library &library, uint32_t id, uint32_t rows, ExpertPartition parts)
       : lib(library), card(id), max_rows(rows), capacity(std::min(rows, chunk_rows) * ranks),
-        local_hidden(hidden / parts), slot_stride(slot_bytes / parts),
-        host(static_cast<uint8_t *>(rt.alloc_host(metadata(1) * rows * ranks)), Free{rt}),
-        device(static_cast<uint8_t *>(rt.alloc_device(
-            id, capacity * local_hidden * (sizeof(float) + sizeof(uint16_t)) + metadata(capacity))), Free{rt}) {}
+        local_hidden(parts.width(id)), slot_stride(parts.bytes(id)),
+        host(rt, rt.alloc_host(metadata(1) * rows * ranks)),
+        device(rt, rt.alloc_device(id, capacity * local_hidden * (sizeof(float) + sizeof(uint16_t)) + metadata(capacity))) {}
 };
 
-Experts::Experts(ze::Runtime &rt, ze::Library &lib, uint32_t card, uint32_t max_rows, bool split) {
+Experts::Experts(ze::Runtime &rt, ze::Library &lib, uint32_t card, uint32_t max_rows, bool split, uint32_t cut) {
   if (!max_rows || max_rows > UINT32_MAX / ranks) throw std::invalid_argument("invalid Nano expert capacity");
-  scratch_ = std::make_unique<Scratch>(rt, lib, card, max_rows, split ? 2 : 1);
+  scratch_ = std::make_unique<Scratch>(rt, lib, card, max_rows, ExpertPartition(split, cut));
 }
 
 Experts::~Experts() = default;
@@ -93,7 +92,7 @@ void Experts::record_draft(ze::List &list, const uint8_t *cache, uint32_t rows, 
   list.launch(s.lib.get(s.card, "moe_mxfp4", "moe_draft_tiles"),
               {ids, slots, n, mask, num, asg, tiles}, (n + 127) / 128, 1, 1, 128);
   list.launch(s.lib.get(s.card, "moe_mxfp4", "moe_gather_bf16"),
-              {input, asg, ranks, width, 0u, packed}, width / 256, n, 1, 64);
+              {input, asg, ranks, width, packed}, width / 256, n, 1, 64);
   s.fused_tiles(list, cache, tiles, num, n, asg, packed, output);
 }
 
@@ -102,8 +101,6 @@ void Experts::record_decode(ze::List &list, const uint8_t *cache, uint32_t rows,
   auto &s = *scratch_;
   if (!rows || rows > kRows || rows > s.capacity / ranks || list.card() != s.card)
     throw std::invalid_argument("invalid Nano decode batch");
-  auto *packed_in = s.device.get();
-  auto *packed_h = s.device.get() + s.capacity * s.local_hidden * sizeof(float);
   auto *num = reinterpret_cast<uint32_t *>(s.device.get() + s.capacity * s.local_hidden *
                                                               (sizeof(float) + sizeof(uint16_t)));
   auto *asg = num + 1;
@@ -112,21 +109,7 @@ void Experts::record_decode(ze::List &list, const uint8_t *cache, uint32_t rows,
   list.launch(s.lib.get(s.card, "moe_mxfp4", "moe_decode_groups"),
               {ids, slots, Router::experts, n, mask, request, num, asg, groups, width_limit}, 1, 1, 1, 128);
   if (!cache) return;
-  const uint32_t in_blocks = width / 32u, in_stride = width + width / 8u;
-  const uint32_t h_blocks = s.local_hidden / 32u, h_stride = s.local_hidden + s.local_hidden / 8u;
-  list.launch(s.lib.get(s.card, "moe_mxfp4", "moe_quantize_bf16_a8"),
-              {input, width, rows, packed_in}, (rows * in_blocks + 3u) / 4u, 1, 1, 64);
-  const void *grids = nullptr;
-  const uint32_t local_wg = 16u * MOE_WG_ROWS / MOE_DOWN_ROWS(QT_MXFP4, width_limit);
-  const auto mod = "moe_mxfp4_g" + std::to_string(width_limit);
-  list.launch(s.lib.get(s.card, mod, "moe_w1_act_a8"),
-              {cache, s.slot_stride, groups, num, s.local_hidden, in_blocks, uint64_t(0),
-               packed_in, width, in_stride, ranks, packed_h, grids},
-              s.local_hidden / MOE_WG_ROWS, n, 1, local_wg);
-  list.launch(s.lib.get(s.card, mod, "moe_down_g"),
-              {cache, s.slot_stride, groups, num, width, h_blocks, s.slot_stride / 2,
-               packed_h, s.local_hidden, h_stride, output, grids},
-              width / MOE_WG_ROWS, n, 1, local_wg);
+  s.decode(list, cache, rows, groups, num, n, width_limit, input, output);
 }
 
 void Experts::record(ze::List &list, const uint8_t *cache, uint32_t rows, std::span<const Job> jobs,
@@ -144,10 +127,11 @@ void Experts::record(ze::List &list, const uint8_t *cache, uint32_t rows, std::s
     seen[j.row * ranks + j.rank] = true;
   }
   std::vector<Job> sorted(jobs.begin(), jobs.end());
-  std::sort(sorted.begin(), sorted.end(), [](Job a, Job b) { return a.slot < b.slot; });
+  std::sort(sorted.begin(), sorted.end(), [decode](Job a, Job b) {
+    if (decode && a.row / chunk_rows != b.row / chunk_rows) return a.row < b.row;
+    return a.slot < b.slot;
+  });
 
-  // Both products read FP16 or A8 and write FP32. W2 can overwrite W1 once its input is packed.
-  auto *fp = reinterpret_cast<float *>(s.device.get());
   auto *packed = s.device.get() + s.capacity * s.local_hidden * sizeof(float);
   auto *num = reinterpret_cast<uint32_t *>(packed + s.capacity * s.local_hidden * sizeof(uint16_t));
   auto *asg = num + 1;
@@ -155,7 +139,13 @@ void Experts::record(ze::List &list, const uint8_t *cache, uint32_t rows, std::s
   auto *host = s.host.get() + metadata(1) * first_job;
   const auto total = uint32_t(sorted.size());
   for (uint32_t first = 0; first < total;) {
-    const auto n = std::min(s.capacity, total - first);
+    const uint32_t row0 = decode ? sorted[first].row / chunk_rows * chunk_rows : 0;
+    const uint32_t live = std::min(chunk_rows, rows - row0);
+    uint32_t n = std::min(s.capacity, total - first);
+    if (decode) {
+      n = 1;
+      while (first + n < total && sorted[first + n].row < row0 + live) ++n;
+    }
     auto *ids = reinterpret_cast<uint32_t *>(host) + 1;
     auto *records = reinterpret_cast<uint8_t *>(ids + n);
     uint32_t count = 0, largest = 0;
@@ -165,12 +155,12 @@ void Experts::record(ze::List &list, const uint8_t *cache, uint32_t rows, std::s
       uint32_t start = i;
       while (i < n && i - start < limit && sorted[first + i].slot == j.slot) {
         const auto &job = sorted[first + i];
-        ids[i++] = job.row * ranks + job.rank;
+        ids[i++] = (job.row - row0) * ranks + job.rank;
       }
       const auto size = i - start;
       if (decode) {
         MoeGroup g{int32_t(j.slot), size, {}};
-        for (uint32_t t = 0; t < size; ++t) g.asg[t] = start + t;
+        for (uint32_t t = 0; t < size; ++t) g.asg[t] = ids[start + t];
         largest = std::max(largest, size);
         std::memcpy(records + count * sizeof(g), &g, sizeof(g));
       } else {
@@ -182,31 +172,13 @@ void Experts::record(ze::List &list, const uint8_t *cache, uint32_t rows, std::s
     std::memcpy(host, &count, sizeof(count));
     list.copy(num, host, (n + 1) * sizeof(uint32_t) + count * (decode ? sizeof(MoeGroup) : sizeof(MoeTile)));
     auto *batch = asg + n;
-    void *src = decode ? static_cast<void *>(fp) : packed;
-    list.launch(s.lib.get(s.card, "moe_mxfp4", "moe_gather_bf16"),
-                {input, asg, ranks, width, uint32_t(decode), src}, width / 256, n, 1, 64);
-
-    if (!decode && (s.local_hidden % 128 == 0) && (width % 128 == 0)) {
-      s.fused_tiles(list, cache, batch, num, count, asg, packed, output);
+    if (decode) {
+      s.decode(list, cache, live, batch, num, count, largest, input + size_t(row0) * width,
+               output + size_t(row0) * ranks * width);
     } else {
-      auto product = [&](uint32_t out, uint32_t k, uint64_t offset) {
-        if (!decode) {
-          list.launch(s.lib.get(s.card, "moe_mxfp4", "moe_mxfp4_t"),
-                      {cache, s.slot_stride, offset, batch, num, out, k, packed, fp}, out / 64, count, 1, 64);
-          return;
-        }
-        // Both projections are single matrices. The gate/up kernel would also apply SwiGLU.
-        s.decode_product(list, cache, batch, num, n, count, largest, out, k, offset, fp);
-      };
-      product(s.local_hidden, width, 0);
-      if ((n * s.local_hidden) % 512 == 0)
-        list.launch(s.lib.get(s.card, "ffn_bf16", "ffn_activate4"), {fp, src, decode ? 0u : 1u},
-                    n * s.local_hidden / 512, 1, 1, 128);
-      else
-        list.launch(s.lib.get(s.card, "ffn_bf16", "ffn_activate"), {fp, src, decode ? 0u : 1u},
-                    n * s.local_hidden / 128, 1, 1, 128);
-      product(width, s.local_hidden, s.slot_stride / 2);
-      list.launch(s.lib.get(s.card, "moe_mxfp4", "moe_scatter_f32"), {fp, asg, width, output}, width / 128, n, 1, 128);
+      list.launch(s.lib.get(s.card, "moe_mxfp4", "moe_gather_bf16"),
+                  {input, asg, ranks, width, packed}, width / 256, n, 1, 64);
+      s.fused_tiles(list, cache, batch, num, count, asg, packed, output);
     }
     first += n;
     host += metadata(n);

@@ -43,12 +43,63 @@ The tests that exist ([DEVELOPING.md](DEVELOPING.md#tests) describes each):
 
 | Level | Tests | Missing |
 | --- | --- | --- |
-| 1 | `tests/host/`, `gguf_test`, `direct_test`, `mrope_test`, `yarn_test`, `experts_test`, `quant_test`, `cpu_experts_test`, `row_cache_test`, `step_fits_test`, `nemochonk_test`, `nemochonk_head_test` | ring buffers, the free list |
+| 1 | `tests/host/`, `gguf_test`, `open_model_test`, `direct_test`, `mrope_test`, `yarn_test`, `experts_test`, `quant_test`, `parallel_test`, `multirow_test`, `cpu_experts_test`, `kv_share_vm_test`, `ngram_test`, `row_cache_test`, `step_fits_test`, `nemochonk_test`, `nemochonk_head_test`, `engine_thread_test`, `reshard_test`, `drain_test` | ring buffers, the free list |
 | 2 | `ze_smoke_test`, `topk_test`, `gemm_test`'s DPAS layout check | some builtins |
-| 3 | `matvec_test`, `moe_test`, `step_rows_test`, `gemm_test`, `qgemm_test`, `swiglu_limit_test`, `attn_test`, `kv16_test`, `vision_test`, `nemochonk_kernels_test` | |
+| 3 | `matvec_test`, `moe_test`, `step_rows_test`, `qwen4_hc_test`, `gdn_chunk_test`, `qwen4_gdn_chunk_test`, `qwen4_qsa_selection_test`, `qwen_router_test`, `mxfp4_test`, `gemm_test`, `qgemm_test`, `swiglu_limit_test`, `attn_test`, `kv16_test`, `vision_test`, `pixtral_gpu_test`, `nemochonk_kernels_test` | |
 | 4 | `encoder_test` | a text layer |
-| 5 | `kl_test`, `api_test`, the tokenizer check in `tests/end_to_end/`, `nemochonk_slots` (run by hand) | free-running |
+| 5 | `kl_test`, `api_test`, the tokenizer check in `tests/end_to_end/`, [Nano checks](#nano-checks) | free-running |
 | 6 | `batch_test`, `pack_test`, `hugetlb_kv_ckpt_test`, `qwen4exp_hugetlb_kv_ckpt_test`, `api_test`'s drafting and swap cases | two runs, worker counts |
+
+### Live placement
+
+`tests/host/test_reshard.py` exercises the control protocol and page references without a device.
+`drain_test` checks the transfer paths with two device orders and overwrites retired buffers
+to test recovery under RAM and device memory pressure.
+For a native round trip, set `ENGINE_RESHARD_MODEL` to a supported model path and `ENGINE_GPUS` to
+two PCI addresses. Run `pytest tests/end_to_end/test_live_placement.py` with both cards reserved.
+The model must fit on either card alone, with host spill and enough free huge pages for the arena.
+The test takes each card out and puts it back with two slots and three requests. It checks the final
+event counts and the process lifetime. To exercise different budgets, set
+[`ENGINE_GPU_LIMITS`](OPTIONS.md). Set `ENGINE_NO_P2P=1` to exercise host staging between cards.
+
+Set `ENGINE_RESHARD_MIXED_MODEL` to run the capacity test in the same file. Choose two unequal
+budgets that leave experts in RAM with equal cuts and let the larger rank hold more with unequal
+cuts. Both configurations must fit without disk spill. The test compares useful expert bytes at
+load, checks the corresponding drop in RAM, reverses the pair twice and decodes in each order.
+It does not require the model to fit on a single card.
+
+### Nano checks
+
+`tools.check_nano` verifies the [pinned files](MODEL_FILES.md#nemochonk-nano) and plans a placement on the
+selected cards. Run one case at a time. The default is one card. To hash the files outside a card reservation,
+write an identity cache and reuse it only on the same trusted machine:
+
+```sh
+python -m tools.check_nano --offline --model "$FLASH_NANO_DIR" --write-identities checked.json
+python -m tools.check_nano --model "$FLASH_NANO_DIR" --identities checked.json --dump before.bin
+python -m tools.check_nano --model "$FLASH_NANO_DIR" --identities checked.json --before before.bin --dump after.bin
+```
+
+The default case scores the target alone, from the indexed checkpoint or the MXFP4 GGUF. It reports each
+segment and the four text segments together. The [Nano reference](measurements/REFERENCE_OUTPUTS.md)
+has no absolute gate. `--before` compares matched positions and requires an identical dump, including
+the agent segment. `--prefix N` consumes the first N tokens through the prompt path and scores the suffix.
+Use the same prefix and placement on both runs.
+
+For indexed checkpoints, `--case slots` checks replay, checkpoints and page reuse. `--case mtp` exercises
+the embedded NextN head. It checks that an untraced model refuses replay without changing any cells.
+`--case history` uses the first 2,056 tokens from the pinned set to cross the sparse attention boundary.
+It compares committed NextN K/V, index keys and full logits with independent replay from the target's
+final residuals. With a reserved arena, the native checks keep every arena piece in huge pages and
+place excess experts on disk.
+
+`--case share` fills the KV pool, lends the released blocks to experts and checks the cache after
+sleep and wake. It needs a whole KV pool and enough host experts to lend blocks.
+`--case dflash --dflash DIR` accepts zero or three of seven proposals and checks
+the committed recurrent state and KV against serial replay, including after sleep and wake. With a
+[vocabulary map](MODEL_FILES.md#a-smaller-dflash-output-vocabulary) it also checks the draft IDs.
+`--streamed` keeps eight KV cells per slot for slots, MTP or DFlash. Pass `--cards N` for a
+[larger group](OPTIONS.md#card-groups).
 
 ## Tolerances
 
@@ -67,6 +118,19 @@ says otherwise.
 | The same for Qwen4 (`qwen4_kl_test`) | mean KL at most 0.120, top-1 agreement at least 88.5% | set for UD-Q4_K_XL, which gives 0.106 and 89.7% in the engine and 0.108 and 89.2% in llama.cpp ([record](measurements/MEASUREMENTS.md#2026-12-24-kl-qwen4-llamacpp)). UD-Q6_K_XL is held to the same gate |
 
 ## Test data
+
+`qwen4_api_test` selects its greedy tokens from GGUF metadata and the first routed gate's encoding.
+The check runner verifies the shards and passes the expected quant as `QWEN4_API_QUANT`.
+A mismatch fails before the first device load.
+
+The token IDs in `core/tests/api_test.c` use llama.cpp
+[b13597](https://github.com/ggml-org/llama.cpp/commit/cbaade73f34790b5c1df0127cb878bc1bc81e974),
+CPU greedy sampling on each pinned UD-Q4_K_XL and UD-Q6_K_XL file. Use the rendered prompt IDs
+there, a fresh 512-token context for each prompt, no extra BOS, and no eager mmap prefetch.
+The code prompt checks the common 13-token prefix. At the next token the reference branches
+differ. Feed each quant's first 14 tokens to check its remaining 18, both whole and in windows.
+The arithmetic prompt checks all 16 reference tokens. Replays compare all 32 code tokens from
+the same placement.
 
 From a clean checkout, choose a model directory on a filesystem that supports direct reads
 ([MODEL_FILES.md](MODEL_FILES.md)). These commands need no GPU. The download includes both Qwen4
@@ -115,7 +179,8 @@ and [Apache 2.0 for Qwen4](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/849378
 | Long-position references: `long-set.jsonl`, `flash-next-long-bf16.bin` and `qwen4-long-bf16.bin` | committed, `reference/long/` ([REFERENCE_OUTPUTS.md](measurements/REFERENCE_OUTPUTS.md#the-long-position-references)) | `tools.check_long`, `kl_test --long` |
 | Flash-Next encoder rows | `reference/vision` | CMake; the runner accepts `FLASH_REF_DIR/vision` after checking the pins |
 | Qwen4 encoder rows | `reference/qwen4/vision` in the checkout | absolute path from CMake |
-| The model | the machine, `/models` in the container ([MODEL_FILES.md](MODEL_FILES.md)) | `FLASH_MODEL_DIR`, default `/models` |
+| The model | the machine, `/models` in the container ([MODEL_FILES.md](MODEL_FILES.md)) | `FLASH_MODEL_DIR`, default `/models`. Set `NGRAM_TEST_HUGE=1` for `ngram_test` to require reserved huge pages for the whole table, rounded up to GiB |
+| [Nano image projector](MODEL_FILES.md#nemochonk-nano) | indexed checkpoint or ggml-org mmproj; headers only | `FLASH_NANO_DIR` or `FLASH_NANO_MMPROJ` for `nemochonk_projector_test` |
 | NemoChonk Nano's checkpoint | the machine ([what it holds](model/nemochonk_inventory.md)) | `FLASH_NANO_DIR`; without it the tests that need it skip |
 | DeepSeek-V4.1-Flash's first GGUF shard, for `tests/end_to_end/deepseek41/` | the machine | `DEEPSEEK41_MODEL_DIR`, no default |
 
@@ -264,7 +329,9 @@ A change that adds or changes a kernel:
 
 1. adds a level-3 test against ggml or a scalar reference, at the model's shapes, with its type's tolerance;
 2. runs the existing level 4-6 tests and says they passed;
-3. if it claims to be faster, runs level 7 and links its row in [MEASUREMENTS.md](measurements/MEASUREMENTS.md);
+3. if it claims to be faster, runs level 7, reports the results in the pull request and links any
+   [published results](adr/0129-which-measurements-to-publish.md) to their rows in
+   [MEASUREMENTS.md](measurements/MEASUREMENTS.md);
 4. lists in its commit message the commands run, the counts passed and skipped, and the largest error per test.
 
 ## Testing the comparison without cards
@@ -311,6 +378,11 @@ script. Before importing local packages, the standalone script checks that its s
 initializers, and its reference inputs are regular tracked files in the clean runner checkout. The runner supplies
 the prompts, request definitions, long inputs and dependency lock. All three checkouts must be clean. `--b`
 overrides the current directory.
+
+[`tools/verify_inputs.json`](../tools/verify_inputs.json) lists the comparison tools by module name.
+The runner checks `import` and `shared` modules before importing them and tracks the separate `worker`
+script. The serving comparison ignores `import`, `worker` and other `offline` tools. It counts changes
+to `shared` modules and unlisted tools.
 
 Use the package form only in an already trusted checkout. Python runs `tools/__init__.py` before `-m tools.verify`
 or `import tools.verify` can check it. Creating and loading a plan both reject linked sources, but those checks
@@ -367,6 +439,9 @@ when the change does not need paired timings for them.
 | `long` | one-slot | one 255017-token prompt, 256 tokens out |
 | `long-two` | deployed | two near-full prompts at once, 512 tokens out each |
 | `one-card` | one-card | gpqa-1 alone, then gpqa-1 and edit-py at once on the first selected device |
+
+The `fixed` scenario disables [adaptive DFlash verification](DESIGN.md#one-writer) and
+[early lookup](DESIGN.md#lookup). Judge changes to these policies in a deployed comparison.
 
 `--claim decode`, `prompt` or `near-full` records the objective and makes the scenario that judges it mandatory.
 `--rounding` records that paired KL is required. `--skip SCENARIO=REASON` leaves a scenario out and records the
@@ -475,6 +550,8 @@ for diagnosis. A separate process records when it detects the runner's exit. Whe
 the time charge runs through that detection, excluding any later wait. Without a detection record the
 runner charges time through the next reservation. In this mode it always charges swap through the next reservation.
 Recovery requires the original host and boot, a recorded starting point and continuous counters.
+The last reservation's closing host check must pass even when all tests passed. Missing or reconstructed
+totals leave the report incomplete. A failed host check or a breached swap limit fails verification.
 
 Each `block-<block>-attempt-<attempt>` directory holds `start.json`, append-only `events.jsonl`, server logs,
 per-leg cache directories and the attempt's `outcome.json`. Only complete blocks get `receipt.json` and a
@@ -606,6 +683,9 @@ file blocks recovery. Free memory is checked afresh and stays outside the compar
 
 ## Checking a change
 
+Before a pull request, the [optional benchmark](BENCHMARKS.md) times one idle server. Use `-r 1` for a quick
+check or the default five passes to see how much the results vary. Neither replaces a test level.
+
 [`tools/check.py`](../tools/check.py) runs levels 2 to 7 for one change, from its checkout (B) against main's
 checkout (A), and stops at the first failure. Both trees are built first. Each run is a fresh server through
 `/v1/chat/completions`, greedy, and the A arm runs inside the check, so nothing waits on stored results from main.
@@ -671,8 +751,8 @@ Pass `--fixture-manifest manifest.json --fixture-root bundle --identities identi
 The default inputs also accept `--identities` alone. Pass the first GGUF shard under its published name.
 Preflight checks every model shard and selected drafter for CTest and both servers against the download pins.
 This covers the embedded tokenizer, template and any embedded MTP head even with `--no-draft`.
-A loose MTP head needs the exact flat manifest and every tensor. DFlash needs the pinned config and weights; the optional
-Qwen4 `draft-vocab.u32` has no pinned calibration and blocks the check.
+A loose MTP head needs the exact flat manifest and every tensor. DFlash needs the pinned config and weights.
+For both Flash-Next and Qwen4, `draft-vocab.u32` has no pinned calibration and blocks the check.
 Repeat `--fixture-case ID` to select cases (default: all). The root defaults to `FLASH_REF_DIR` or `reference/`.
 Both profiles require `.grid`, `.u8` and `.emb` files for `img8`, `img64`, `img192`, `img252`, `img4096`,
 `vid64` and `vid252`. The runner pins the reference manifest, including both projector hashes.
@@ -774,7 +854,9 @@ verdict or repeat. Unknown inputs count as changed. A missing drafter observatio
 
 The `fixed` group uses a 1% margin on total request time. Each leg starts a new server. Window prices
 are seven units plus the row count. Expert swaps run at prompt end and every four plans when eligible,
-never in idle time. The scheduler keeps its initial costs and ignores saved prices and measured times.
+never in idle time. A [deferred exchange](adr/0108-skip-busy-exchanges.md) makes the timing
+inconclusive even if both arms skip the same number of rounds.
+The scheduler keeps its initial costs and ignores saved prices and measured times.
 The engine can still evict idle slots from the resident KV cache by age.
 The swap ring can return spare memory after it has held more than it needs for 300 seconds.
 This check misses self-tuning, parallel requests, long prompts, one-card operation and memory pressure.
@@ -920,7 +1002,9 @@ python -m tools.check_report check-one --format pr --head abc1234
 
 Repeat `--also` to include more checks. Each keeps its own results. The optional `--inventory` file lists the
 expected tests in order for each CTest step, for example `{"gpu":["ze_smoke_test"],"edges":["encoder_test"]}`.
-It applies to all directories. Without it, the report marks the test selection as unknown.
+It applies to all directories and adds to the tests required by each saved check. The report uses the saved
+CTest and encoder results, including blocked tests. For older checks with only text logs, the selection is
+unknown unless you supply an inventory.
 
 Choose an `--out` directory outside the saved checks. Keep `report.json` and `summary.md` private. Only `pr.md`
 is for publication. `--format pr` prints that same Markdown and needs no output directory. Pass the pull request's
@@ -973,18 +1057,23 @@ advances. It does not log scores for forced input rows or for guessed tokens emi
 Engine interface cannot force a token other than the model's sample. For a lone writer the same flag logs
 `DEPTH` followed by the slot, the number of tokens already generated and the draft length requested before
 the probability cutoff. For a lone DFlash decode block, `VERIFY` gives the slot, tokens already
-generated, drafts verified, drafts accepted and the sampled probabilities of all proposed drafts
-before any prefix cut (for diagnostics and acceptance-rate auditing; it does not log raw logit gaps,
-entropies, token IDs or match estimates). `OUTCOME` gives the same slot and generation count, the
-number of tokens emitted in this round and the first omitted draft's outcome (1 for a match, 0 for
-a mismatch, -1 if unknown). An emitted bonus can reveal that outcome even when it ends the request.
-Count at most the emitted positions when interpreting `VERIFY`; the target may score past a stop token.
-Use an explicit depth of seven to collect full proposals and their outcomes. Time runs with
-diagnostics off.
+generated, drafts verified, drafts accepted and the sampler probabilities of the drafts before any
+verification cut. This includes the first below-floor pick if the verifier checked it. A plain step
+can report zero verified with probabilities still present. The line has no token IDs or match estimates.
+`OUTCOME` gives the same slot and generation count, the number of tokens emitted and whether the first
+draft omitted by the verifier matched (1 for a match, 0 for a mismatch, -1 if unknown). A pick withheld
+by the probability floor is not an omitted draft. An emitted bonus can reveal the outcome even when it
+ends the request. Use the emitted count to bound acceptance: the target may score past a stop token.
+Match records by slot and generation count. A `DEPTH` need not have a `VERIFY`: lookup can replace
+the proposal, for example, or another writer can join before verification.
 
-[`tools.verify_live`](../tools/verify_live.py) holds the adapters that turn a live `Engine` tape, measured request
-results and binary hashes into `RunEvidence`, `ImageSample` and `OverheadSample` records without filling missing
-observations. `EngineTape` requires drafting off. It refuses a configuration with a drafter, and it also raises if
+To check the whole DFlash proposal for a lone writer, set `engine_config.draft_max` to seven.
+This disables adaptive verification and early lookup. Probability stops and ordinary lookup still
+apply. Time runs with diagnostics off.
+
+[`tools.verify_live`](../tools/verify_live.py) records a live `Engine` tape as `RunEvidence` and converts measured
+image requests to `ImageSample`. Pass timing samples and the binary hash to `verify_costs.OverheadSample` directly.
+`EngineTape` requires drafting off. It refuses a configuration with a drafter, and it also raises if
 the engine's draft counters move during a run, so an engine opened elsewhere with drafting cannot pass. With drafting
 off there is no guessed-token state or proposal, so those fields are recorded as observed empty. Processed and
 prefill rows come from the engine's prompt-row counters, prompt pieces from the row counts of the engine's

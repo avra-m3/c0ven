@@ -10,29 +10,17 @@
 #include <vector>
 
 #include "api/model.h"
+#include "gguf_writer.h"
 #include "load/gguf.h"
 #include "models/open.h"
 #include "test_util.h"
 
 namespace {
 
-struct Writer {
-  std::vector<uint8_t> b;
-  template <class T>
-  void put(T v) {
-    const auto *p = reinterpret_cast<const uint8_t *>(&v);
-    b.insert(b.end(), p, p + sizeof v);
-  }
-  void str(const std::string &s) {
-    put<uint64_t>(s.size());
-    b.insert(b.end(), s.begin(), s.end());
-  }
-};
-
 // A GGUF version 3 file of no tensors: a number and an array of strings, then general.architecture when arch is
 // not empty.
 void write_gguf(const std::string &path, const std::string &arch, uint32_t width = 0, bool width_first = false) {
-  Writer w;
+  test::GgufWriter w;
   w.put<uint32_t>(0x46554747u);
   w.put<uint32_t>(3);
   w.put<uint64_t>(0);
@@ -63,6 +51,32 @@ void write_gguf(const std::string &path, const std::string &arch, uint32_t width
   std::fclose(f);
 }
 
+void check_bounds(const std::string &path, uint32_t alignment, uint64_t offset, uint64_t width, uint64_t rows) {
+  test::GgufWriter w;
+  w.put<uint32_t>(0x46554747u);
+  w.put<uint32_t>(3);
+  w.put<uint64_t>(1);
+  w.put<uint64_t>(1);
+  w.str("general.alignment");
+  w.put<uint32_t>(4);
+  w.put(alignment);
+  w.str("x");
+  w.put<uint32_t>(2);
+  w.put(width);
+  w.put(rows);
+  w.put<uint32_t>(QT_F32);
+  w.put(offset);
+  w.b.resize(256);
+  FILE *f = std::fopen(path.c_str(), "wb");
+  EXPECT(f && std::fwrite(w.b.data(), 1, w.b.size(), f) == w.b.size(), "write bounds fixture");
+  std::fclose(f);
+  try {
+    engine::GgufModel model(path);
+    EXPECT(false, "accepted invalid alignment or tensor range");
+  } catch (const std::runtime_error &) {
+  }
+}
+
 // The message open_model throws, or "" when it does not throw.
 std::string open_error(const std::string &path) {
   try {
@@ -80,6 +94,19 @@ int main() {
   EXPECT(mkdtemp(dir), "mkdtemp");
   const std::string d = dir;
 
+  using namespace engine::native;
+  constexpr auto match = [](const Source &) { return true; };
+  const Factory both[] = {{"one", match, nullptr}, {"two", match, nullptr}};
+  const engine::GgufIdentity header{"mock", {}};
+  const Source mock{d, &header, nullptr};
+  EXPECT(&select(mock, {both, 1}) == both, "one match");
+  try {
+    select(mock, both);
+    EXPECT(false, "two matches");
+  } catch (const std::runtime_error &error) {
+    EXPECT(std::string(error.what()).find("ambiguous") != std::string::npos, "ambiguous match");
+  }
+
   // The first shard alone gives the architecture: the others are never opened.
   const std::string ds = d + "/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00001-of-00006.gguf";
   write_gguf(ds, "deepseek41");
@@ -89,6 +116,11 @@ int main() {
          e.c_str());
 
   const std::string qw = d + "/one.gguf";
+  check_bounds(qw, 0, 0, 1, 1);
+  check_bounds(qw, 32, UINT64_MAX, 1, 1);
+  check_bounds(qw, 32, UINT64_MAX - 130, 1, 1);
+  check_bounds(qw, 32, 0, 1ull << 62, 1);
+  check_bounds(qw, 32, 0, 1ull << 63, 2);
   write_gguf(qw, "qwen4exp");
   EXPECT(engine::gguf_architecture(qw) == "qwen4exp", "architecture after other keys");
 
@@ -99,6 +131,9 @@ int main() {
     write_gguf(qw, "qwen4exp", 2560, width_first);
     EXPECT(engine::model_key(qw) == "qwen4exp", "Flash-Next keeps its implementation");
   }
+  write_gguf(qw, "nemochonk");
+  EXPECT(engine::model_key(qw) == "nemochonk", "Nano GGUF dispatch");
+  EXPECT(open_error(qw).find("nemochonk.embedding_length") != std::string::npos, "missing Nano GGUF metadata");
   const std::string none = d + "/none.gguf";
   write_gguf(none, "");
   EXPECT(open_error(none).find("no general.architecture") != std::string::npos, "a file without the key");

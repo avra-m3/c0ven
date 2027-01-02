@@ -13,6 +13,7 @@
 
 using engine::Candidate;
 using engine::sample_p;
+using engine::sample_token;
 
 namespace {
 
@@ -42,6 +43,19 @@ int main() {
     EXPECT(tok == 10 && std::fabs(p - 1.0 / sum) < 1e-12, "greedy: %d %g", tok, p);
   }
 
+  {
+    EXPECT(sample_token(c, greedy(), 0, {}) == 10, "greedy target");
+    EXPECT(sample_token({}, greedy(), 0, {}) == engine::kNoToken, "empty target");
+    std::vector<Candidate> wide;
+    for (int i = 0; i < 97; ++i) wide.push_back({i, -i * 0.01f});
+    auto s = greedy();
+    s.temperature = 0.7f;
+    s.top_p = 0.9f;
+    s.top_k = 0;
+    for (uint32_t i = 0; i < 32; ++i)
+      EXPECT(sample_token(wide, s, i, {}) == sample_p(wide, s, i, {}).first, "wide nucleus target");
+  }
+
   // Keep the probability under the request's sampler, only for picks actually proposed.
   {
     auto top = greedy();
@@ -55,6 +69,13 @@ int main() {
     EXPECT(proposals.pick(0, 1, {{1, 0}, {2, 0}, {3, 0}}) == engine::kNoToken, "probability stop");
     EXPECT(ds[0].count == 1 && ds[0].confidence[0] == 0.5,
            "greedy confidence or rejected token recorded");
+    EXPECT(ds[0].stopped == engine::kNoToken, "kept a pick at a hard floor");
+    ds[0].agreement = 0.5;
+    ds[0].keep_stop = true;
+    EXPECT(proposals.pick(0, 1, {{1, 0}, {2, 0}, {3, 0}}) == engine::kNoToken &&
+           ds[0].count == 1 && ds[0].stopped == 1 && ds[0].confidence[1] == 1.0 / 3 &&
+           ds[0].match[1] > 0 && ds[0].match[1] < 1 && ds[0].previous == 10,
+           "the stopped pick must stay outside the proposal");
     EXPECT(ds[1].count == 1 && ds[1].confidence[0] == 1, "missing top-k in sampled confidence");
     const double tied_match = ds[1].match[0];
     EXPECT(proposals.pick(1, 1, tied) == 10 && ds[1].match[1] < tied_match, "ignored repeated draft");
@@ -156,6 +177,7 @@ int main() {
     EXPECT(throws([&] { sample_p(all_nan, greedy(), 0, {}); }), "all-NaN greedy");
     EXPECT(throws([&] { sample_p(one_nan, s, 0, {}); }), "mixed NaN");
     EXPECT(throws([&] { sample_p(one_inf, s, 0, {}); }), "Inf logit");
+    EXPECT(throws([&] { sample_token(one_inf, greedy(), 0, {}); }), "greedy target skipped validation");
     std::vector<engine::DraftSampling> ds{{s, {}}};
     engine::SampleProposals proposals(ds, 0.5);
     EXPECT(throws([&] { proposals.pick(0, 0, all_nan); }), "SampleProposals rejects NaN");

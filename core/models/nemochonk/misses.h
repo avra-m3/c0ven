@@ -2,12 +2,12 @@
 #pragma once
 
 #include <chrono>
-#include <future>
 #include <memory>
 #include <span>
 #include <vector>
 
 #include "models/nemochonk/residency.h"
+#include "util/serial.h"
 
 namespace engine::nemochonk {
 
@@ -20,15 +20,14 @@ struct MissStats {
     std::chrono::steady_clock::time_point begin, end;
   };
   uint64_t disk_bytes = 0;  // aligned read spans
-  uint64_t disk_experts = 0, host_experts = 0;  // distinct IDs
   double disk_seconds = 0, disk_wait_seconds = 0, cpu_seconds = 0;
   std::vector<Interval> disk, cpu;  // prefetch batches and CPU products; may overlap
 };
 
 class Misses {
  public:
-  // Exclusive use of two separate pools (CPU and backing's reader) until the future completes.
-  Misses(CpuExperts &cpu, DiskBacking &backing, bool split_host = false);
+  // Exclusive use of two separate pools (CPU and backing's reader) through completion.
+  Misses(CpuExperts &cpu, DiskBacking &backing, bool split_host = false, uint32_t cut = 0);
   ~Misses();
 
   // One layer indexed by expert ID. Starts the first reads before the activations arrive.
@@ -39,7 +38,7 @@ class Misses {
 
   // Host BF16 [rows,768] to unweighted float [rows,10,768]. Writes only submitted ranks.
   // Keep buffers alive and get the result (or read error) before the next submit.
-  std::future<MissStats> execute(const uint16_t *input, float *output);
+  Completion<MissStats> execute(const uint16_t *input, float *output);
   // Same buffers as execute. The caller services an already submitted GPU step.
   MissStats compute(const uint16_t *input, float *output);
 
@@ -47,8 +46,12 @@ class Misses {
   struct Pending;
   CpuExperts &cpu_;
   DiskBacking &backing_;
+  const ExpertPartition parts_;
+  const CpuProduct whole_, half_;
+  std::unique_ptr<CpuProduct> other_;
   bool split_host_ = false;
   std::unique_ptr<Pending> pending_;
+  SerialWorker<MissStats> worker_;
 };
 
 }  // namespace engine::nemochonk

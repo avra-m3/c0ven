@@ -26,8 +26,9 @@ static double abs_error(double got, double want, const char *tensor, size_t i) {
 int main() {
   if (test::gpus() == 0) return test::no_gpu();
   ze::Runtime rt;
-  if (rt.cards()[0].is_hpg()) return test::skip("chunked FP16 XMX GDN requires Xe2");
   ze::Library lib(rt);
+  if (!lib.has_module(0, "qwen4exp_gdn_chunk"))
+    return test::skip("chunked FP16 XMX GDN module unavailable for this card");
   ze::List list(rt, 0, ze::List::immediate);
 
   ze_kernel_handle_t k_conv = lib.get(0, "qwen4exp_gdn_chunk", "p_gdn_conv_norm_f16");
@@ -199,6 +200,24 @@ int main() {
     runs[2] = {7, 1, 1, 193};
     runs[3] = {};
     check("multi_run_2");
+
+    // No QK contribution. The same lane sees (a,b,0) and (0,b,a). Both must add a*a to the rounded
+    // b*b in one FMA. Reversing the first pair changes the FP16 result for column 16.
+    constexpr uint32_t pitch = heads * D;
+    runs[0] = {2, 0, 0, 0};
+    std::fill_n(u16, 2 * nch, 0);
+    std::fill_n(gb, 4 * heads, 0.f);
+    std::fill_n(wu16, 4 * pitch, 0);
+    std::fill_n(raw16, 2 * pitch, 0);
+    std::fill_n(z16, 2 * pitch, 0);
+    std::fill_n(norm, D, 1.f);
+    o16[16] = o16[pitch + 16] = 0;
+    raw16[0] = raw16[pitch + 32] = ggml_fp32_to_fp16(150.f / 256);
+    raw16[16] = raw16[pitch + 16] = ggml_fp32_to_fp16(215.f / 256);
+    list.launch(k_intra, {u16, nch, gb, wu16, uint64_t{2}, keys, heads, runs, raw16, z16, norm, o16}, heads, 1, 1, 64);
+    list.synchronize();
+    EXPECT(o16[16] == o16[pitch + 16] && o16[16] != 0, "WY RMS rounding: %04x vs %04x", o16[16], o16[pitch + 16]);
+
     for (void *p : {(void *)runs, (void *)o16, (void *)raw16, (void *)state, (void *)norm, (void *)z16, (void *)gam,
                     (void *)kt16, (void *)wu16, (void *)u16, (void *)gb, (void *)conv_st, (void *)w_conv, (void *)m})
       rt.free(p);

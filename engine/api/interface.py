@@ -15,14 +15,19 @@ A plan carries only changes.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 import numpy as np
 import numpy.typing as npt
+
+import protocol
+
+if TYPE_CHECKING:
+    from engine.memory_plan import MemoryPlan, PlanOptions
 
 PAGE_CELLS = 4
 """Cells per KV page: one indexer block (DESIGN.md, section 4). Also in the layout header the core and kernels share."""
@@ -128,11 +133,34 @@ class Tensor:
 
 
 @dataclass(frozen=True, slots=True)
+class Rank:
+    """One GPU's placement. pci is a full domain:bus:device.function address, or empty for device order
+    at open. limit is the memory ceiling in bytes before reserve (zero: reported size). ff, keys and
+    vocab count local expert channels, recurrent key groups and output rows. Zero selects the equal split.
+    """
+
+    pci: str = ""
+    limit: int = 0
+    ff: int = 0
+    keys: int = 0
+    vocab: int = 0
+    group_id: int = 0
+    """One-based group number in layer order; zero selects automatic grouping."""
+    stage_peer: bool = False
+    """Whether this rank stages the other rank's expert channels for prompt misses. Derived from the model and cut."""
+    ff_alignment: int = 0
+    ff_min: int = 0
+    """Joint block/tile alignment and minimum local width of an explicit expert cut, in channels."""
+
+
+@dataclass(frozen=True, slots=True)
 class OpenConfig:
-    """What `open` is given: the files, the tensor table and the memory plan, all decided in Python."""
+    """What `open` is given: the files and the memory plan. The core reads its own tensor table."""
 
     shard_paths: tuple[str, ...]
-    tensors: tuple[Tensor, ...]
+    tensors: Sequence[Tensor]
+    """For inspection only. First access can reread the model headers and raise OSError or ValueError.
+    Keep the model files in place and unchanged while using this config."""
     slots: int
     max_context: int
     pages: int
@@ -145,12 +173,14 @@ class OpenConfig:
     deterministic: bool = False
     """ADR-0016's switches: no PCIe share of the misses, no adaptive swaps, no prefetching."""
     fixed_work: bool = False
-    """Single-request check: use fixed costs and swap intervals. Report the plan hash."""
+    """Use fixed costs and swap intervals and report the plan hash for one request.
+    Disable early lookup and adaptive DFlash verification.
+    """
     draft_dir: str = ""
     """The drafter, a directory or a file as the model's setup finds it (models/<arch>/setup.py); empty: no
     drafting."""
     vision_path: str = ""
-    """The image encoder's file (the mmproj GGUF, spec/MODEL_VISION.md); empty: no images."""
+    """Image encoder file or checkpoint directory; empty: no images."""
     ngram_in_ram: bool = False
     """Read the whole n-gram table into RAM at open, and serve every row from it."""
     reserve_bytes: int = 0
@@ -171,26 +201,46 @@ class OpenConfig:
     max_cards: int = 0
     """Cards to use (1 to ENGINE_MAX_CARDS); 0 lets the core use up to ENGINE_MAX_CARDS."""
     hugetlb_vision: bool = False
-    """Allow up to 1 GiB of spare reserved pages for packed Qwen4 image weights on supporting builds."""
+    """Allow spare reserved pages for packed image weights on supporting builds."""
     private_prefix_tail: bool = False
     """Require a model with a writable last prefix page or fail at open. False leaves the choice to the model."""
+    serial_prompt: bool = False
+    """Use one target step per prompt token. Requires prompt_chunk=0 and no image encoder."""
     prompt_chunk: int = 0
     """Rows per native prompt pass at most, a multiple of 64 that fits in uint32. Zero uses the core default."""
-    fixed_placement: bool = False
-    """Keep the cached experts fixed. No adaptive swaps, KV lending or CPU work on rare prompt experts (ADR-0105)."""
+    arena_huge_pieces: int = 0
+    """Cap in 1 GiB pieces when hugetlb_arena is true. Zero permits as many as fit."""
+    host_experts: tuple[int, ...] = ()
+    """Host expert caps in routed layer order; the rest outside VRAM stay on disk. Empty uses the model's default."""
     routing_profile: bytes = b""
     """Model-specific placement data consumed at native open. Empty lets the core choose its profile."""
     draft_max: int = 0
-    """Draft layer's proposal limit per slot per round, 1-7. Zero uses the default (MTP: 3, DFlash 2: up to 7).
-    A lone writer's lookup may propose up to 7 even with a lower limit (ADR-0041). For DFlash 2 a nonzero limit
-    disables confidence-based prefix selection for a lone writer. Shared rounds then pool timings across writer
-    counts, price CPU expert misses per row and can skip drafting without two plain-step timings or a predicted
-    2% speed gain."""
+    """Draft layer's proposal limit per slot per round, 1-7. Zero uses the default (MTP: 3, DFlash 2: 7 for one writer).
+    For DFlash 2 a nonzero limit disables early lookup and adaptive verification for a lone writer.
+    Ordinary lookup may still offer up to 7 drafts (ADR-0041). Shared rounds then pool timings across writer counts,
+    price CPU expert misses per row and can skip drafting without two plain-step timings or a predicted 2% speed gain.
+    Values outside 0 to 7 raise EngineError at native open."""
+    replan: Callable[[PlanOptions], MemoryPlan] | None = field(default=None, compare=False, repr=False)
+    """Size a new placement from the open model's metadata. Raise PlanError if it cannot fit.
+    Lives with the engine, not in the serialisable memory accounting sent between processes."""
+    prepare: Callable[[OpenConfig], OpenConfig] | None = None
+    """Optional one-time file adapter at native open. Return a config for the planned layout or raise
+    OSError or ValueError. Planning and warm wake never run this hook."""
+    image_layout: protocol.ImageLayout = protocol.IMAGE_LAYOUT
+    """Patch and token layout the model expects for images, including any row terminators."""
+    experts_per_layer: int | None = None
+    """Limit on target experts cached per layer, including zero. None lets the core use spare KV memory."""
+    page_classes: int = 0
+    """Physical KV page classes for explicit live placements. Zero uses the model default at open."""
+    ranks: tuple[Rank, ...] = ()
+    """Ordered GPU selection and tensor widths, one per active device. Empty keeps native defaults."""
+    card_memory_bytes: int = 0
+    """Limit each card to this many bytes before the core's reserve; 0: use its reported memory."""
 
 
 @dataclass(frozen=True, slots=True)
 class EngineFacts:
-    """What `open` reports."""
+    """What `open`, wake or a successful reshuffle reports."""
 
     cards: int
     slots: int
@@ -199,10 +249,7 @@ class EngineFacts:
     checkpoints: int
     experts_cached: int
     vram_used: tuple[int, ...]
-    vram_free: tuple[int, ...]
     host_pinned: int
-    timing_fd: int
-    """The memfd of the timing region, for the attach tool (DESIGN.md, section 7); -1 if none."""
     version: str
     image_tokens_max: int = 0
     """The most tokens an image may have; 0: no images."""
@@ -243,38 +290,50 @@ class EngineFacts:
     """Experts per layer the core keeps room for with the whole KV pool backed; None: not reported."""
     private_prefix_tail: bool = False
     """The last prefix page must be writable even when full."""
+    image_layout: protocol.ImageLayout | None = None
+    """Patch and merge sizes of the opened encoder. None keeps OpenConfig's layout."""
+    placement: tuple[dict[str, object], ...] = ()
+    """Native rank ranges and memory in active device order. Empty if unavailable."""
+    migration: dict[str, object] | None = None
+    """Additional workspace and device peaks in bytes reported by the last live change only."""
 
-
-IMAGE_PATCH_BYTES = 768
 
 CORE_RESERVE = 2**30
 """The device memory per card the core does not count on, by default (engine_config.reserve_bytes)."""
-"""One frame of a patch: 16 x 16 pixels, 8-bit RGB, channel, row, column (spec/MODEL_VISION.md, section 2.2)."""
 
 
 @dataclass(frozen=True, slots=True)
 class Image:
     """An image, or a pair of a video's frames, in a prompt: its block of tokens starts at prompt index `first`;
-    `pixels` holds its grid_h x grid_w patches in the encoder's order (merge windows row-major, each window's four
-    patches row-major), each `frames` x 768 bytes, frame by frame. `frames` is 1 for a still image, whose block holds
-    `<|image_pad|>`, and 2 for a frame pair, whose block holds `<|video_pad|>` (spec/MODEL_VISION.md, section 6)."""
+    `pixels` holds its grid_h x grid_w patches in the encoder's order (merge windows row-major, each window's
+    patches row-major), each `frames` x `layout.patch_bytes` bytes. `frames` is 1 for a still image, 2 for video.
+    `layout` selects the patch size and any row terminators in the prompt."""
 
     first: int
     grid_h: int
     grid_w: int
     pixels: bytes = field(repr=False)
     frames: int = 1
+    layout: protocol.ImageLayout = protocol.IMAGE_LAYOUT
+
+    @property
+    def span(self) -> int:
+        """Prompt tokens including any row terminators."""
+        return self.layout.span(self.grid_h, self.grid_w)
 
     @property
     def tokens(self) -> int:
-        return (self.grid_h // 2) * (self.grid_w // 2)
+        return (self.grid_h // self.layout.merge) * (self.grid_w // self.layout.merge)
 
     def check(self) -> None:
-        if self.grid_h <= 0 or self.grid_w <= 0 or self.grid_h % 2 or self.grid_w % 2:
-            raise ValueError(f"an image's grid must be even and not empty, not {self.grid_h} x {self.grid_w}")
+        merge = self.layout.merge
+        if self.grid_h <= 0 or self.grid_w <= 0 or self.grid_h % merge or self.grid_w % merge:
+            raise ValueError(f"an image needs whole {merge} x {merge} windows, not {self.grid_h} x {self.grid_w}")
         if self.frames not in (1, 2):
             raise ValueError(f"an image has 1 frame or 2, not {self.frames}")
-        if len(self.pixels) != self.grid_h * self.grid_w * self.frames * IMAGE_PATCH_BYTES:
+        if self.frames == 2 and not self.layout.video:
+            raise ValueError("this image encoder does not read video")
+        if len(self.pixels) != self.grid_h * self.grid_w * self.frames * self.layout.patch_bytes:
             raise ValueError(
                 f"{len(self.pixels)} bytes of pixels for {self.grid_h} x {self.grid_w} patches of "
                 f"{self.frames} frame(s)"
@@ -296,7 +355,7 @@ def prefix_key(prompt: tuple[int, ...], images: tuple[Image, ...]) -> tuple[int,
     key = list(prompt)
     for im in images:
         mark = -1 - im.digest()
-        key[im.first : im.first + im.tokens] = [mark] * im.tokens
+        key[im.first : im.first + im.span] = [mark] * im.span
     return tuple(key)
 
 
@@ -412,7 +471,7 @@ class EngineStats:
     """Experts the CPU computed in them."""
     step_layers_missed: int = 0
     undrafted_steps: int = 0
-    """Of the steps, with drafting on, those whose rows were all writing: no slot had a draft to verify."""
+    """Steps with drafting on, all rows writing and no drafts verified. A proposal may have been made."""
     rounds: int = 0
     """Draft rounds: windows verifying drafts, of one slot or several."""
     round_rows: int = 0
@@ -458,8 +517,8 @@ class EngineStats:
     draft_ns: int = 0
     layer_drafts_1: int = 0
     """Of `layer_drafts`, those verified at position n of the slot's run, n from 1 to 7; `layer_accepted_n` of
-    `layer_accepted` the same. `layer_accepted_n / layer_drafts_n` is the share of runs that verified n drafts whose
-    first n were all accepted."""
+    `layer_accepted` the same. `layer_accepted_n / layer_drafts_n` is the share of runs that verified at least n drafts
+    whose first n were all accepted."""
     layer_drafts_2: int = 0
     layer_drafts_3: int = 0
     layer_drafts_4: int = 0
@@ -474,11 +533,10 @@ class EngineStats:
     layer_accepted_6: int = 0
     layer_accepted_7: int = 0
     layer_stop_max: int = 0
-    """Of `layer_runs`, those whose drafting reached `draft_max`; `layer_stop_share` those that reached the fewer
-    drafts the round's share gave the slot, or whose window held fewer rows than its drafts; `layer_stop_p` those that
-    stopped at a draft below `draft_min_p`; `layer_stop_choice` those where the core chose a shorter verification
-    prefix or a draft count below both `draft_max` and the slot's share. The rest stopped at the context's end or
-    the slot's pages."""
+    """Layer runs that reached `draft_max`, including by verifying a below-floor pick at that limit.
+    `layer_stop_share` counts runs limited by their share of rows. `layer_stop_p` counts probability stops.
+    `layer_stop_choice` counts runs cut below the slot's share, shortened by the solo verifier or with a
+    below-floor pick verified before `draft_max`. Plain steps are not layer runs."""
     layer_stop_share: int = 0
     layer_stop_p: int = 0
     layer_stop_choice: int = 0
@@ -506,15 +564,7 @@ class TimingStage(IntEnum):
     """What a timing record measures: its `stage` field."""
 
     STEP = 0
-    """A whole step on the cards; `aux` its prompt rows."""
-    CARD_WORK = 1
-    EXCHANGE = 2
-    CPU_MISS = 3
-    FLAG_WAIT = 4
-    NGRAM = 5
-    """The host's n-gram rows for the next step (DESIGN.md, section 2)."""
-    SUBMIT = 6
-    POLL = 7
+    """One timed pass. The aux field counts prompt rows."""
 
 
 class Engine(Protocol):
@@ -549,7 +599,10 @@ class Engine(Protocol):
         as one the core has answered. Raises EngineError as `load_pages`."""
         ...
 
-    def read_timing(self, max_records: int = 4096) -> TimingRecords: ...
+    def read_timing(self, max_records: int = 4096) -> TimingRecords:
+        """Remove up to max_records from bounded history, oldest first. A negative limit raises ValueError."""
+        ...
+
     def stats(self) -> EngineStats:
         """The counters since open, awake or asleep."""
         ...

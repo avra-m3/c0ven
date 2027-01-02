@@ -8,11 +8,6 @@
 #include "nano_hc.h"
 #include "step.h"
 
-__kernel void gdn_project(__global const float *m, __global ushort *x) {
-  ulong i = get_group_id(1) * get_global_size(0) + get_global_id(0);
-  x[i] = f32_to_bf16(m[i]);
-}
-
 static inline uint gdn_first(__global const StepPlan *step, uint t) {
   while (t && step->rows[t - 1].slot == step->rows[t].slot) --t;
   return t;
@@ -107,6 +102,7 @@ __kernel void gdn_gates_bf16(__global const float *a, __global const float *b, _
     gb[heads + h * GDN_U + i] = hc_gate(hc_round(b[(t * heads + h) * GDN_U + i]));
 }
 
+#ifdef ENGINE_TEST_KERNELS
 // One group per run and value head carries the column across all three updates of each row.
 REQD_SG __kernel void gdn_decode(__global const float *u, __global const float *gb, __global float *state,
                                  __global float *raw, __global const StepPlan *step, ulong stride,
@@ -139,6 +135,8 @@ REQD_SG __kernel void gdn_decode(__global const float *u, __global const float *
     barrier(CLK_LOCAL_MEM_FENCE);
   }
 }
+
+#endif
 
 REQD_SG __kernel void gdn_gated_bf16(__global const float *raw, __global const float *z,
                                      __global const ushort *norm, __global ushort *y) {

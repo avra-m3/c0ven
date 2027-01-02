@@ -27,7 +27,7 @@ import logging
 import re
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
@@ -189,41 +189,55 @@ KEEPALIVE = b": keepalive\n\n"
 """An SSE comment, which clients ignore."""
 
 
-_closing: set[asyncio.Task[None]] = set()
-"""Streams being closed, kept so the loop does not drop the tasks."""
-
-
 async def _kept_alive(events: AsyncGenerator[bytes], interval: float = KEEPALIVE_S) -> AsyncGenerator[bytes]:
-    """events, with KEEPALIVE between any two that are more than interval seconds apart."""
+    """Read one chunk at a time. A quiet source gets an SSE comment every interval seconds."""
+    loop = asyncio.get_running_loop()
+    ready, consumed = asyncio.Event(), asyncio.Event()
+    chunk: bytes | None = None
+    deadline = loop.time() + interval
 
-    async def step() -> bytes:
-        return await anext(events)
+    async def read() -> None:
+        nonlocal chunk
+        async with aclosing(events):
+            async for event in events:
+                chunk = event
+                ready.set()
+                await consumed.wait()
+                consumed.clear()
 
-    async def close() -> None:
-        await events.aclose()
+    def tick() -> None:
+        nonlocal timer
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            ready.set()
+            remaining = interval
+        timer = loop.call_later(remaining, tick)
 
-    def close_later(_: asyncio.Task[bytes]) -> None:
-        closing = asyncio.get_running_loop().create_task(close())
-        _closing.add(closing)
-        closing.add_done_callback(_closing.discard)
-
-    pending = asyncio.create_task(step())
+    # One reader owns anext and aclose. The timer checks the latest deadline only when it fires.
+    reader = asyncio.create_task(read())
+    reader.add_done_callback(lambda _: ready.set())
+    timer = loop.call_later(interval, tick)
     try:
         while True:
-            done, _ = await asyncio.wait((pending,), timeout=interval)
-            if not done:
-                yield KEEPALIVE
-                continue
-            try:
-                event = pending.result()
-            except StopAsyncIteration:
+            await ready.wait()
+            ready.clear()
+            if reader.done():
+                reader.result()
                 return
-            yield event
-            pending = asyncio.create_task(step())
+            if chunk is not None:
+                yield chunk
+                chunk = None
+                consumed.set()
+            elif loop.time() >= deadline:
+                yield KEEPALIVE
+            else:
+                continue  # A tick fired while the client was still reading the last chunk.
+            deadline = loop.time() + interval
     finally:
-        # Closing events stops the request (as in _unless_gone), whether the step was waiting or done.
-        pending.cancel()
-        pending.add_done_callback(close_later)
+        timer.cancel()
+        if not reader.done():
+            reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
 
 
 def _sse(data: JSONObject | None, event: str | None = None) -> bytes:
@@ -274,12 +288,12 @@ def create_app(
             yield piece
 
     async def render(req: generate.Request) -> generate.Prompt:
-        """The prompt; images and videos are decoded and resized on a thread of their own, to the running engine's
-        limit."""
+        """Render and tokenize off the event loop. Only media needs the running engine's geometry."""
         if not req.images and not req.videos:
-            return generate.render(model, req)
+            return await asyncio.to_thread(generate.render, model, req)
         await engine.start()
-        return await asyncio.to_thread(generate.render, model, req, engine.image_tokens_max)
+        layout = model.image_layout.from_info(engine.info)
+        return await asyncio.to_thread(generate.render, model, req, engine.image_tokens_max, layout)
 
     async def respond(
         request: Request,
@@ -292,6 +306,10 @@ def create_app(
         error_type: str = "server_error",
     ) -> Response:
         prompt = await render(req)
+        # Restart before committing stream headers. Sleep may have won the lock while this request waited.
+        if engine.status == "stopped":
+            await engine.start()
+        admitting()
         req = replace(req, max_tokens=generate.budget(engine, prompt, req.max_tokens, default_max_tokens))
         supplied = request.headers.get("x-c0ven-request-id")
         request_id = supplied if supplied and re.fullmatch(r"[A-Za-z0-9_.: -]{1,128}", supplied) else None
@@ -310,6 +328,19 @@ def create_app(
                 yield chunk
 
         return StreamingResponse(_kept_alive(events()), media_type="text/event-stream")
+
+    async def completions(request: Request) -> Response:
+        admitting()
+        body = await _body(request)
+        req, streaming, usage = openai_api.parse_completion(body, model.defaults)
+        return await respond(
+            request,
+            req,
+            "completions",
+            streaming,
+            build=lambda r: openai_api.completion_response(r, model.name),
+            stream=lambda p, _: (_sse(c) async for c in openai_api.completion_stream_events(p, model.name, usage)),
+        )
 
     async def chat_completions(request: Request) -> Response:
         admitting()
@@ -366,7 +397,11 @@ def create_app(
         return JSONResponse({"input_tokens": len((await render(req)).ids)})
 
     async def models(_: Request) -> Response:
-        modalities = ["text", "image", "video"] if engine.image_tokens_max else ["text"]
+        modalities = ["text"]
+        if engine.image_tokens_max:
+            modalities.append("image")
+            if model.image_layout.video:
+                modalities.append("video")
         model_info = {
             "id": model.name,
             "object": "model",
@@ -435,17 +470,22 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_: Starlette) -> AsyncGenerator[None]:
-        await engine.start()
-        snapshots = asyncio.create_task(log_snapshots()) if metrics_log_s > 0 else None
-        yield
-        if snapshots is not None:
-            snapshots.cancel()
-            await asyncio.wait((snapshots,))
-            await log_snapshot()  # the counters die with the process
-        await engine.close()
+        try:
+            await engine.start()
+            snapshots = asyncio.create_task(log_snapshots()) if metrics_log_s > 0 else None
+            try:
+                yield
+            finally:
+                if snapshots is not None:
+                    snapshots.cancel()
+                    await asyncio.gather(snapshots, return_exceptions=True)
+                    await log_snapshot()
+        finally:
+            await engine.close()
 
     routes = [
         Route("/v1/chat/completions", guarded(chat_completions), methods=["POST"]),
+        Route("/v1/completions", guarded(completions), methods=["POST"]),
         Route("/v1/responses", guarded(responses), methods=["POST"]),
         Route("/v1/responses/input_tokens", guarded(responses_input_tokens), methods=["POST"]),
         Route("/v1/messages", guarded(messages), methods=["POST"]),

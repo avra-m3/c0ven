@@ -34,10 +34,18 @@ std::vector<int> core_cpus() {
 Pool::Pool(unsigned workers, bool pin) {
   std::vector<int> cpus = pin ? core_cpus() : std::vector<int>{};
   const bool pinned = cpus.size() > workers;
-  for (unsigned i = 0; i < workers; i++) threads_.emplace_back([this, cpu = pinned ? cpus[i + 1] : -1] { work(cpu); });
+  try {
+    for (unsigned i = 0; i < workers; i++)
+      threads_.emplace_back([this, cpu = pinned ? cpus[i + 1] : -1] { work(cpu); });
+  } catch (...) {
+    stop();
+    throw;
+  }
 }
 
-Pool::~Pool() {
+Pool::~Pool() { stop(); }
+
+void Pool::stop() {
   {
     std::lock_guard<std::mutex> lk(mu_);
     stop_ = true;
@@ -47,9 +55,12 @@ Pool::~Pool() {
 }
 
 void Pool::drain(Job &job) {
-  uint64_t ran = 0;
-  for (uint64_t i; (i = job.next.fetch_add(1, std::memory_order_relaxed)) < job.n; ran++) (*job.fn)(i);
-  if (ran) job.done.fetch_add(ran, std::memory_order_release);
+  try {
+    for (uint64_t i; (i = job.next.fetch_add(1, std::memory_order_relaxed)) < job.n;) job.fn(i);
+  } catch (...) {
+    job.next.store(job.n, std::memory_order_relaxed);
+    std::call_once(job.failed, [&] { job.error = std::current_exception(); });
+  }
 }
 
 void Pool::work(int cpu) {
@@ -61,31 +72,45 @@ void Pool::work(int cpu) {
   }
   uint64_t seen = 0;
   for (;;) {
-    std::shared_ptr<Job> job;
+    Job *job;
     {
       std::unique_lock<std::mutex> lk(mu_);
-      cv_.wait(lk, [&] { return stop_ || generation_ != seen; });
+      cv_.wait(lk, [&] { return stop_ || (job_ && generation_ != seen); });
       if (stop_) return;
       seen = generation_;
       job = job_;
+      job->helpers.fetch_add(1, std::memory_order_relaxed);
     }
     drain(*job);
+    job->helpers.fetch_sub(1, std::memory_order_release);
   }
 }
 
 void Pool::run(uint64_t n, const std::function<void(uint64_t)> &f) {
-  auto job = std::make_shared<Job>();
-  job->fn = &f;
-  job->n = n;
+  runs_.fetch_add(1, std::memory_order_relaxed);
+  if (n <= 1 || threads_.empty()) {
+    for (uint64_t i = 0; i < n; ++i) f(i);
+    return;
+  }
+  Job job{f, n};
   {
     std::lock_guard<std::mutex> lk(mu_);
-    job_ = job;
+    job_ = &job;
     generation_++;
   }
-  cv_.notify_all();
-  drain(*job);
-  // Spin until every index has finished: the jobs are short and their workers are already running.
-  while (job->done.load(std::memory_order_acquire) < n) _mm_pause();
+  // The caller drains the queue too, so at most n - 1 peers can help.
+  if (n >= size())
+    cv_.notify_all();
+  else
+    for (uint64_t i = 1; i < n; ++i) cv_.notify_one();
+  drain(job);
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (job_ == &job) job_ = nullptr;
+  }
+  // No new worker can pick up the stack job. Wait even for workers that took no indices.
+  while (job.helpers.load(std::memory_order_acquire)) _mm_pause();
+  if (job.error) std::rethrow_exception(job.error);
 }
 
 }  // namespace engine

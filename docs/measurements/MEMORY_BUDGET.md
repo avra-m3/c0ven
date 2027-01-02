@@ -224,8 +224,10 @@ rows above unless labelled; the two cards are the same.
 | Working memory | 1,600,663,296 | *estimate* |
 | Left for the reserve and the experts | 19,696,917,504 | |
 
-This table keeps its first estimate of working memory. The plan now works it out from the slots, the context, the KV pool
-and the drafter: `model_memory` in `engine/models/qwen4exp/memory.py`, about 3.4 GiB at one slot and 262,144 tokens.
+The table uses a fixed working memory estimate. The plan's *estimate* depends on the slots, context, KV pool and
+drafter. With one slot, 262,144 tokens and MTP, `model_memory` in `engine/models/qwen4exp/memory.py` gives 3.14 GiB
+per card. Prompt attention needs the larger of the card's indexer scores and its temporary FP16 keys and values.
+The indexer finishes selecting candidates before attention converts the keys and values in the same space.
 
 ### The reserve per sequence, per card
 
@@ -309,14 +311,19 @@ The context products reuse region B and the mixed input. On the host, the packed
 
 ## Experts in three tiers
 
-A model whose experts do not all fit in VRAM and host memory declares an SSD tier (`ModelMemory.ssd_tier`). The plan
-then describes where its experts are as sizes, in `engine/memory_plan.py`. Flash-Next declares none and its plan is the
-one above.
+The plan counts [routed banks](../adr/0136-expert-banks.md) in execution order. Each bank has its own
+expert count, local IDs and number of selections per token. The draft has a separate budget. A bank can
+cache at most its own expert count or the requested `--experts`, whichever is smaller.
 
-VRAM holds the same bytes for each layer. A layer's count on a card is those bytes over its share of the layer's mean
-expert (`ModelMemory.layer_expert_bytes`). Each card holds the same share of every cached expert, so the plan caches
-what the card with the least free memory holds. Bytes a layer cannot use go to the other layers. Each card's weights
-may differ (`ModelMemory.card_weights`), and prompt staging slots come off each card before the experts.
+Qwen uses one cache width per group. Its two prompt buffers depend on how many experts are uncached.
+The native loader fits the exact width. When the remaining experts fit in the arena, Qwen needs no disk ring.
+Nano reserves prompt staging for the selected routes before filling the cache.
+
+For independent banks, divide the available bytes evenly. Charge each rank its slice of an expert and
+pass unused bytes to the remaining banks, smallest full bank first. Every slice must fit. Equal slices
+and allocation units use the tightest rank's fill so that rounding on a roomier card cannot cost a slot.
+The full KV fit test rounds each bank to whole VM blocks on each rank. Nano budgets the packed initial
+placement; its loader maps whole blocks when sharing with KV.
 
 The arena holds no expert VRAM holds, and its size is:
 
@@ -326,17 +333,17 @@ arena = reserved huge pages + host - pinned - engine working set - n-gram table 
         - Engram cache - SSD staging ring - prompt host ring - headroom
 ```
 
-Pinned here is the streamed KV and the checkpoints. The working set is `PlanOptions.host_working`. Headroom is 24 GiB
-(`SSD_TIER_HEADROOM`), the 22 GiB default of `tools/check.py --mem-floor` and 2 GiB, and has no option. The arena is
-capped by the experts left to hold, and it holds whole experts, the same bytes a layer. The SSD holds the rest.
+Pinned here is the streamed KV and the checkpoints. The working set is `PlanOptions.host_working`.
+The model's [host floor](../adr/0133-expert-tiers.md) applies before the RAM limit. Models without a
+floor use `SSD_TIER_HEADROOM`. The arena holds whole experts and distributes bytes by bank. The
+SSD holds the rest.
 
 An arena under one expert, or a host with no figure to read, gives arena 0 with every expert outside VRAM on the SSD.
 That is a normal plan. The plan is refused only when the memory outside the arena is over the host's limit, or the
 cards are short before any expert.
 
-The fit report adds a row for each tier, with its experts a layer and bytes, and its share of routings when the model
-gives a routing profile's hit curve (`ModelMemory.hit_curve`). It adds the SSD reads and bytes a token at one row, from
-that curve or, without one, at uniform routing. A further row gives the whole process's anonymous memory in huge
-pages. It is no measure of the arena's coverage, since an n-gram table in RAM and other anonymous memory count too. The core's
-column scales VRAM's counts to the core's expert count, and that count is the truth
-([ADR-0057](../adr/0057-the-engine-reads-the-host-it-runs-on.md)).
+The fit report shows planned counts and bytes for each tier. A hit curve (`ModelMemory.hit_curve`)
+estimates its share of routing, weighted by each bank's selections per token. Without a curve,
+expected SSD traffic assumes uniform routing. The core reports a truncated mean number of cached
+experts. That mean gives neither counts per bank nor observed bytes per tier. The huge-page row
+covers the whole process, including the n-gram table when resident.

@@ -31,7 +31,7 @@ def _call_deltas(name: str, arguments: dict[str, Any], index: int = 0) -> list[d
     ]
 
 
-def _reply(chunks: list[dict[str, Any]], *, finish: str = "stop", tokens: int = 3, cached: int = 0) -> Reply:
+def _reply(chunks: list[dict[str, Any]], *, finish: str | None = "stop", tokens: int = 3, cached: int = 0) -> Reply:
     return Reply(
         tuple(chunks),
         finish,
@@ -71,25 +71,21 @@ def test_fixed_history_preserves_sampling_and_keeps_cold_and_follow_up_apart():
     }
     ticks = iter(range(0, 10_000_000_000, 100_000_000))
 
-    def clock() -> int:
-        return next(ticks)
-
-    def wait(seconds: float) -> None:
-        assert seconds == 0.25
-
-    result = run_fixed_history([HistoryTurn(first), HistoryTurn(second, delay_s=0.25)], send, clock=clock, wait=wait)
+    delays: list[float] = []
+    result = run_fixed_history(
+        [HistoryTurn(first), HistoryTurn(second, delay_s=0.25)], send, clock=ticks.__next__, wait=delays.append
+    )
+    assert delays == [0.25]
     assert seen == [first, second]
     assert result.mode == "fixed-history"
     assert result.status == "completed"
     assert result.prefix_breaks == ()
-    assert len(result.cold) == len(result.follow_ups) == 1
-    assert result.cold[0].cached_tokens == 0
-    assert result.follow_ups[0].cached_tokens == 12
-    assert result.cold[0].engine_ns == 100_000_000
-    assert result.follow_ups[0].engine_ns == 100_000_000
-    assert result.injected_wait_ns == 100_000_000
-    assert result.engine_ns == 200_000_000
-    assert result.follow_ups[0].decode_tps == pytest.approx((2 - 1) * 1e9 / 95_000_000)
+    cold, follow_up = result.turns
+    assert (cold.cold, cold.cached_tokens) == (True, 0)
+    assert (follow_up.cold, follow_up.cached_tokens) == (False, 12)
+    assert cold.engine_ns == follow_up.engine_ns == 100_000_000
+    assert (cold.injected_wait_ns, follow_up.injected_wait_ns) == (0, 100_000_000)
+    assert follow_up.decode_tps == pytest.approx((2 - 1) * 1e9 / 95_000_000)
 
 
 def test_fixed_history_records_a_break_when_generated_answer_differs_from_next_history():
@@ -102,14 +98,9 @@ def test_fixed_history_records_a_break_when_generated_answer_differs_from_next_h
         ],
         **BASE,
     }
-    seen = 0
-
-    def send(body: dict[str, Any]) -> Reply:
-        nonlocal seen
-        seen += 1
-        return _reply([{"content": "generated"}])
-
-    result = run_fixed_history([HistoryTurn(first), HistoryTurn(second)], send, clock=iter(range(100)).__next__)
+    result = run_fixed_history(
+        [HistoryTurn(first), HistoryTurn(second)], lambda body: _reply([{"content": "generated"}])
+    )
     assert result.status == "completed"
     assert result.prefix_breaks == (0,)
 
@@ -150,8 +141,7 @@ def test_fixed_history_splits_cold_and_follow_up_by_observed_cache_use():
     ]
     result = run_fixed_history(turns, lambda body: next(replies), clock=iter(range(0, 1000, 7)).__next__)
     assert [turn.cold for turn in result.turns] == [False, True]
-    assert [turn.cached_tokens for turn in result.cold] == [0]
-    assert [turn.cached_tokens for turn in result.follow_ups] == [10]
+    assert [turn.cached_tokens for turn in result.turns] == [10, 0]
 
 
 def test_fixed_history_accepts_recorded_answer_without_reasoning():
@@ -205,16 +195,18 @@ def test_closed_loop_uses_saved_results_and_model_generated_history():
         return script[len(seen) - 1]
 
     ticks = iter(range(0, 10_000_000_000, 100_000_000))
+    delays: list[float] = []
     result = run_closed_loop(
         fixture,
         {"temperature": 0.7, "top_p": 0.9, "chat_template_kwargs": {"enable_thinking": True}},
         send,
-        clock=lambda: next(ticks),
-        wait=lambda _: None,
+        clock=ticks.__next__,
+        wait=delays.append,
         tool_delay_s=0.3,
     )
     assert result.status == "passed"
     assert len(seen) == 3
+    assert delays == [0.3, 0.3]
     assert all(body["temperature"] == 0.7 and body["top_p"] == 0.9 for body in seen)
     assert all(body["chat_template_kwargs"] == {"enable_thinking": True} for body in seen)
     assert seen[0]["messages"] == [{"role": "user", "content": fixture.prompt}]
@@ -226,30 +218,29 @@ def test_closed_loop_uses_saved_results_and_model_generated_history():
     third = seen[2]["messages"]
     assert [m["role"] for m in third] == ["user", "assistant", "tool", "assistant", "tool"]
     assert third[4]["content"] == "wrote 1 line"
-    assert result.injected_wait_ns == 200_000_000
-    assert result.engine_ns == 300_000_000
+    assert [turn.injected_wait_ns for turn in result.turns] == [100_000_000, 100_000_000, 0]
+    assert [turn.engine_ns for turn in result.turns] == [100_000_000] * 3
     assert [turn.cached_tokens for turn in result.turns] == [0, 9, 14]
     assert result.turns[0].cold
     assert not result.turns[1].cold
 
 
 @pytest.mark.parametrize(
-    ("name", "arguments", "finish", "status"),
+    ("name", "arguments", "status"),
     [
-        ("shell", {"command": "ls"}, "tool_calls", "unsupported"),
-        ("read_file", {"path": 3}, "tool_calls", "incorrect"),
-        ("read_file", {"path": "src/other.txt"}, "tool_calls", "unsupported"),
-        ("read_file", {"path": "src/value.txt"}, "length", "truncated"),
+        ("shell", {"command": "ls"}, "unsupported"),
+        ("read_file", {"path": 3}, "incorrect"),
+        ("read_file", {"path": "src/other.txt"}, "unsupported"),
     ],
 )
-def test_closed_loop_rejects_wrong_calls_and_truncation(name: str, arguments: dict[str, Any], finish: str, status: str):
+def test_closed_loop_rejects_wrong_calls(name: str, arguments: dict[str, Any], status: str):
     fixture = load_fixture(FIXTURE)
     calls = 0
 
     def send(body: dict[str, Any]) -> Reply:
         nonlocal calls
         calls += 1
-        return _reply(_call_deltas(name, arguments), finish=finish, tokens=2)
+        return _reply(_call_deltas(name, arguments), finish="tool_calls", tokens=2)
 
     result = run_closed_loop(fixture, BASE, send)
     assert result.status == status
@@ -258,67 +249,64 @@ def test_closed_loop_rejects_wrong_calls_and_truncation(name: str, arguments: di
     assert result.reason
 
 
-def test_closed_loop_truncation_and_final_answer_check():
+def test_closed_loop_rejects_answer_before_required_calls():
     fixture = load_fixture(FIXTURE)
-    responses = iter(
-        [
-            _reply([{"content": "42"}], tokens=1),
-            _reply(_call_deltas("read_file", {"path": "src/value.txt"}), finish="tool_calls", tokens=2),
-        ]
-    )
-    first = run_closed_loop(fixture, BASE, lambda body: next(responses))
-    assert first.status == "incorrect"
-    assert "required tool calls" in (first.reason or "")
-    second = run_closed_loop(fixture, BASE, lambda body: _reply([{"content": "partial"}]))
-    assert second.status == "incorrect"
-    limited = run_closed_loop(
+    result = run_closed_loop(fixture, BASE, lambda body: _reply([{"content": "42"}], tokens=1))
+    assert result.status == "incorrect"
+    assert result.reason == "final answer before the required tool calls"
+
+
+def test_closed_loop_stops_at_turn_limit():
+    fixture = load_fixture(FIXTURE)
+    result = run_closed_loop(
         fixture,
         BASE,
         lambda body: _reply(_call_deltas("read_file", {"path": "src/value.txt"}), finish="tool_calls", tokens=2),
         max_turns=1,
     )
-    assert limited.status == "truncated"
+    assert result.status == "truncated"
+    assert result.reason == "turn limit reached before a final answer"
 
 
-@pytest.mark.parametrize("finish", [None, "content_filter", "stop"])
-def test_closed_loop_rejects_missing_cut_off_or_filtered_finishes(finish: str | None):
+@pytest.mark.parametrize(
+    ("finish", "status", "reason"),
+    [
+        (None, "error", "missing finish reason"),
+        ("content_filter", "error", "finish reason content_filter"),
+        ("length", "truncated", "truncated at the token limit"),
+        ("stop", "incorrect", "tool call turn finished with 'stop'"),
+    ],
+)
+def test_closed_loop_rejects_invalid_tool_call_finish(finish: str | None, status: str, reason: str):
     fixture = load_fixture(FIXTURE)
-    bad_tool = Reply(
-        tuple(_call_deltas("read_file", {"path": "src/value.txt"})),
-        finish,
-        {"prompt_tokens": 20, "completion_tokens": 2},
-    )
-    first = run_closed_loop(fixture, BASE, lambda body: bad_tool)
-    assert first.status != "passed"
-    final = Reply(({"content": "42"},), finish, {"prompt_tokens": 20, "completion_tokens": 1})
-    second = run_closed_loop(
-        fixture,
-        BASE,
-        lambda body: (
-            _reply(_call_deltas("read_file", {"path": "src/value.txt"}), finish="tool_calls", tokens=2)
-            if body["messages"][-1]["role"] == "user"
-            else final
-        ),
-    )
-    assert second.status != "passed"
+    bad_tool = _reply(_call_deltas("read_file", {"path": "src/value.txt"}), finish=finish, tokens=2)
+    result = run_closed_loop(fixture, BASE, lambda body: bad_tool)
+    assert result.status == status
+    assert result.reason == reason
+    assert len(result.turns) == 1
 
 
-def test_closed_loop_keeps_injected_tool_time_out_of_engine_time():
+@pytest.mark.parametrize(
+    ("content", "finish", "reason"),
+    [
+        ("42", "tool_calls", "final answer finished with 'tool_calls'"),
+        ("partial", "stop", "final answer does not match the fixture"),
+    ],
+)
+def test_closed_loop_rejects_invalid_final_answer(content: str, finish: str, reason: str):
     fixture = load_fixture(FIXTURE)
     script = iter(
         [
             _reply(_call_deltas("read_file", {"path": "src/value.txt"}), finish="tool_calls", tokens=2),
-            _reply([{"content": "42"}], tokens=1),
+            _reply(
+                _call_deltas("write_file", {"path": "out/result.txt", "content": "42"}),
+                finish="tool_calls",
+                tokens=2,
+            ),
+            _reply([{"content": content}], finish=finish, tokens=1),
         ]
     )
-    ticks = iter(range(0, 10_000_000_000, 100_000_000))
-    result = run_closed_loop(
-        fixture,
-        BASE,
-        lambda body: next(script),
-        clock=lambda: next(ticks),
-        wait=lambda _: None,
-        tool_delay_s=0.2,
-    )
-    assert result.engine_ns == 200_000_000
-    assert result.injected_wait_ns == 100_000_000
+    result = run_closed_loop(fixture, BASE, lambda body: next(script))
+    assert len(result.turns) == 3
+    assert result.status == "incorrect"
+    assert result.reason == reason

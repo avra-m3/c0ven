@@ -1,6 +1,6 @@
 # ADR-0105: a model's setup can fix expert placement
 
-**Status:** draft, 2026-12-24. Supersedes item 1 of [ADR-0029](0029-the-engine-process-drafts-and-swaps.md)
+**Status:** superseded by [ADR-0107](0107-shared-model-abstractions.md) (draft, 2026-12-24). Supersedes item 1 of [ADR-0029](0029-the-engine-process-drafts-and-swaps.md)
 and item 1 of [ADR-0045](0045-the-kv-pool-and-the-expert-cache-share-each-cards-memory.md) in part.
 **Revisit when:** a model needs fixed placement and the CPU to compute a short prompt chunk's rare experts.
 

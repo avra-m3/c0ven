@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import os
 import time
-from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -22,7 +22,7 @@ from frontend.model import Model
 from frontend.output import Content, OutputParser, Piece, Reasoning, ToolCall, ToolCallError, ToolCallStart
 from frontend.prompt_segments import SegmentedPrompt
 from frontend.template import Conversation, TekkenTemplate, TemplateFailed
-from frontend.tokenizer import Detokenizer, decode, encode, think_end_control
+from frontend.tokenizer import Detokenizer, decode, encode
 
 
 class BadRequest(ValueError):
@@ -65,15 +65,24 @@ class Request:
     """The images' encoded bytes, in the order the conversation's image parts come."""
     videos: tuple[bytes, ...] = ()
     """The videos' encoded bytes, in the order the conversation's video parts come."""
+    raw_prompt: tuple[str, str | None] | None = None
+    """For text completions only: the prefix and optional suffix in place of a conversation."""
 
 
 @dataclass(slots=True)
 class Prompt:
-    text: str
+    _text: str | Callable[[], str]
     ids: list[int]
     thinking: bool
     """The rendered prompt ends inside `<think>`: the output starts as reasoning."""
     images: list[PromptImage] = field(default_factory=lambda: [])
+
+    @property
+    def text(self) -> str:
+        """Rendered text for workload tools. Token-native templates need decoding only on demand."""
+        if callable(self._text):
+            self._text = self._text()
+        return self._text
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,23 +142,49 @@ def _pad(model: Model, token: str) -> int:
     return pad
 
 
-def render(model: Model, request: Request, image_tokens_max: int = 0) -> Prompt:
+def render(
+    model: Model, request: Request, image_tokens_max: int = 0, layout: protocol.ImageLayout | None = None
+) -> Prompt:
     """The prompt's text and ids; with images and videos, each image and each pair of a video's frames sized to at
-    most `image_tokens_max` tokens. A video's template item becomes its frame pairs' text before tokenizing."""
+    most `image_tokens_max` tokens. `layout` is the opened encoder's geometry, defaulting to the model's.
+    A video's template item becomes its frame pairs' text before tokenizing."""
+    if request.raw_prompt is not None:
+        prefix, suffix = request.raw_prompt
+        if isinstance(model.template, TekkenTemplate):
+            try:
+                ids = model.template.fim_ids(prefix, suffix)
+            except TemplateFailed as exc:
+                raise BadRequest(str(exc)) from None
+            return Prompt(lambda: decode(model.tokenizer, ids), ids, False)
+        if suffix is not None:
+            raise BadRequest("this model does not support suffix infilling")
+        ids = encode(model.tokenizer, prefix)
+        if not ids:
+            raise BadRequest("prompt contains no tokens")
+        return Prompt(prefix, ids, False)
+    layout = layout or model.image_layout
     if (request.images or request.videos) and not image_tokens_max:
         raise BadRequest("this engine reads no images or videos")
     try:
-        prepared = [prepare(raw, image_tokens_max) for raw in request.images]
-        videos = [video.prepare(raw, image_tokens_max) for raw in request.videos]
+        if request.videos and not layout.video:
+            raise BadRequest("this model does not read video")
+        prepared = [prepare(raw, image_tokens_max, layout) for raw in request.images]
+        videos = [video.prepare(raw, image_tokens_max, layout) for raw in request.videos]
     except ImageError as exc:
         raise BadRequest(str(exc)) from None
     try:
         if isinstance(model.template, TekkenTemplate):
-            if prepared or videos:
-                raise BadRequest("Nano accepts only text")
-            ids = model.template.ids(request.conversation)
-            return Prompt(decode(model.tokenizer, ids), ids, False)
+            ids, thinking = model.template.prompt(request.conversation)
+            placed: list[PromptImage] = []
+            if prepared:
+                controls = tuple(_pad(model, tag) for tag in ("[IMG]", "[IMG_BREAK]", "[IMG_END]"))
+                if controls != (10, 12, 13):
+                    raise BadRequest("unexpected Tekken image controls")
+                ids, placed = expand(ids, controls[0], prepared, row_ends=(controls[1], controls[2]))
+            return Prompt(lambda: decode(model.tokenizer, ids), ids, thinking, placed)
         text = model.template.render(request.conversation)
+    except ImageError as exc:
+        raise BadRequest(str(exc)) from None
     except TemplateFailed as exc:
         raise BadRequest(f"the chat template refused the conversation: {exc}") from None
     if videos:
@@ -180,6 +215,7 @@ def render(model: Model, request: Request, image_tokens_max: int = 0) -> Prompt:
                 prepared,
                 _pad(model, video.VIDEO_PAD) if videos else -1,
                 pairs,
+                merge=layout.merge,
             )
         except ImageError as exc:
             raise BadRequest(str(exc)) from None
@@ -237,20 +273,11 @@ async def stream(model: Model, engine: Engine, request: Request, prompt: Prompt)
     """The output as pieces, then one End."""
     max_new = budget(engine, prompt, request.max_tokens)
     detok = Detokenizer(model.tokenizer)
-    controls: dict[int, bool] = {}
-    reasoning_end: int | None = None
-    if isinstance(model.template, TekkenTemplate):
-        controls = {model.template.think: True, model.template.end_think: False}
-        parser = OutputParser(False, tools=False)
+    if request.raw_prompt is not None:
+        parser = OutputParser(False, tools=False, verbatim=True)
     else:
-        reasoning_end = think_end_control(model.tokenizer) if prompt.thinking else None
-        parser = OutputParser(
-            prompt.thinking,
-            request.tool_schemas,
-            tools=request.tool_schemas is not None,
-            call_format=model.template.tool_calls,
-            reasoning_by_id=reasoning_end is not None,
-        )
+        parser = model.template.parser(model.tokenizer, prompt.thinking, request.tool_schemas)
+        parser.show_reasoning = request.conversation.enable_thinking is not False
     stops = _StopStrings(request.stop)
     generated = 0
     cached = 0
@@ -275,134 +302,96 @@ async def stream(model: Model, engine: Engine, request: Request, prompt: Prompt)
             "max_ns": ordered[-1] if count else None,
         }
 
-    def pieces(ids: Sequence[int]) -> list[Piece]:
-        # Tekken's reasoning boundaries are token ids, even when both arrive in one event.
-        out: list[Piece] = []
-        pending: list[int] = []
-        for token in ids:
-            if token in controls:
-                out.extend(parser.feed(detok.push(pending) + detok.flush()))
-                pending.clear()
-                parser.reasoning_boundary(controls[token])
-            elif token not in model.stop_ids:
-                pending.append(token)
-        out.extend(parser.feed(detok.push(pending)))
-        return out
-
     done_pieces: tuple[int, ...] = ()
+
+    def error(message: str) -> End:
+        return End(
+            Finish.ERROR,
+            len(prompt.ids),
+            generated,
+            cached,
+            error=message,
+            receive_gaps_ns=gap_summary(),
+            prompt_pieces=done_pieces,
+        )
+
     async with aclosing(engine.generate(prompt.ids, max_new, request.settings, prompt.images)) as events:
         async for event in events:
-            match event:
-                case protocol.Resume(reused=reused):
-                    cached = reused
-                case protocol.Tokens(ids=ids):
-                    if collect_timing and ids:
+            if isinstance(event, protocol.Resume):
+                cached = event.reused
+                continue
+            if isinstance(event, protocol.Error):
+                yield error(event.message)
+                return
+
+            # Parse the whole batch before emitting any of it: a malformed tool call rejects the batch.
+            try:
+                if isinstance(event, protocol.Tokens):
+                    if collect_timing and event.ids:
                         arrived = time.monotonic_ns()
                         if last_receive is not None:
                             gaps.append(arrived - last_receive)
                         last_receive = arrived
-                    generated += len(ids)
-                    # pieces() drops stop ids after it sees Tekken's control tokens.
-                    kept = list(ids) if controls else [i for i in ids if i not in model.stop_ids]
-                    if reasoning_end is not None and reasoning_end in kept:
-                        at = kept.index(reasoning_end)
-                        for piece in parser.feed(detok.push(kept[:at]) + detok.flush()):
-                            yield piece
-                        for piece in parser.end_reasoning():
-                            yield piece
-                        kept = kept[at + 1 :]
-                        reasoning_end = None
-                    for piece in pieces(kept):
-                        if isinstance(piece, Content):
-                            out, hit = stops.push(piece.text)
-                            if out:
-                                yield Content(out)
-                            if hit is not None:
-                                yield End(
-                                    Finish.STOP_STRING,
-                                    len(prompt.ids),
-                                    generated,
-                                    cached,
-                                    stop_string=hit,
-                                    receive_gaps_ns=gap_summary(),
-                                    prompt_pieces=done_pieces,
-                                )
-                                return
-                        else:
-                            yield piece
-                case protocol.Done(finish=finish, reused=reused, prompt_ms=prompt_ms, decode_ms=decode_ms) as done:
-                    done_pieces = done.pieces
-                    cached = reused or cached
-                    try:
-                        tail = list(parser.feed(detok.flush()))
-                        tail.extend(parser.finish(cut=finish is not protocol.Finish.STOP))
-                    except ToolCallError as exc:
-                        yield End(
-                            Finish.ERROR,
-                            len(prompt.ids),
-                            generated,
-                            cached,
-                            error=str(exc),
-                            receive_gaps_ns=gap_summary(),
-                            prompt_pieces=done_pieces,
-                        )
-                        return
-                    for piece in tail:
-                        if isinstance(piece, Content):
-                            out, hit = stops.push(piece.text)
-                            if out:
-                                yield Content(out)
-                            if hit is not None:
-                                yield End(
-                                    Finish.STOP_STRING,
-                                    len(prompt.ids),
-                                    generated,
-                                    cached,
-                                    stop_string=hit,
-                                    receive_gaps_ns=gap_summary(),
-                                    prompt_pieces=done_pieces,
-                                )
-                                return
-                        else:
-                            yield piece
-                    if rest := stops.flush():
-                        yield Content(rest)
-                    why = {
-                        protocol.Finish.STOP: Finish.STOP,
-                        protocol.Finish.LENGTH: Finish.LENGTH,
-                        protocol.Finish.CANCEL: Finish.CANCEL,
-                    }[finish]
-                    if why is Finish.STOP and parser.calls:
-                        why = Finish.TOOL_CALLS
+                    generated += len(event.ids)
+                    pieces = list(parser.tokens(detok, event.ids, model.stop_ids))
+                elif isinstance(event, protocol.Done):
+                    done_pieces = event.pieces
+                    cached = event.reused or cached
+                    pieces = list(parser.feed(detok.flush()))
+                    pieces.extend(parser.finish(cut=event.finish is not protocol.Finish.STOP))
+                else:
+                    continue
+            except ToolCallError as exc:
+                yield error(str(exc))
+                return
+
+            for piece in pieces:
+                if not isinstance(piece, Content):
+                    yield piece
+                    continue
+                out, hit = stops.push(piece.text)
+                if out:
+                    yield Content(out)
+                if hit is not None:
                     yield End(
-                        why,
+                        Finish.STOP_STRING,
                         len(prompt.ids),
                         generated,
                         cached,
-                        prompt_ms=prompt_ms,
-                        decode_ms=decode_ms,
-                        queue_ms=done.queue_ms,
-                        steps=done.steps,
-                        drafts=done.drafts,
-                        accepted=done.accepted,
-                        lookup_drafts=done.lookup_drafts,
-                        lookup_accepted=done.lookup_accepted,
+                        stop_string=hit,
                         receive_gaps_ns=gap_summary(),
-                        prompt_pieces=done.pieces,
+                        prompt_pieces=done_pieces,
                     )
                     return
-                case protocol.Error(message=message):
-                    yield End(
-                        Finish.ERROR,
-                        len(prompt.ids),
-                        generated,
-                        cached,
-                        error=message,
-                        receive_gaps_ns=gap_summary(),
-                    )
-                    return
-                case _:
-                    pass
+
+            if not isinstance(event, protocol.Done):
+                continue
+            if rest := stops.flush():
+                yield Content(rest)
+            why = {
+                protocol.Finish.STOP: Finish.STOP,
+                protocol.Finish.LENGTH: Finish.LENGTH,
+                protocol.Finish.CANCEL: Finish.CANCEL,
+            }[event.finish]
+            if why is Finish.STOP and parser.calls:
+                why = Finish.TOOL_CALLS
+            yield End(
+                why,
+                len(prompt.ids),
+                generated,
+                cached,
+                prompt_ms=event.prompt_ms,
+                decode_ms=event.decode_ms,
+                queue_ms=event.queue_ms,
+                steps=event.steps,
+                drafts=event.drafts,
+                accepted=event.accepted,
+                lookup_drafts=event.lookup_drafts,
+                lookup_accepted=event.lookup_accepted,
+                receive_gaps_ns=gap_summary(),
+                prompt_pieces=event.pieces,
+            )
+            return
 
 
 async def collect(pieces: AsyncIterator[Piece | End]) -> Result:

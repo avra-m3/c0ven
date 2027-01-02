@@ -9,8 +9,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from engine import host
+from engine.api.interface import Rank
 from engine.gguf_files import shard_paths
-from engine.memory_plan import MemoryPlan, PlanError, PlanOptions
+from engine.memory_plan import MemoryPlan, PlanError, PlanOptions, SplitPlan
+from engine.models.shared.banks import BankLayout, ExpertBank
 from tools import check, check_child, fixtures
 from tools.verify_files import digest, encode, parse, require
 from tools.verify_hardware import Arm, Card, Eligibility, Inventory, Resources, resolve
@@ -180,11 +182,31 @@ class _Setup:
         row = data["plan"]
         require(encode(row["options"]) == encode(asdict(options)), "checkout changed planning options")
         require(row["tiers"] is None, "unsupported storage tier")
+        raw = row.get("banks")
+        require(isinstance(raw, dict), "missing expert bank layout")
+        banks = BankLayout(
+            tuple(ExpertBank(**b) for b in raw["target"]),
+            tuple(raw["cuts"]),
+            tuple(ExpertBank(**b) for b in raw["draft"]),
+        )
+        require(
+            banks.offsets == tuple(raw["offsets"])
+            and len(banks.target) == row["layers"]
+            and banks.offsets[-1] == row["experts_total"],
+            "inconsistent expert bank layout",
+        )
+        row["banks"] = banks
         row["options"] = options
         for key in ("card_weights", "card_free"):
             row[key] = tuple(row[key])
         layers: list[list[int]] = row["card_layer_experts"]
         row["card_layer_experts"] = tuple(tuple(values) for values in layers)
+        if "widths" in row:
+            row["widths"] = tuple(Rank(**width) for width in row["widths"])
+            row["spans"] = tuple((lo, hi) for lo, hi in row.get("spans", []))
+            for key in ("widths", "spans"):
+                require(len(row[key]) in (0, options.cards), f"invalid placement {key}")
+            return None, SplitPlan(**row)
         return None, MemoryPlan(**row)
 
 

@@ -15,7 +15,7 @@
 #include <system_error>
 #include <unordered_map>
 
-#include "ggml.h"
+#include "cpu/multirow.h"
 #include "load/direct.h"
 #include "quant.h"
 
@@ -29,7 +29,7 @@ constexpr uint64_t kPage = DirectReader::kAlign;
 
 Ngram::Ngram(const GgufModel &model, uint64_t cache_rows, unsigned readers, bool in_ram, unsigned loader_threads,
              uint64_t huge_bytes, HostPool *host_pool)
-    : host_pool_(host_pool) {
+    : Ngram(host_pool) {
   auto m = model.get_ints("qwen4exp.ple.layer_multipliers");
   auto v = model.get_ints("qwen4exp.ple.head_vocab_sizes");
   auto o = model.get_ints("qwen4exp.ple.head_offsets");
@@ -73,20 +73,17 @@ Ngram::Ngram(const GgufModel &model, uint64_t cache_rows, unsigned readers, bool
   }
   const bool huge_cache =
       !in_ram && huge_bytes && RowCache::slots_in(huge_bytes, row_bytes_) > cache_rows && map_cache(huge_bytes);
-  if (!huge_cache) {
+  if (!ram_ && !huge_cache) {
+    if (!cache_rows) throw std::invalid_argument("an n-gram table in the file needs a row cache");
     const size_t bytes = RowCache::bytes_for(cache_rows, row_bytes_);
-    auto *cache = ram_ ? host_pool_->claim_padding(HostPoolTag::ngram, bytes) : nullptr;
-    if (!cache) {
-      cache_mem_.resize((bytes + 7) / 8);
-      cache = reinterpret_cast<uint8_t *>(cache_mem_.data());
-    }
-    cache_.init(cache, cache_rows, row_bytes_);
+    cache_mem_.resize((bytes + 7) / 8);
+    cache_.init(reinterpret_cast<uint8_t *>(cache_mem_.data()), cache_rows, row_bytes_);
   }
   if (ram_) {
     // The table read in 1 GiB ranges, each widened to the file's alignment into a buffer, then copied in place.
     DirectReader reader(model.files(), loader_threads);
     constexpr uint64_t kRange = 1ull << 30;
-    auto buf = aligned_buffer(kRange + 2 * DirectReader::kAlign);
+    auto buf = aligned_buffer(std::min(kRange, t.bytes) + 2 * DirectReader::kAlign);
     const auto t0 = std::chrono::steady_clock::now();
     for (uint64_t at = 0; at < t.bytes; at += kRange) {
       const uint64_t n = std::min(kRange, t.bytes - at);
@@ -99,7 +96,7 @@ Ngram::Ngram(const GgufModel &model, uint64_t cache_rows, unsigned readers, bool
 
 Ngram::~Ngram() {
   if (fd_ >= 0) close(fd_);
-  if (host_pool_) host_pool_->release_ngram();
+  if (ram_ || huge_bytes_) host_pool_->release_ngram();
 }
 
 // The table's place in RAM: its first huge_bytes in reserved huge pages and the rest in the process's own memory, at
@@ -114,8 +111,8 @@ void Ngram::map_ram(uint64_t huge_bytes) {
 bool Ngram::map_cache(uint64_t huge_bytes) {
   uint8_t *m = host_pool_->map_ngram_cache(huge_bytes);
   if (!m) return false;
-  cache_.init(m, RowCache::slots_in(huge_bytes, row_bytes_), row_bytes_);
   huge_bytes_ = huge_bytes;
+  cache_.init(m, RowCache::slots_in(huge_bytes, row_bytes_), row_bytes_);
   std::fprintf(stderr, "engine: the n-gram cache: %llu rows in %.2f GiB of reserved huge pages\n",
                (unsigned long long)cache_.slots(), huge_bytes / double(1ull << 30));
   return true;
@@ -149,10 +146,6 @@ std::array<uint64_t, kNgramHeads> Ngram::rows(int32_t t, int32_t p1, int32_t p2)
 
 // Reads the rows ids[i] into out + i * row_bytes, in parallel: one aligned read of the page(s) holding each row.
 void Ngram::read_rows(const std::vector<uint64_t> &ids, uint8_t *out) {
-  if (ram_) {
-    for (size_t i = 0; i < ids.size(); i++) std::memcpy(out + i * row_bytes_, ram_ + ids[i] * row_bytes_, row_bytes_);
-    return;
-  }
   readers_->run(ids.size(), [&](uint64_t i) {
     alignas(kPage) static thread_local uint8_t buf[2 * kPage];
     uint64_t off = data_offset_ + ids[i] * row_bytes_, page = off & ~(kPage - 1);
@@ -163,15 +156,13 @@ void Ngram::read_rows(const std::vector<uint64_t> &ids, uint8_t *out) {
   });
 }
 
-void Ngram::gather(int32_t t, int32_t p1, int32_t p2, float *u) { gather_rows(&t, &p1, &p2, 1, u); }
-
 void Ngram::gather_rows(const int32_t *t, const int32_t *p1, const int32_t *p2, uint32_t n, float *u) {
   std::vector<uint64_t> ids((size_t)n * kNgramHeads);
   for (uint32_t i = 0; i < n; i++) {
     auto r = rows(t[i], p1[i], p2[i]);
     std::memcpy(&ids[(size_t)i * kNgramHeads], r.data(), sizeof r);
   }
-  fill(ids, n, u, true);
+  fill(ids, u, true);
 }
 
 void Ngram::gather_many(const int32_t *tokens, uint32_t n, int32_t p1, int32_t p2, float *u) {
@@ -182,13 +173,18 @@ void Ngram::gather_many(const int32_t *tokens, uint32_t n, int32_t p1, int32_t p
     auto r = rows(tokens[i], q1, q2);
     std::memcpy(&ids[(size_t)i * kNgramHeads], r.data(), sizeof r);
   }
-  fill(ids, n, u, false);
+  fill(ids, u, false);
 }
 
-void Ngram::fill(const std::vector<uint64_t> &ids, uint32_t n, float *u, bool decode) {
+void Ngram::fill(const std::vector<uint64_t> &ids, float *u, bool decode) {
   stats_.rows += ids.size();
-  // where[k]: the row's bytes for ids[k] (a cache slot, or the read buffer).
-  std::vector<const uint8_t *> where(ids.size(), nullptr);
+  std::vector<const uint8_t *> where(ids.size());
+  if (ram_) {
+    stats_.hits += ids.size();
+    for (size_t k = 0; k < ids.size(); k++) where[k] = ram_ + ids[k] * row_bytes_;
+    decode_rows(*readers_, type_, where, row_values_, u);
+    return;
+  }
   std::unordered_map<uint64_t, uint32_t> want;  // row id -> index in miss
   std::vector<uint64_t> miss;
   std::vector<uint32_t> miss_of(ids.size(), UINT32_MAX);
@@ -206,26 +202,16 @@ void Ngram::fill(const std::vector<uint64_t> &ids, uint32_t n, float *u, bool de
   std::vector<uint8_t> got(miss.size() * row_bytes_);
   if (!miss.empty()) {
     auto read = [&] { read_rows(miss, got.data()); };
-    if (decode && !ram_)
-      priority_.decode(read);
+    if (decode)
+      priority_.foreground(read);
     else
       read();
   }
   stats_.reads += miss.size();
   for (size_t k = 0; k < ids.size(); k++)
     if (miss_of[k] != UINT32_MAX) where[k] = &got[(size_t)miss_of[k] * row_bytes_];
-  // Dequantise, then keep the new rows (a later row in the same slot replaces an earlier one). A decode step's few
-  // rows are dequantised here: waking the readers would take longer (docs/measurements/MEASUREMENTS.md#2026-10-16-host-glue).
-  auto to_float = ggml_get_type_traits((ggml_type)type_)->to_float;
-  const uint64_t w = row_values_;
-  auto dequantise = [&](uint64_t i) {
-    for (uint64_t h = 0; h < kNgramHeads; h++) to_float(where[i * kNgramHeads + h], u + (i * kNgramHeads + h) * w, w);
-  };
-  if (n <= 8) {
-    for (uint32_t i = 0; i < n; i++) dequantise(i);
-  } else {
-    readers_->run(n, dequantise);
-  }
+  // A missing row can evict a hit in this batch. Decode before replacing any slots.
+  decode_rows(*readers_, type_, where, row_values_, u);
   for (size_t j = 0; j < miss.size(); j++) cache_.put(miss[j], &got[j * row_bytes_]);
 }
 

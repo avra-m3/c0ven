@@ -2,6 +2,8 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
+#include <optional>
 #include <vector>
 
 namespace engine {
@@ -21,6 +23,7 @@ class Arena {
     uint8_t *at;
     uint64_t used;
     bool thp;  // eligible for collapse
+    bool owned = true;
   };
   struct Backing {
     bool known = false;
@@ -44,8 +47,11 @@ class Arena {
   // 1..piece_bytes contiguous bytes, valid until destruction. Mapping and lock failures
   // throw unless ENGINE_UNLOCKED_ARENA permits continuing after a lock failure.
   uint8_t *allocate(uint64_t need);
+  // Start a new piece at an existing anonymous address; run the action to take over its lifetime.
+  std::function<void()> borrow(Arena &from, uint32_t index);
   // After filling, before binding: attempt collapse and report resident backing.
   void settle();
+  uint64_t remaining() const { return pieces_.empty() ? 0 : bytes_ - pieces_.back().used; }
   const std::vector<Piece> &pieces() const { return pieces_; }
   Backing backing() const;  // live /proc/self/smaps snapshot; unknown if attribution is ambiguous
 
@@ -55,7 +61,8 @@ class Arena {
   HostPool *pool_ = nullptr;
   uint64_t bytes_ = 1ull << 30;
   Policy policy_ = Policy::thp;
-  uint64_t explicit_left_ = 0, thp_left_ = 0;
+  uint64_t explicit_left_ = 0;
+  std::optional<uint64_t> thp_left_;
   int lock_errno_ = 0;
 };
 

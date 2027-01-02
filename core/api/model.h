@@ -3,6 +3,7 @@
 // (ADR-0061) or the parameters beside indexed safetensors.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -11,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "engine_api.h"
 #include "step.h"
 
 namespace engine {
@@ -24,6 +26,12 @@ inline std::string too_many_cards_error(uint32_t cards) {
          " GPUs, you have outgrown C0ven: please go use a production-grade inference engine like vLLM or SGLang "
          "(or narrow the cards with ZE_AFFINITY_MASK).";
 }
+
+struct Rank {
+  std::string pci;
+  uint64_t limit = 0;
+  uint32_t ff = 0, keys = 0, vocab = 0, group_id = 0;
+};
 
 struct Options {
   uint32_t slots = 1;                       // sequences resident at once
@@ -54,7 +62,8 @@ struct Options {
   // The arena's pieces from the host's reserved huge pages (vm.nr_hugepages) while they last, then as anon_arena's:
   // pages the kernel never moves, so it never stops a card to bind one again. Needs anon_arena.
   bool hugetlb_arena = false;
-  bool hugetlb_vision = false;  // up to 1 GiB after the other reservations
+  uint32_t arena_huge_pieces = UINT32_MAX;  // 1 GiB pieces, within the arena's share of reserved pages
+  bool hugetlb_vision = false;  // after the other reservations, up to the encoder budget
   bool ngram_in_ram = false;                // the whole n-gram table in RAM
   // Bytes of the host's reserved huge pages for the n-gram table: with ngram_in_ram its first part, without it the row
   // cache (models/shared/qwen-family/ngram.h). A multiple of the huge page size; 0: none.
@@ -66,10 +75,28 @@ struct Options {
   // A profile to choose the cached experts by (tools/route_profile.cpp); empty: the first experts of each layer;
   // none: the model's own.
   std::optional<std::string> routing_profile;
+  std::vector<uint32_t> host_experts;  // optional arena caps, one per routed layer
   // The drafter's files (docs/MODEL_FILES.md); empty: no drafting.
   std::string draft_dir;
   // The image encoder's file (docs/spec/MODEL_VISION.md, section 1); empty: no images. Needs prompt_chunk.
   std::string vision_path;
+  uint32_t checkpoints = 0;  // count to reserve before optional host allocations
+  uint64_t card_memory_bytes = 0;  // ceiling on each card's memory before reserve_bytes; 0: no cap
+
+  std::vector<Rank> ranks;
+
+  std::vector<std::string> devices() const {
+    std::vector<std::string> ids;
+    for (const auto &rank : ranks)
+      if (!rank.pci.empty()) ids.push_back(rank.pci);
+    if (!ids.empty() && ids.size() != ranks.size()) throw std::invalid_argument("missing card PCI address");
+    return ids;
+  }
+  uint64_t card_memory(uint64_t reported, uint32_t d = 0) const {
+    const uint64_t limit = ranks.empty() ? 0 : ranks.at(d).limit;
+    if (limit) reported = std::min(reported, limit);
+    return card_memory_bytes ? std::min(reported, card_memory_bytes) : reported;
+  }
 };
 
 // One kernel's share of a traced list's last run.
@@ -89,6 +116,7 @@ struct LoadInfo {
   uint32_t experts_per_layer = 0;
   uint32_t vocab = 0;
   uint64_t device_bytes[kMaxCards]{};
+  engine_partition placement[kMaxCards]{};
   uint64_t arena_bytes = 0;  // host memory holding the experts not on the cards
   uint64_t expert_budget[kMaxCards]{};  // device memory each card had left for the expert cache with the whole KV pool
                                         // backed
@@ -113,8 +141,6 @@ struct LoadInfo {
 struct StepIn {
   uint32_t slot = 0, pos = 0;
   int32_t token = 0, p1 = -1, p2 = -1, p3 = -1;
-  // A terminal sibling stores KV at pos, but reads the history of the row fork_back places earlier.
-  uint32_t fork_back = 0;
 };
 
 enum class StepInput { decode, prompt_prefix, prompt_last };
@@ -135,19 +161,35 @@ struct ImageShape {
   int32_t video_token = kNoToken;
   uint32_t patch_bytes = 0;  // one frame of one patch, 8-bit RGB
   uint32_t merge = 1;
+  int32_t row_break = kNoToken, image_end = kNoToken;  // optional row terminators
+  uint32_t grid_max = 0;  // patch limit per side; zero: only the token limit applies
 };
 
-// Whether tok is the shape's image or video token.
+// Exclude all media controls from repetition penalties and prompt lookups.
 inline bool is_media(const ImageShape &sh, int32_t tok) {
-  return tok != kNoToken && (tok == sh.image_token || tok == sh.video_token);
+  return tok != kNoToken && (tok == sh.image_token || tok == sh.video_token || tok == sh.row_break || tok == sh.image_end);
 }
 
-// The tokens of the block of an image of grid_h x grid_w patches and frames frames; 0 when the shape cannot hold it: a
-// side not a multiple of merge, or frames not 1, or 2 with a video token.
+// Number of projected rows, excluding delimiters. Zero for a grid or frame count the shape cannot hold.
 inline uint64_t image_block_tokens(const ImageShape &sh, uint32_t frames, uint32_t grid_h, uint32_t grid_w) {
+  if (sh.grid_max && std::max(grid_h, grid_w) > sh.grid_max) return 0;
   if (grid_h % sh.merge || grid_w % sh.merge || (frames != 1 && !(frames == 2 && sh.video_token != kNoToken)))
     return 0;
   return (uint64_t)(grid_h / sh.merge) * (grid_w / sh.merge);
+}
+
+// Prompt length includes any row terminators, which keep their ordinary token embeddings.
+inline uint64_t image_span(const ImageShape &sh, uint32_t frames, uint32_t grid_h, uint32_t grid_w) {
+  const auto n = image_block_tokens(sh, frames, grid_h, grid_w);
+  return n && sh.row_break != kNoToken ? n + grid_h / sh.merge : n;
+}
+
+inline int32_t image_token_at(const ImageShape &sh, uint32_t frames, uint32_t grid_h, uint32_t grid_w, uint32_t i) {
+  if (sh.row_break != kNoToken) {
+    const uint32_t stride = grid_w / sh.merge + 1;
+    if ((i + 1) % stride == 0) return (i + 1) / stride == grid_h / sh.merge ? sh.image_end : sh.row_break;
+  }
+  return frames == 1 ? sh.image_token : sh.video_token;
 }
 
 // The bytes of Image::pixels for an image of that many tokens and frames.
@@ -155,7 +197,7 @@ inline uint64_t image_bytes(const ImageShape &sh, uint64_t tokens, uint32_t fram
   return tokens * sh.merge * sh.merge * sh.patch_bytes * frames;
 }
 
-// An image in a slot's prompt (docs/spec/MODEL_VISION.md): its block of (grid_h / merge) (grid_w / merge) tokens
+// An image in a slot's prompt (docs/spec/MODEL_VISION.md): its block of image_span(...) tokens
 // starts at prompt index first; grid_h and grid_w are its size in patches; frames is 2 for a pair of video frames.
 // pixels: its patches in the encoder's order (section 2.2), each frames x patch_bytes bytes of 8-bit RGB, frame,
 // channel, row, column; null when only the positions are wanted.
@@ -173,11 +215,51 @@ struct StepStats {
 
 struct NgramStats {
   uint64_t rows = 0;    // rows asked for
-  uint64_t hits = 0;    // served by the cache
+  uint64_t hits = 0;    // served by the RAM table or its row cache
   uint64_t reads = 0;   // read from the SSD
 };
 
+// Built only for a requested change. Page tables name the new physical pages, while
+// full checkpoint pointers belong to the old model until replace() publishes their copies.
+namespace shared { class Drain; }
+
+struct Migration {
+  const engine_target &target;
+  std::vector<Rank> ranks;
+  std::vector<std::vector<uint32_t>> tables;
+  std::vector<uint32_t> positions;
+  std::vector<const uint8_t *> checkpoints;
+  std::vector<uint8_t *> converted;
+  shared::Drain &drain;
+
+  // A VA reserved for a dynamic pool is not necessarily a mapped source.
+  void require_backing(uint32_t pages) const {
+    for (uint32_t i = pages; i < target.old_pages; ++i)
+      if (target.page_map[i] != ENGINE_NO_PAGE)
+        throw std::invalid_argument("live page outside the backed KV pool: " + std::to_string(i));
+  }
+
+  Options options(const Options &old) const {
+    Options o = old;
+    o.max_cards = target.cards;
+    o.ranks = ranks;
+    o.kv_pages = target.pages;
+    o.kv_resident = target.resident;
+    o.hugetlb_arena = target.arena_huge_pieces != 0;
+    o.arena_huge_pieces = target.arena_huge_pieces;
+    o.kv_huge_bytes = target.kv_huge_bytes;
+    o.checkpoint_huge_bytes = target.checkpoint_huge_bytes;
+    o.huge_fallback_bytes = target.huge_fallback_bytes;
+    o.host_experts.clear();
+    if (target.host) o.host_experts.assign(target.host, target.host + target.banks);
+    return o;
+  }
+};
+
 class Drafter;
+namespace shared {
+class BankLayout;
+}
 
 enum class SwapMode { adaptive, fixed, idle };
 
@@ -188,13 +270,19 @@ class Model {
  public:
   virtual ~Model() = default;
 
+  // Drained, with the caller holding the control lock. On success return the complete new
+  // execution state and pinned checkpoint buffers. On failure leave this model usable.
+  virtual std::unique_ptr<Model> replace(Migration &) {
+    throw std::invalid_argument("this model cannot change placement");
+  }
+
   // Zeroes a slot's state, before a new sequence, and forgets its images.
   virtual void reset_slot(uint32_t slot) = 0;
 
   // The images of the prompt a slot reads, in order, their blocks apart. The pixels are read when the first prompt
   // chunk that holds part of an image's block runs, so they must live until then. Throws for an image it refuses.
   virtual void set_images(uint32_t slot, const Image *images, uint32_t n) = 0;
-  // The most tokens an image may have: 0 when the model reads no images.
+  // The most projected rows an image may have: 0 when the model reads no images.
   virtual uint32_t image_tokens_max() const = 0;
   virtual ImageShape image_shape() const = 0;
 
@@ -205,10 +293,6 @@ class Model {
   // row only. Unscored rows come back empty.
   virtual std::vector<std::vector<Candidate>> step(const StepIn *rows, uint32_t n, bool window = false,
                                                    StepInput input = StepInput::decode) = 0;
-  // A fork_back row ends a single-slot decode window. Its position and its primary share a page.
-  // On a hit, promote the last step's sibling before commit, under the same single-thread rule as step.
-  virtual bool terminal_forks() const { return false; }
-  virtual void promote_terminal() { throw std::logic_error("terminal sibling not supported"); }
   // Whether step takes these rows now. A step of up to STEP_MAX_RUN rows always fits; a wider one may need more of the
   // cards' memory than the model holds for it.
   virtual bool step_fits(const StepIn *rows, uint32_t n) const {
@@ -298,6 +382,18 @@ class Model {
   virtual uint64_t kv_page_bytes() const = 0;
   virtual void read_pages(const uint32_t *pages, uint32_t n, uint8_t *dst) = 0;
   virtual void write_pages(const uint32_t *pages, uint32_t n, const uint8_t *src) = 0;
+
+  // With trace, one physical card's last pass by kernel, largest first. Empty without a recorded pass.
+  virtual std::vector<TraceRow> prompt_trace(uint32_t) const { return {}; }
+  virtual std::vector<TraceRow> step_trace(uint32_t) const { return {}; }
+  virtual std::vector<TraceRow> df_trace(uint32_t) const { return {}; }
+
+  // Prompt routing counts by checkpoint layer and expert, or empty when unavailable. Read between steps.
+  virtual uint32_t routing_width() const { return 0; }  // experts per checkpoint layer
+  virtual std::vector<uint32_t> routing_counts() const { return {}; }
+  // Target rows in execution order, with no padding for non-routed layers. The layout lives with the model.
+  virtual const shared::BankLayout *expert_banks() const { return nullptr; }
+  virtual std::vector<uint32_t> bank_routing_counts() const { return routing_counts(); }
 
   // Adaptive swaps of the cached experts: note_prompt_routing adds the last prompt chunk's routing to the counts, or
   // with add false drops it;

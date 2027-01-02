@@ -1,13 +1,5 @@
-"""Images in a request (spec/MODEL_VISION.md, section 2; ADR-0031, items 3 and 7).
-
-An image arrives as a `data:` URL or base64 bytes. Pillow decodes it to 8-bit RGB; the model's processor's rule
-(`smart_resize`) picks a size whose sides are multiples of 32, inside 65,536 pixels and the engine's largest image,
-and the image is resized to it with bicubic resampling. It is then cut into patches of 16 x 16 pixels in the
-encoder's order. The engine normalises the pixels itself.
-
-In the prompt, the chat template writes one `<|image_pad|>` per image; `expand` repeats it once per token of the
-image and notes where each image's tokens start. It does the same for a video's frame pairs (frontend/video.py),
-whose pad is `<|video_pad|>`.
+"""Decode request images and place their merged patches in the prompt (docs/spec/MODEL_VISION.md).
+The front end sends channel-first RGB bytes. The encoder applies the model's normalization.
 """
 
 from __future__ import annotations
@@ -23,8 +15,10 @@ import numpy as np
 from PIL import Image as PILImage
 from PIL import UnidentifiedImageError
 
-PATCH = 16
-FACTOR = 32
+import protocol
+
+PATCH = protocol.IMAGE_LAYOUT.side
+FACTOR = protocol.IMAGE_LAYOUT.factor
 """The patch size times the merge size: an image's sides are multiples of it."""
 MIN_PIXELS = 65_536
 """`preprocessor_config.json`'s `shortest_edge`, which is a pixel count."""
@@ -40,17 +34,18 @@ class ImageError(ValueError):
 @dataclass(frozen=True, slots=True)
 class PromptImage:
     """An image, or a video's frame pair, of the prompt: its tokens start at `first`; `pixels` holds grid_h x grid_w
-    patches of `frames` x 768 bytes."""
+    patches of `frames` x the model's bytes per patch. Each token covers a square of `merge` patches per side."""
 
     first: int
     grid_h: int
     grid_w: int
     pixels: bytes = field(repr=False)
     frames: int = 1
+    merge: int = 2
 
     @property
     def tokens(self) -> int:
-        return (self.grid_h // 2) * (self.grid_w // 2)
+        return (self.grid_h // self.merge) * (self.grid_w // self.merge)
 
 
 def decode_data_url(url: str, media: str, article: str, plural: str) -> bytes:
@@ -75,51 +70,117 @@ def from_base64(data: str) -> bytes:
         raise ImageError("the image's base64 does not decode") from None
 
 
-def smart_resize(height: int, width: int, max_pixels: int, min_pixels: int = MIN_PIXELS) -> tuple[int, int]:
-    """The processor's size rule (spec/MODEL_VISION.md, section 2.1), with factor 32."""
+def smart_resize(
+    height: int, width: int, max_pixels: int, min_pixels: int = MIN_PIXELS, factor: int = FACTOR
+) -> tuple[int, int]:
+    """The processor's size rule (spec/MODEL_VISION.md, section 2.1), with `factor` pixels per merged side."""
     if max(height, width) / min(height, width) > 200:
         raise ImageError(f"an image's sides may differ at most 200 times, not {height} x {width}")
-    h = max(FACTOR, round(height / FACTOR) * FACTOR)
-    w = max(FACTOR, round(width / FACTOR) * FACTOR)
+    h = max(factor, round(height / factor) * factor)
+    w = max(factor, round(width / factor) * factor)
     if h * w > max_pixels:
         beta = math.sqrt(height * width / max_pixels)
-        h = max(FACTOR, math.floor(height / beta / FACTOR) * FACTOR)
-        w = max(FACTOR, math.floor(width / beta / FACTOR) * FACTOR)
+        h = max(factor, math.floor(height / beta / factor) * factor)
+        w = max(factor, math.floor(width / beta / factor) * factor)
     elif h * w < min_pixels:
         beta = math.sqrt(min_pixels / (height * width))
-        h = math.ceil(height * beta / FACTOR) * FACTOR
-        w = math.ceil(width * beta / FACTOR) * FACTOR
+        h = math.ceil(height * beta / factor) * factor
+        w = math.ceil(width * beta / factor) * factor
     return h, w
 
 
-def patches(rgb: np.ndarray) -> bytes:
-    """An H x W x 3 uint8 image, both sides multiples of 32, as patches in the encoder's order: merge windows
-    row-major, each window's four patches row-major, each patch channel, row, column (section 2.2)."""
+def patches(rgb: np.ndarray, side: int = PATCH, merge: int = 2) -> bytes:
+    """An H x W x 3 uint8 image as row-major merge windows of row-major patches, each channel, row, column.
+    Both sizes must be multiples of `merge * side` pixels."""
     height, width, _ = rgb.shape
-    gh, gw = height // PATCH, width // PATCH
-    blocks = rgb.reshape(gh // 2, 2, PATCH, gw // 2, 2, PATCH, 3)  # R, dr, y, C, dc, x, channel
+    gh, gw = height // side, width // side
+    blocks = rgb.reshape(gh // merge, merge, side, gw // merge, merge, side, 3)  # R, dr, y, C, dc, x, channel
     return np.ascontiguousarray(blocks.transpose(0, 3, 1, 4, 6, 2, 5)).tobytes()
 
 
-def prepare(raw: bytes, max_tokens: int) -> tuple[int, int, bytes]:
-    """An image's grid (in patches) and pixels, sized to at most `max_tokens` tokens."""
+def _row_grid(height: int, width: int, max_tokens: int) -> tuple[int, int]:
+    ratio = max(1, height / 1540, width / 1540)
+    h = math.ceil(max(1, round(height / ratio)) / 28)
+    w = math.ceil(max(1, round(width / ratio)) / 28)
+    if h * w > max_tokens:
+        scale = math.sqrt(max_tokens / (h * w))
+        h = max(1, int(h * scale))
+        w = max(1, int(w * scale))
+        h, w = min(h, max_tokens), min(w, max_tokens)
+    return h * 28, w * 28
+
+
+def _area(rgb: np.ndarray, h: int, w: int) -> np.ndarray:
+    """Average pixel coverage before rounding to the wire's byte precision."""
+
+    def axis(src: np.ndarray, size: int) -> np.ndarray:
+        old, width, channels = map(int, src.shape)
+        if old == size:
+            return src
+        # A dense projection would need old * size weights, even for a one-pixel panorama.
+        # Each output covers only a short run. Batch those runs without copying the whole image.
+        taps = min(old, -(-old // size) + int(old % size != 0))
+        batch = max(1, (4 << 20) // (taps * (width * channels * src.itemsize + 32)))
+        dst = np.empty((size, width, channels), dtype=np.float32)
+        offsets = np.arange(taps, dtype=np.int64)
+        for start in range(0, size, batch):
+            stop = min(size, start + batch)
+            # Edges in units of 1/size source pixels. Each output interval has length old.
+            left = np.arange(start, stop, dtype=np.int64)[:, None] * old
+            indices = left // size + offsets
+            overlap = np.minimum(left + old, (indices + 1) * size) - np.maximum(left, indices * size)
+            weights = np.maximum(overlap, 0).astype(np.float32) / old
+            np.minimum(indices, old - 1, out=indices)  # zero-weight padding at the far edge
+            np.einsum("ij,ijwc->iwc", weights, src[indices], out=dst[start:stop])
+        return dst
+
+    # Shrink the longer side first to bound the intermediate even for narrow panoramas.
+    if rgb.shape[1] > rgb.shape[0]:
+        rgb = axis(rgb.swapaxes(0, 1), w).swapaxes(0, 1)
+        rgb = axis(rgb, h)
+    else:
+        rgb = axis(rgb, h)
+        rgb = axis(rgb.swapaxes(0, 1), w).swapaxes(0, 1)
+    return np.rint(rgb).astype(np.uint8)
+
+
+def prepare(
+    raw: bytes, max_tokens: int, layout: protocol.ImageLayout = protocol.IMAGE_LAYOUT
+) -> tuple[int, int, bytes]:
+    """Decode `raw` with the model's layout. Return grid dimensions in patches and RGB bytes for at most
+    `max_tokens` projected rows. Raise ImageError for invalid data or a nonpositive limit."""
+    if max_tokens <= 0:
+        raise ImageError("this engine reads no images")
     try:
         with PILImage.open(io.BytesIO(raw)) as im:
             if im.width * im.height > MAX_SOURCE_PIXELS:
                 raise ImageError(f"an image of {im.width} x {im.height} pixels is too large to read")
-            rgb = im.convert("RGB")
+            if layout.row_ends and im.mode != "RGB":
+                rgba = im.convert("RGBA")
+                rgb = PILImage.new("RGB", im.size, "white")
+                rgb.paste(rgba, mask=rgba.getchannel("A"))
+            else:
+                rgb = im.convert("RGB")
     except (UnidentifiedImageError, OSError, PILImage.DecompressionBombError) as exc:
         raise ImageError(f"the image does not decode: {exc}") from None
-    h, w = smart_resize(rgb.height, rgb.width, max_tokens * FACTOR * FACTOR)
+    if layout.row_ends:
+        h, w = _row_grid(rgb.height, rgb.width, max_tokens)
+        data = np.asarray(rgb, dtype=np.uint8)
+        if (rgb.height, rgb.width) != (h, w):
+            data = _area(data, h, w)
+        return h // layout.side, w // layout.side, patches(data, layout.side)
+    factor = layout.factor
+    h, w = smart_resize(rgb.height, rgb.width, max_tokens * factor**2, factor=factor)
     # The minimum can push a small limit over: the longer side gives way.
-    while (h // FACTOR) * (w // FACTOR) > max_tokens:
+    while (h // factor) * (w // factor) > max_tokens:
         if h >= w:
-            h -= FACTOR
+            h -= factor
         else:
-            w -= FACTOR
+            w -= factor
     if (rgb.height, rgb.width) != (h, w):
         rgb = rgb.resize((w, h), PILImage.Resampling.BICUBIC)
-    return h // PATCH, w // PATCH, patches(np.asarray(rgb, dtype=np.uint8))
+    data = patches(np.asarray(rgb, dtype=np.uint8), layout.side, layout.merge)
+    return h // layout.side, w // layout.side, data
 
 
 def expand(
@@ -128,9 +189,13 @@ def expand(
     images: Sequence[tuple[int, int, bytes]],
     video_pad_id: int = -1,
     pairs: Sequence[tuple[int, int, bytes]] = (),
+    *,
+    row_ends: tuple[int, int] | None = None,
+    merge: int = 2,
 ) -> tuple[list[int], list[PromptImage]]:
     """The prompt with each image's one pad token repeated once per token of the image, and each frame pair's one
-    video pad likewise, and where each starts, in prompt order."""
+    video pad likewise, and where each starts, in prompt order. `row_ends` adds a separator token after each row
+    of `merge` by `merge` windows and an end token after the last. Raise ImageError for missing or extra places."""
     pads = [i for i, t in enumerate(ids) if t == pad_id]
     if len(pads) != len(images):
         raise ImageError(f"the rendered prompt has {len(pads)} image places for {len(images)} images")
@@ -146,8 +211,13 @@ def expand(
     start = 0
     for at, pad, frames, (gh, gw, pixels) in places:
         out.extend(ids[start:at])
-        im = PromptImage(len(out), gh, gw, pixels, frames)
-        out.extend([pad] * im.tokens)
+        im = PromptImage(len(out), gh, gw, pixels, frames, merge)
+        if row_ends is None:
+            out.extend([pad] * im.tokens)
+        else:
+            for row in range(gh // merge):
+                out.extend([pad] * (gw // merge))
+                out.append(row_ends[1] if row + 1 == gh // merge else row_ends[0])
         placed.append(im)
         start = at + 1
     out.extend(ids[start:])

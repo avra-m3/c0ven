@@ -6,6 +6,7 @@ table, so a wrong table gives wrong tokens; a slot past its pages stalls."""
 
 from __future__ import annotations
 
+import ctypes
 import io
 import json
 import os
@@ -21,7 +22,7 @@ import pytest
 import protocol
 from engine import fit, host, process
 from engine.api import abi, native
-from engine.api.interface import EngineError, ErrorCode, EventKind, Image, OpenConfig, SlotSettings
+from engine.api.interface import EngineError, ErrorCode, Event, EventKind, Image, OpenConfig, Rank, SlotSettings
 from engine.api.native import NativeEngine
 from engine.models.qwen4 import setup
 from engine.process import report
@@ -75,6 +76,8 @@ class FakeCore:
     opened: tuple[int, bytes | None] = (0, None)
     """open's flags and mtp_dir."""
     image_tokens_max: int = 256
+    image_patch_bytes: int = 768
+    image_merge: int = 2
     images: dict[int, list[Image]] = field(default_factory=lambda: {})
     """Each slot's images, as admit_images gave them."""
     cards: int = 2
@@ -110,6 +113,8 @@ class FakeCore:
         info.checkpoints = config.checkpoints
         info.max_step_rows = abi.MAX_STEP_SLOTS
         info.image_tokens_max = self.image_tokens_max
+        info.image_patch_bytes = self.image_patch_bytes
+        info.image_merge = self.image_merge
         self.max_ctx = config.max_ctx
         self.npp = -(-config.max_ctx // 4 // self.cards) * self.cards
         self.kv_pages = -(-config.kv_pages // self.cards) * self.cards if config.kv_pages else config.slots * self.npp
@@ -324,6 +329,31 @@ class FakeCore:
             raise EngineError(ErrorCode.INVALID_ARGUMENT, "slot_stats: the slot is not admitted")
         return abi.CSlotStats(steps=s.steps)
 
+    def reshard(self, target: abi.CTarget) -> abi.CInfo:
+        assert self.config is not None
+        assert not self.plans
+        assert target.old_pages == self.kv_pages
+        if target.workspace == 0:
+            raise EngineError(ErrorCode.INVALID_ARGUMENT, "insufficient workspace")
+        assert target.cards == target.classes
+        assert all(target.ranks[i].pci for i in range(target.cards))
+        ids = [target.page_map[p] for p in range(self.kv_pages)]
+        self.cells = {ids[p]: data for p, data in self.cells.items() if ids[p] != abi.NO_PAGE}
+        for slot in self.slots:
+            self.table[slot] = [ids[p] for p in self.table[slot]]
+            assert all(
+                p < target.pages and p % target.classes == i % target.classes for i, p in enumerate(self.table[slot])
+            )
+        self.cards = target.cards
+        self.config.kv_pages = target.pages
+        info = self._info(self.config)
+        info.page_classes = target.classes
+        info.checkpoint_layout = target.cards
+        target.stats.contents.host_bytes = 42
+        target.stats.contents.direct_bytes = 37
+        target.stats.contents.peer_bytes = 9
+        return info
+
     def sleep(self) -> None:
         assert not self.slots, "asleep with a slot admitted"
         assert not self.plans, "asleep with a plan queued"
@@ -405,6 +435,100 @@ def prompt_of(n: int, seed: int = 0) -> list[int]:
     return [3 + (seed * 7919 + i * 104729) % (VOCAB - 3) for i in range(n)]
 
 
+def test_live_placement_preserves_pipelined_events_and_queued_work(tmp_path: Path):
+    config = open_config(slots=2, context=2048)
+    run = make(config, disk_root=tmp_path)
+    a, b = Rank("0000:01:00.0"), Rank("0000:02:00.0")
+    prompts = [prompt_of(21), prompt_of(900, 1), prompt_of(17, 2)]
+    for i, prompt in enumerate(prompts):
+        run.add(i, prompt, 48)
+    for _ in range(200):
+        run.events += run.scheduler.tick(0)
+        if run.tokens(0) and not run.tokens(1) and run.core.plans:
+            break
+    else:
+        pytest.fail("no simultaneous prompt and decode plans")
+    layouts: list[Path] = []
+    for ranks in ((b,), (b, a), (a,), (a, b)):
+        state = run.scheduler.state
+        target = replace(config, ranks=ranks, max_cards=len(ranks), page_classes=len(ranks))
+        mapping, publish = state.remap(target.pages, target.page_classes)
+        with pytest.raises(EngineError, match="insufficient workspace"):
+            run.engine.reshard(target, mapping, (), 0)
+        assert run.engine.info.cards == run.scheduler.facts.cards
+        facts = run.engine.reshard(target, mapping, (), 1024)
+        assert facts.migration
+        assert facts.migration["peak_extra_host_bytes"] == 42
+        assert facts.migration["direct_bytes"] == 37
+        assert facts.migration["peer_bytes"] == 9
+        publish()
+        run.scheduler.placed(facts)
+        assert run.scheduler.disk is not None
+        layouts.append(run.scheduler.disk.dir)
+        run.events += run.scheduler.tick(0)
+    assert layouts[:2] == layouts[2:]
+    assert layouts[0] != layouts[1]
+    run.events += run.scheduler.cancel(1)
+    seen = run.tokens(1)
+    run.until_idle()
+    assert run.done(1).finish is protocol.Finish.CANCEL
+    assert run.tokens(1) == seen
+    for i in (0, 2):
+        assert run.done(i).finish is protocol.Finish.LENGTH
+        assert run.tokens(i) == expected(prompts[i], 48)
+    assert sum(n for pieces, _ in run.core.log for _, n in pieces) <= sum(map(len, prompts))
+    for rid in (0, 2):
+        assert sum(run.done(rid).pieces) == len(prompts[rid])
+
+
+def test_ctypes_admission_passes_counted_ids_and_borrows_binary_pixels():
+    lib = MagicMock()
+    with (
+        patch.object(native, "load_library", return_value=lib),
+        patch.object(native, "core_layout", return_value=abi.layout()),
+    ):
+        core = native.CtypesCore()
+    lib.engine_admit.return_value = lib.engine_admit_images.return_value = abi.Status.OK
+    prompt = (0, 1, 2**31 - 1) * 10_000
+    core.admit(1, abi.CSettings(), prompt)
+    ids, count = lib.engine_admit.call_args.args[3:]
+    assert count == len(prompt)
+    assert tuple(ids) == prompt
+    with pytest.raises(EngineError, match="int32"):
+        core.admit(1, abi.CSettings(), [2**31])
+    images = [Image(2, 2, 2, bytes(range(256)) * 12), Image(5, 2, 2, bytes(3072))]
+    core.admit_images(1, images)
+    packed, count = lib.engine_admit_images.call_args.args[2:]
+    assert count == len(images)
+    for c, im in zip(packed, images, strict=True):
+        address = ctypes.cast(ctypes.c_char_p(im.pixels), ctypes.c_void_p).value
+        assert ctypes.cast(c.pixels, ctypes.c_void_p).value == address
+        assert ctypes.string_at(c.pixels, len(im.pixels)) == im.pixels
+
+
+def test_ctypes_events_and_timing_borrow_separate_buffers():
+    lib = MagicMock()
+    with (
+        patch.object(native, "load_library", return_value=lib),
+        patch.object(native, "core_layout", return_value=abi.layout()),
+    ):
+        core = native.CtypesCore()
+
+    def fill(
+        ctx: object, buf: ctypes.Array[abi.CEvent] | ctypes.Array[abi.CTiming], cap: int, n: ctypes.c_void_p
+    ) -> int:
+        assert cap == len(buf)
+        ctypes.cast(n, ctypes.POINTER(ctypes.c_uint32))[0] = 1
+        return abi.Status.OK
+
+    lib.engine_poll.side_effect = lib.engine_read_timing.side_effect = fill
+    (event,) = core.poll(8192)
+    (record,) = core.read_timing(8192)
+    assert ctypes.addressof(event) == ctypes.addressof(lib.engine_poll.call_args.args[1])
+    assert ctypes.addressof(record) == ctypes.addressof(lib.engine_read_timing.call_args.args[1])
+    assert ctypes.addressof(event) != ctypes.addressof(record)
+
+
 def test_one_request_decodes_to_its_length():
     run = make()
     prompt = prompt_of(40)
@@ -422,9 +546,7 @@ def test_a_long_prompt_goes_in_pieces_of_the_core_chunk_and_never_token_by_token
     run.until_idle()
     assert run.tokens(1) == expected(prompt, 5)
     pieces = [n for plan_pieces, _ in run.core.log for _, n in plan_pieces]
-    assert sum(pieces) == 300
-    assert max(pieces) <= 64
-    assert all(len(p) <= abi.MAX_PROMPT_PIECES for p, _ in run.core.log)
+    assert pieces == [64, 64, 64, 64, 44]
 
 
 def test_two_requests_decode_in_the_same_steps():
@@ -553,25 +675,33 @@ def test_a_slot_without_pages_stalls_and_resumes():
 
 def test_pages_on_two_cards_alternate_by_logical_page():
     run = make()
-    run.add(1, prompt_of(50), 30)
+    prompt = prompt_of(50)
+    run.add(1, prompt, 30)
     run.until_idle()
-    assert all(page % 2 == logical % 2 for logical, page in enumerate(run.core.table[0]))
+    assert run.tokens(1) == expected(prompt, 30)
+    # FakeCore.submit checks parity for each mapping; both cards must receive pages.
+    assert {page % 2 for page in run.core.table[0]} == {0, 1}
+
+
+def completed_steps(run: Run) -> list[tuple[int, int, int, int]]:
+    steps: list[tuple[int, int, int, int]] = []
+    wait = run.engine.wait
+
+    def observe(timeout_s: float) -> list[Event]:
+        events = wait(timeout_s)
+        steps.extend((e.a, e.b, e.t_ns, e.c) for e in events if e.kind is EventKind.STEP_DONE)
+        return events
+
+    with patch.object(run.engine, "wait", observe):
+        run.until_idle()
+    return steps
 
 
 def test_step_done_carries_the_rows_and_the_time():
     run = make(prompt_chunk=256)
     run.add(1, prompt_of(50), 3)
     run.add(2, prompt_of(100), 3)
-    steps: list[tuple[int, int, int, int]] = []
-    for _ in range(1000):
-        if run.scheduler.idle:
-            break
-        for e in run.engine.wait(0):
-            if e.kind is EventKind.STEP_DONE:
-                steps.append((e.a, e.b, e.t_ns, e.c))
-            run.scheduler._handle(e, run.events)  # pyright: ignore[reportPrivateUsage]
-        run.scheduler._admit(run.events)  # pyright: ignore[reportPrivateUsage]
-        run.scheduler._plan()  # pyright: ignore[reportPrivateUsage]
+    steps = completed_steps(run)
     assert (0, 150, 150_000, 1) in steps, "two pieces, the 50-row one read as windows"
     assert (2, 0, 10_000_000, 0) in steps
 
@@ -580,17 +710,34 @@ def test_step_done_counts_the_draft_pass_after_the_step():
     run = make()
     run.core.draft_ns = 4_000_000
     run.add(1, prompt_of(50), 3)
-    steps: list[tuple[int, int, int]] = []
-    for _ in range(1000):
-        if run.scheduler.idle:
-            break
-        for e in run.engine.wait(0):
-            if e.kind is EventKind.STEP_DONE:
-                steps.append((e.a, e.b, e.t_ns))
-            run.scheduler._handle(e, run.events)  # pyright: ignore[reportPrivateUsage]
-        run.scheduler._admit(run.events)  # pyright: ignore[reportPrivateUsage]
-        run.scheduler._plan()  # pyright: ignore[reportPrivateUsage]
-    assert (1, 0, 14_000_000) in steps, "a step's 10 ms and its draft pass's 4 ms"
+    assert (1, 0, 14_000_000, 0) in completed_steps(run), "a step's 10 ms and its draft pass's 4 ms"
+
+
+def test_full_timing_batch_cannot_hide_the_finishing_plans_records():
+    run = make()
+    run.core.timing.extend(abi.CTiming(abi.CTimingKind.PROMPT, 9999, 100, 0, 0, 10) for _ in range(4096))
+    run.add(1, prompt_of(50), 3)
+    assert (0, 50, 50_000, 0) in completed_steps(run)
+    assert len(run.engine.read_timing()) == 4096
+    assert len(run.engine.read_timing()) > 0
+
+
+def test_late_timing_is_history_only_and_close_starts_a_new_plan_sequence():
+    run = make()
+    run.core.timing.append(abi.CTiming(abi.CTimingKind.PROMPT, 1, 100, 0, 0, 10))
+    run.engine.sleep()
+    assert not run.core.timing
+    run.scheduler = Scheduler(run.engine, run.engine.wake())
+    run.add(1, prompt_of(50), 3)
+    assert (0, 50, 50_000, 0) in completed_steps(run)
+    run.engine.sleep()
+    run.engine.close()
+    run.core.seq = 0
+    facts = run.engine.open(replace(open_config(), shard_paths=("model.gguf",)))
+    assert not len(run.engine.read_timing())
+    run.scheduler = Scheduler(run.engine, facts)
+    run.add(2, prompt_of(50), 3)
+    assert (0, 50, 50_000, 0) in completed_steps(run)
 
 
 def test_done_carries_the_slots_counters_and_the_queue_wait():
@@ -632,6 +779,17 @@ def test_the_fit_report_compares_the_plan_with_the_native_expert_floor(tmp_path:
     assert fit.info(rows)["fit_experts_cached"] == f"-/-/{cached}"
 
 
+def test_multiple_groups_do_not_write_one_working_memory_figure(tmp_path: Path):
+    config, plan = setup.open_config(None, plan_options(cards=3, context=4096))
+    core = FakeCore(cards=3)
+    facts = NativeEngine(core=core).open(replace(config, shard_paths=("model.gguf",)))
+    working = tmp_path / "working.json"
+    report(
+        host.read(tmp_path, affinity={0}), [], plan, 1, replace(facts, expert_budget=plan.card_free), working=working
+    )
+    assert not working.exists()
+
+
 def test_the_new_core_counters_reach_the_engines_stats():
     run = make()
     c = abi.CStats(
@@ -667,7 +825,7 @@ def test_private_tail_requirement_comes_from_the_model_on_open_and_wake():
     assert engine.wake().private_prefix_tail
 
 
-def test_private_tail_model_cannot_use_a_disk_tier(tmp_path: Path):
+def test_private_tail_model_cannot_use_an_ordinary_disk_tier(tmp_path: Path):
     engine = NativeEngine(core=FakeCore(private_prefix_tail=True))
     facts = engine.open(replace(open_config(), shard_paths=("m.gguf",)))
     disk = DiskTier(tmp_path, "t", 2**30, facts=replace(facts, private_prefix_tail=False))
@@ -676,7 +834,7 @@ def test_private_tail_model_cannot_use_a_disk_tier(tmp_path: Path):
     assert exc.value.code is ErrorCode.INVALID_ARGUMENT
 
 
-def test_private_tail_disk_request_fails_before_ready_or_scanning_files(tmp_path: Path):
+def test_private_tail_disk_request_opens_a_separate_folder(tmp_path: Path):
     out = io.StringIO()
     status = process.serve(
         NativeEngine(core=FakeCore(private_prefix_tail=True)),
@@ -687,11 +845,9 @@ def test_private_tail_disk_request_fails_before_ready_or_scanning_files(tmp_path
         stdout=out,
         disk=lambda facts: DiskTier(tmp_path, "t", 2**30, facts=facts),
     )
-    assert status == 1
-    (line,) = out.getvalue().splitlines()
-    assert line.startswith("ERR - ")
-    assert "--kv-disk" in line
-    assert "private prefix tail" in line
+    assert status == 0
+    assert "READY " in out.getvalue()
+    assert (tmp_path / "t-next").is_dir()
     assert not (tmp_path / "t").exists()
 
 
@@ -726,6 +882,48 @@ def test_open_asks_for_swaps_and_drafting_but_with_adr_0016s_switches():
     fake = FakeCore()
     NativeEngine(core=fake).open(replace(open_config(), shard_paths=("m.gguf",), deterministic=True))
     assert fake.opened == (0, None)
+
+
+@pytest.mark.parametrize("experts", [0, 17])
+def test_expert_limit_reaches_plan_and_core(monkeypatch: pytest.MonkeyPatch, experts: int):
+    fake = FakeCore()
+
+    def open_native(_engine: object, config: OpenConfig, **_kwargs: object) -> int:
+        assert config.experts_cached == 48 * experts
+        NativeEngine(core=fake).open(replace(config, shard_paths=("m.gguf",)))
+        assert fake.config is not None
+        assert fake.config.flags == abi.ConfigFlag.SWAPS | abi.ConfigFlag.EXPERTS_SET
+        assert fake.config.experts_per_layer == experts
+        return 0
+
+    monkeypatch.setattr(process, "serve", open_native)
+    args = ["--backend", "mock", "--arch", "qwen4exp", "--experts", str(experts)]
+    assert process.main(args) == 0
+
+
+@pytest.mark.parametrize("limit", [None, 20.5])
+def test_card_memory_reaches_the_core_without_changing_reserve(monkeypatch: pytest.MonkeyPatch, limit: float | None):
+    fake = FakeCore()
+
+    def open_native(_engine: object, config: OpenConfig, **_kwargs: object) -> int:
+        NativeEngine(core=fake).open(replace(config, shard_paths=("m.gguf",)))
+        assert fake.config is not None
+        assert fake.config.reserve_bytes == 0
+        assert fake.config.card_memory_bytes == (round(limit * 2**30) if limit is not None else 0)
+        return 0
+
+    monkeypatch.setattr(process, "serve", open_native)
+    args = ["--backend", "mock", "--arch", "qwen4exp"]
+    assert process.main([*args, "--card-memory", str(limit)] if limit is not None else args) == 0
+
+
+@pytest.mark.parametrize("limit", [-1, 1 << 64])
+def test_invalid_card_memory_never_wraps(limit: int):
+    fake = FakeCore()
+    with pytest.raises(EngineError, match="card_memory_bytes") as error:
+        NativeEngine(core=fake).open(replace(open_config(), shard_paths=("m.gguf",), card_memory_bytes=limit))
+    assert error.value.code is ErrorCode.INVALID_ARGUMENT
+    assert fake.config is None
 
 
 @pytest.mark.parametrize("fixed", [False, True])
@@ -807,7 +1005,7 @@ def test_routing_profile_io_failure(monkeypatch: pytest.MonkeyPatch, failure: st
 
 
 @pytest.mark.parametrize("fallback", [False, True])
-def test_fixed_placement_reaches_core_only_during_open(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fallback: bool):
+def test_routing_profile_reaches_core_only_during_open(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fallback: bool):
     if fallback:
         monkeypatch.delattr(os, "memfd_create", raising=False)
         monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "missing"))
@@ -817,7 +1015,10 @@ def test_fixed_placement_reaches_core_only_during_open(monkeypatch: pytest.Monke
             assert config.max_cards == 1
             assert config.prompt_chunk == 128
             assert config.draft_max == 7
-            assert not config.flags & (abi.ConfigFlag.SWAPS | abi.ConfigFlag.SHARE_KV)
+            assert config.draft_min_p == 0  # let the provider select its floor and adaptive stopping
+            assert (config.flags & (abi.ConfigFlag.SWAPS | abi.ConfigFlag.SHARE_KV)) == (
+                abi.ConfigFlag.SWAPS | abi.ConfigFlag.SHARE_KV
+            )
             self.path = Path(config.routing_profile.decode())
             assert self.path.read_bytes() == b"placement\n"
             return super().open(config)
@@ -829,7 +1030,6 @@ def test_fixed_placement_reaches_core_only_during_open(monkeypatch: pytest.Monke
         max_cards=1,
         prompt_chunk=128,
         draft_max=7,
-        fixed_placement=True,
         routing_profile=b"placement\n",
     )
     NativeEngine(core=fake).open(config)
@@ -931,3 +1131,23 @@ def test_open_wires_hugetlb_kv_and_checkpoint_budgets_and_reads_facts() -> None:
     assert facts.kv_huge_bytes == 5_700_000_000
     assert facts.checkpoint_huge_bytes == 400_000_000
     assert facts.huge_pages_mapped_bytes == 15 * 2**30
+
+
+def test_native_image_layout_comes_from_the_encoder():
+    core = FakeCore(image_patch_bytes=588, image_merge=3)
+    engine = NativeEngine(core=core)
+    layout = protocol.ImageLayout(side=14, merge=3)
+    assert engine.open(replace(open_config(), shard_paths=("m.gguf",))).image_layout == layout
+    with pytest.raises(EngineError, match="image layout"):
+        engine.admit(0, GREEDY, (9,), (Image(0, 2, 2, bytes(4 * 768)),))
+    image = Image(0, 3, 3, bytes(9 * 588), layout=layout)
+    engine.admit(0, GREEDY, (9,), (image,))
+    assert core.images[0] == [image]
+    engine.close()
+
+
+@pytest.mark.parametrize(("patch", "merge"), [(0, 2), (769, 2), (768, 0)])
+def test_native_refuses_invalid_image_layout(patch: int, merge: int):
+    engine = NativeEngine(core=FakeCore(image_patch_bytes=patch, image_merge=merge))
+    with pytest.raises(EngineError, match="encoder patch layout"):
+        engine.open(replace(open_config(), shard_paths=("m.gguf",)))

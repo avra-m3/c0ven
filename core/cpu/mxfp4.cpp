@@ -32,12 +32,13 @@ inline float activation_scale(const uint8_t *p) {
 }
 
 #ifdef MX_TARGET
-const bool kVector = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") &&
+const bool kAvx2 = __builtin_cpu_supports("avx2");
+const bool kVector = kAvx2 && __builtin_cpu_supports("fma") &&
                      __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
                      __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512vbmi") &&
                      __builtin_cpu_supports("avx512vnni");
 
-MX_TARGET void quantize_vector(const float *x, uint8_t *dst, uint32_t k) {
+[[gnu::target("avx2")]] void quantize_vector(const float *x, uint8_t *dst, uint32_t k) {
   for (; k; k -= 32, x += 32, dst += 36) {
     __m256 v[4];
     __m256 peak = _mm256_setzero_ps();
@@ -59,7 +60,9 @@ MX_TARGET void quantize_vector(const float *x, uint8_t *dst, uint32_t k) {
       const __m256 up = _mm256_cmp_ps(_mm256_sub_ps(mag, whole), _mm256_set1_ps(0.5f), _CMP_GE_OQ);
       const __m256i q = _mm256_sub_epi32(_mm256_cvttps_epi32(whole), _mm256_castps_si256(up));
       const __m256i sign = _mm256_or_si256(_mm256_castps_si256(y), _mm256_set1_epi32(1));
-      const __m128i bytes = _mm256_maskz_cvtepi32_epi8(0xff, _mm256_sign_epi32(q, sign));
+      const __m256i signed_q = _mm256_sign_epi32(q, sign);
+      const __m128i words = _mm_packs_epi32(_mm256_castsi256_si128(signed_q), _mm256_extracti128_si256(signed_q, 1));
+      const __m128i bytes = _mm_packs_epi16(words, words);
       _mm_storel_epi64(reinterpret_cast<__m128i *>(dst + 8 * j), bytes);
     }
   }
@@ -105,7 +108,7 @@ constexpr auto dots(std::index_sequence<I...>) {
 void mxfp4_quantize(const float *x, void *dst, uint32_t k) {
   auto *p = static_cast<uint8_t *>(dst);
 #ifdef MX_TARGET
-  if (kVector) return quantize_vector(x, p, k);
+  if (kAvx2) return quantize_vector(x, p, k);
 #endif
   for (; k; k -= 32, x += 32, p += 36) {
     float peak = 0;

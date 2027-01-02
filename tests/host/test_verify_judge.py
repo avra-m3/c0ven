@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import pytest
 
-from tools import check, check_pr, verify, verify_judge, verify_report
+from tools import check, check_ctest, check_pr, verify, verify_judge, verify_report
 from tools.verify_judge import DEFAULT_MARGIN, IDENTICAL, NEEDS_DECISION, SAME, UNKNOWN, impact, judge
 
 ROOT = Path(__file__).parent / "fixtures/checks"
@@ -62,6 +62,15 @@ def test_matching_work_uses_only_total_time_at_one_percent():
     assert judge(runs, UNKNOWN).code == NEEDS_DECISION
     del runs[2].work["fixed"]["deltas"]["swapped_out_pages"]
     assert "Host swap readings unavailable" in judge(runs, UNKNOWN).notes
+
+
+def test_fixed_rounds_cannot_defer_even_when_the_counts_match():
+    runs = fixed_rounds()
+    for run in runs:
+        run.work["fixed"]["deltas"]["swap_rounds_skipped"] = 1
+    result = judge(runs, UNKNOWN)
+    assert result.code == NEEDS_DECISION
+    assert "Fixed work deferred an exchange" in result.notes
 
 
 def test_work_changes_prevent_timing_but_not_an_acceptance_failure():
@@ -390,6 +399,41 @@ def test_skipped_test_alone_leaves_coverage_partial(tmp_path: Path):
         assert result["tests"]["edges"]["encoder_test"] == state
 
 
+@pytest.mark.parametrize(
+    ("name", "output", "expected"),
+    [
+        ("ze_smoke_test", None, "blocked"),
+        ("encoder_test", "skipped over the limit", "blocked"),
+        ("encoder_test", "failed 0.8 0.8", "failed"),
+    ],
+)
+def test_public_test_status_includes_runner_checks(tmp_path: Path, name: str, output: str | None, expected: str):
+    step = "edges" if output else "gpu"
+    rows = [json.loads(line) for line in (ROOT / "suites/results.jsonl").read_bytes().splitlines()]
+    suite = next(row for row in rows if row.get("suite") == step)
+    if output:
+        suite["results"]["api_test"] = {"status": "passed"}
+        suite.update(verdict="pass", returncode=0)
+        text = f"SUBCASE img64 run\nSUBCASE img64 passed 1 1\nSUBCASE img8 run\nSUBCASE img8 {output}\nSUBCASES END"
+        encoder = check_ctest.encoder("flash-next", ["img8", "img64"], text)
+        events = [encoder, suite]
+    else:
+        suite["results"][name]["cards"] = 1
+        suite["verdict"] = "blocked"
+        events = [suite]
+    log = tmp_path / "results.jsonl"
+    log.write_text("".join(json.dumps(row) + "\n" for row in events))
+    result = verify_report._assessment(  # pyright: ignore[reportPrivateUsage]
+        {}, [], [], [log], failed=True, complete=False, gaps=[]
+    )
+    assert result["tests"][step][name] == expected
+    assert result["correctness"] == ("failed" if expected == "failed" else "unknown")
+    plan = dict(base="1" * 40, head="2" * 40, model="model.gguf")
+    public = check_pr.verification(dict(plan=plan, verification=result))
+    assert f"{name} ({expected})" in public.split("<details>")[0]
+    assert f"{name} (passed)" not in public
+
+
 def test_affected_plan_and_partial_output(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
     model = tmp_path / "test.gguf"
     model.write_bytes(b"model")
@@ -548,6 +592,7 @@ def commit(tree: Path, name: str, content: str | None = None):
         "CMakeLists.txt",
         "tools/check_new.py",
         "tools/verify_new.py",
+        "tools/model_fetch.py",
         "tools/CMakeLists.txt",
         "docs/model/manifest.json",
         "unknown.xyz",
@@ -565,6 +610,9 @@ def test_affected_pairs_both_long_groups_for_each_change(tmp_path: Path, path: s
     reason, paired = impact(a, b)
     assert reason not in (SAME, UNKNOWN)
     assert paired == ["long", "long-two"]
+    if path in {"docs/model/manifest.json", "unknown.xyz"}:
+        assert reason != IDENTICAL
+        assert impact(a, b, mock=True) == (reason, paired)
 
 
 def test_serving_inputs(tmp_path: Path):
@@ -580,7 +628,17 @@ def test_serving_inputs(tmp_path: Path):
         (tree / "build").mkdir()
         (tree / "build/CMakeCache.txt").write_text("CMAKE_BUILD_TYPE:STRING=Release\n")
     assert impact(a, b) == (SAME, [])
-    for p in ("docs/TESTING.md", "LICENSE", ".github/workflows/ci.yml", "reference/messages.jsonl", "tools/check.py"):
+    for p in (
+        "docs/TESTING.md",
+        "LICENSE",
+        ".github/workflows/ci.yml",
+        "reference/messages.jsonl",
+        "tools/check.py",
+        "tools/check_nano.py",
+        "tools/verify_worker.py",
+        "tools/verify_inputs.json",
+        "tools/benchmark.py",
+    ):
         commit(b, p)
     assert impact(a, b) == (SAME, [])
     cache = b / "build/CMakeCache.txt"
@@ -604,14 +662,5 @@ def test_serving_inputs(tmp_path: Path):
     (b / "build/core/libengine.so").write_bytes(b"other")
     assert impact(a, b)[0] == "Different serving binaries"
     (b / "build/core/libengine.so").write_bytes(b"same")
-    commit(b, "docs/model/manifest.json")
-    assert impact(a, b, mock=True)[0] != SAME
-    assert impact(a, b)[0] != IDENTICAL
-    commit(b, "unknown.xyz")
-    assert impact(a, b, mock=True)[0] != SAME
-    commit(b, "engine/scheduler.py")
-    assert impact(a, b)[1] == paired
-    commit(b, "core/models/qwen4/prompt.cpp")
-    assert impact(a, b)[1] == ["long", "long-two"]
     commit(b, "uv.lock")
     assert impact(a, b)[0] == "Different dependencies"

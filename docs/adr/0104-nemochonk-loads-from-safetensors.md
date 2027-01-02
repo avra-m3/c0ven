@@ -1,7 +1,10 @@
 # ADR-0104: NemoChonk Nano loads from Mistral's safetensors checkpoint
 
-**Status:** draft, 2026-12-24. Extends [ADR-0061](0061-the-core-picks-its-model-by-the-files-architecture.md), item 2,
+**Status:** draft, 2026-12-24. Item 2 superseded in part by [ADR-0115](0115-prepare-model-files-at-open.md).
+Item 3 superseded in part by [ADR-0111](0111-nano-gguf.md).
+Extends [ADR-0061](0061-the-core-picks-its-model-by-the-files-architecture.md), item 2,
 which selects a model by a GGUF's `general.architecture` only.
+Item 4 and the two-card requirement in item 6 superseded by [ADR-0134](0134-shared-card-groups.md).
 **Revisit when:** a second safetensors model is added, or a GGUF keeps Nano's MXFP4 experts, routing and draft layer
 in a form the engine reads.
 

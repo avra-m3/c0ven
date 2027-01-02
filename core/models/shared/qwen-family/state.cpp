@@ -7,122 +7,77 @@
 #include <stdexcept>
 #include <string>
 
-#include "model_impl.h"
+#include "models/shared/qwen-family/card.h"
+#include "models/shared/qwen-family/upload.h"
 
+#include "models/shared/checkpoints.h"
 #include "models/shared/qwen-family/fixed_state.h"
 #include "models/shared/qwen-family/page_runs.h"
 
-namespace engine::QWEN_MODEL {
+namespace engine::qwen_family {
 
 using namespace detail;
 
-uint64_t Model::slot_state_bytes() { return qwen_family::fixed_state_bytes(cards_); }
+uint64_t Runtime::slot_state_bytes() { return qwen_family::fixed_state_bytes(cards_); }
 
-void Model::save_slot(uint32_t slot, uint8_t *dst) {
+void Runtime::save_slot(uint32_t slot, uint8_t *dst) {
   if (slot >= opt_.slots) throw std::runtime_error("slot out of range");
   wait_commit();
   if (host_pool_ && host_pool_->contains(dst)) {
-    if (!ckpt_bounce_) throw std::logic_error("save_slot: missing checkpoint staging buffer");
-    qwen_family::read_fixed_state_staged(cards_, slot, dst, ckpt_bounce_);
+    if (!ckpt_slab_.bounce()) throw std::logic_error("save_slot: missing checkpoint staging buffer");
+    qwen_family::read_fixed_state_staged(cards_, slot, dst, ckpt_slab_.bounce());
   } else {
     qwen_family::read_fixed_state(cards_, slot, dst);
   }
 }
 
-void Model::load_slot(uint32_t slot, const uint8_t *src) {
+void Runtime::load_slot(uint32_t slot, const uint8_t *src) {
   if (slot >= opt_.slots) throw std::runtime_error("slot out of range");
   wait_commit();
   if (host_pool_ && host_pool_->contains(src)) {
-    if (!ckpt_bounce_) throw std::logic_error("load_slot: missing checkpoint staging buffer");
-    qwen_family::write_fixed_state_staged(cards_, slot, src, ckpt_bounce_);
+    if (!ckpt_slab_.bounce()) throw std::logic_error("load_slot: missing checkpoint staging buffer");
+    qwen_family::write_fixed_state_staged(cards_, slot, src, ckpt_slab_.bounce());
   } else {
     qwen_family::write_fixed_state(cards_, slot, src);
   }
 }
 
-void *Model::alloc_pinned(size_t bytes) { return rt_->alloc_host(bytes); }
-void Model::free_pinned(void *p) {
+void *Runtime::alloc_pinned(size_t bytes) { return rt_->alloc_host(bytes); }
+void Runtime::free_pinned(void *p) {
   if (host_pool_ && host_pool_->contains(p))
     throw std::logic_error("free_pinned called on a HostPool suballocation");
   rt_->free(p);
 }
 
-void Model::alloc_checkpoints(uint32_t count, uint64_t slot_bytes, std::vector<uint8_t *> &out) {
-  out.assign(count, nullptr);
-  info_.checkpoint_huge_bytes = 0;
-  if (count == 0) {
-    info_.huge_pages_mapped_bytes = host_pool_ ? host_pool_->total_mapped_bytes() : 0;
-    return;
-  }
-  const uint64_t stride = align256(slot_bytes);
-  const uint64_t total = (uint64_t)count * stride;
-  if (host_pool_ && opt_.checkpoint_huge_bytes > 0) {
-    if (HostSlab *slab = host_pool_->alloc_slab(HostPoolTag::checkpoints, total, opt_.checkpoint_huge_bytes)) {
-      const uint64_t need = qwen_family::max_fixed_state_region(cards_);
-      if (need > ckpt_bounce_bytes_) {
-        if (ckpt_bounce_) rt_->free(ckpt_bounce_);
-        ckpt_bounce_ = nullptr;
-        ckpt_bounce_bytes_ = 0;
-        ckpt_bounce_ = static_cast<uint8_t *>(rt_->alloc_host(need));
-        ckpt_bounce_bytes_ = need;
-      }
-      for (uint32_t i = 0; i < count; i++) out[i] = slab->carve(slot_bytes, 256);
-      info_.checkpoint_huge_bytes = host_pool_->payload_bytes(HostPoolTag::checkpoints);
-      info_.huge_pages_mapped_bytes = host_pool_->total_mapped_bytes();
-      return;
-    }
-    host_pool_->check_fallback(HostPoolTag::checkpoints, total, opt_.huge_fallback_bytes);
-  }
-  try {
-    for (uint32_t i = 0; i < count; i++) out[i] = static_cast<uint8_t *>(rt_->alloc_host(slot_bytes));
-  } catch (...) {
-    for (uint8_t *p : out)
-      if (p) rt_->free(p);
-    out.clear();
-    throw;
-  }
-  info_.huge_pages_mapped_bytes = host_pool_ ? host_pool_->total_mapped_bytes() : 0;
+void Runtime::alloc_checkpoints(uint32_t count, uint64_t slot_bytes, std::vector<uint8_t *> &out) {
+  ckpt_slab_.allocate(*rt_, host_pool_.get(), opt_.checkpoint_huge_bytes, opt_.huge_fallback_bytes, info_, count,
+                      slot_bytes, out);
 }
 
-void Model::free_checkpoints(std::vector<uint8_t *> &ptrs) {
-  // A failed wake can leave a slab without any published slot pointers.
-  if (host_pool_ && host_pool_->slab(HostPoolTag::checkpoints)) {
-    host_pool_->release_slab(HostPoolTag::checkpoints);
-    if (ckpt_bounce_) rt_->free(ckpt_bounce_);
-    ckpt_bounce_ = nullptr;
-    ckpt_bounce_bytes_ = 0;
-  } else {
-    for (uint8_t *p : ptrs)
-      if (p) rt_->free(p);
-  }
-  ptrs.clear();
-  info_.checkpoint_huge_bytes = 0;
-  info_.huge_pages_mapped_bytes = host_pool_ ? host_pool_->total_mapped_bytes() : 0;
+void Runtime::free_checkpoints(std::vector<uint8_t *> &ptrs) {
+  ckpt_slab_.release(*rt_, host_pool_.get(), info_, ptrs);
 }
 
-void Model::set_pages(uint32_t slot, uint32_t first, const uint32_t *pages, uint32_t n) {
-  if (slot >= opt_.slots || first > npp_ || n > npp_ - first) throw std::runtime_error("pages out of the slot's table");
-  for (uint32_t i = 0; i < n; i++)
-    if (pages[i] >= kv_pages_ || pages[i] % page_classes_ != (first + i) % page_classes_)
-      throw std::runtime_error("page " + std::to_string(pages[i]) + " cannot hold logical page " +
-                               std::to_string(first + i));
+void Runtime::set_pages(uint32_t slot, uint32_t first, const uint32_t *pages, uint32_t n) {
+  if (n && !pages) throw std::invalid_argument("pages pointer is null");
+  const shared::PageTableLayout layout{opt_.slots, npp_, kv_pages_, page_classes_};
+  shared::validate_page_table_write(layout, slot, first, std::span(pages, n));
   if (kv_res_) kvs_to_[slot] = 0;  // the slot's new pages have no resident copy
   if (n == 0) return;
   if (!ptab_host_.empty()) std::memcpy(ptab_host_.data() + (size_t)slot * npp_ + first, pages, (size_t)n * 4);
   // The immediate list copies from the caller's memory before it returns.
-  for (auto &card : cards_) {
+  upload_all(cards_, [&](const auto &card) {
     card->up->copy(card->ptab + (size_t)slot * npp_ + first, pages, (size_t)n * 4);
-    card->up->synchronize();
-  }
+  });
 }
 
-void Model::copy_cells(uint32_t from, uint32_t to, uint32_t cells) {
+void Runtime::copy_cells(uint32_t from, uint32_t to, uint32_t cells) {
   if (from >= kv_pages_ || to >= kv_pages_ || from % page_classes_ != to % page_classes_ || cells >= KV_PAGE_CELLS)
     throw std::runtime_error("copy between pages out of range");
   if (cells == 0 || from == to) return;
   if (kv_res_) std::fill(kvs_to_.begin(), kvs_to_.end(), 0);  // `to` loses its resident copy
   const uint32_t none = KV_NO_PAGE;
-  for (auto &card : cards_) {
+  upload_all(cards_, [&](const auto &card) {
     const uint32_t C = card->C;
     const uint64_t kvb = (uint64_t)card->nkv * shape_.kv_head_bytes();
     const uint64_t ikb = shape_.idx_key_bytes();
@@ -146,15 +101,14 @@ void Model::copy_cells(uint32_t from, uint32_t to, uint32_t cells) {
       if (from % C == card->c)
         card->up->copy(L.raw + kv_cell(to / C, 0) * ikb, L.raw + kv_cell(from / C, 0) * ikb, cells * ikb);
     }
-    card->up->synchronize();
-  }
+  });
 }
 
-void Model::kv_back(uint32_t pages) {
+void Runtime::kv_back(uint32_t pages) {
   if (share_ && pages > kv_want_) kv_need(pages, ring_want_);
 }
 
-uint64_t Model::kv_page_bytes() const {
+uint64_t Runtime::kv_page_bytes() const {
   uint64_t n = 0;
   for (auto &card : cards_)
     for (uint32_t l = card->l0; l < card->l1; l++)
@@ -163,9 +117,8 @@ uint64_t Model::kv_page_bytes() const {
   return n + (uint64_t)shape_.attn_layers() * (KV_PAGE_CELLS * shape_.idx_key_bytes() + shape_.idx_d * 4ull);
 }
 
-void Model::read_pages(const uint32_t *pages, uint32_t n, uint8_t *dst) {
-  for (uint32_t i = 0; i < n; i++)
-    if (pages[i] >= kv_pages_) throw std::runtime_error("page " + std::to_string(pages[i]) + " out of the pool");
+void Runtime::read_pages(const uint32_t *pages, uint32_t n, uint8_t *dst) {
+  shared::validate_page_ids(pages, n, kv_pages_);
   if (n == 0) return;
   wait_commit();
   std::vector<bool> queued(cards_.size(), false);
@@ -191,9 +144,8 @@ void Model::read_pages(const uint32_t *pages, uint32_t n, uint8_t *dst) {
     if (queued[c]) cards_[c]->page_copy->synchronize();
 }
 
-void Model::write_pages(const uint32_t *pages, uint32_t n, const uint8_t *src) {
-  for (uint32_t i = 0; i < n; i++)
-    if (pages[i] >= kv_pages_) throw std::runtime_error("page " + std::to_string(pages[i]) + " out of the pool");
+void Runtime::write_pages(const uint32_t *pages, uint32_t n, const uint8_t *src) {
+  shared::validate_page_ids(pages, n, kv_pages_);
   if (n == 0) return;
   wait_commit();
   if (kv_res_) std::fill(kvs_to_.begin(), kvs_to_.end(), 0);  // the pages lose their resident copies
@@ -234,4 +186,4 @@ void Model::write_pages(const uint32_t *pages, uint32_t n, const uint8_t *src) {
     if (queued[c]) cards_[c]->page_copy->synchronize();
 }
 
-}  // namespace engine::QWEN_MODEL
+}  // namespace engine::qwen_family

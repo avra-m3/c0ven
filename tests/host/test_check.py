@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from tools import check, verify_judge, verify_pieces
+from tools import check, check_coverage, verify_judge, verify_pieces
 from tools import verify_metrics as vm
 from tools.check import (
     Client,
@@ -75,7 +75,7 @@ def test_piece_verdict_matches_uninterrupted_check(
         leg.config = config
         if config == "fixed":
             leg.work["fixed"] = dict(plan_hash=1, experts_cached=1, deltas=dict.fromkeys(verify_judge.WORK_COUNTERS, 1))
-            leg.work["fixed"]["deltas"]["swapped_out_pages"] = 0
+            leg.work["fixed"]["deltas"].update(swapped_out_pages=0, swap_rounds_skipped=0)
             leg.requests[0].update(sha="same", finish="length")
         runner.runs.append(leg)
         return leg
@@ -346,7 +346,9 @@ def test_control_collects_single_request_work():
         patch.object(check.http.client, "HTTPConnection") as connection,
     ):
         connection.return_value.getresponse.return_value = _response({"prompt_tokens": 32, "completion_tokens": 128})
-        run_scenario(name, client, {name: {"id": "edit", "body": body}}, ROOT)
+        messages = {name: {"id": "edit", "body": body}}
+        assert check.scenario_requests(name, messages, ROOT) == (("alone", "edit", body),)
+        run_scenario(name, client, messages, ROOT)
     assert len(client.run.requests) == 1
     assert client.run.requests[0]["id"] == "edit"
     work = client.run.work[name]
@@ -415,6 +417,7 @@ def _control_leg(runner: check.Check, arm: str, config: str, scenarios: tuple[st
         ("lookup_drafts", 1),
         ("layer_drafts", 1),
         ("steps", 126),
+        ("swap_rounds_skipped", 1),
         ("sha", "different"),
         ("tokens", 127),
         ("plan_hash", 2),
@@ -581,6 +584,16 @@ def _response(usage: check.Rec | None = None):
         chunks.append({"choices": [], "usage": usage})
     reply.__iter__.return_value = [b"data: " + json.dumps(chunk).encode() for chunk in chunks] + [b"data: [DONE]"]
     return reply
+
+
+@pytest.mark.parametrize("profile", ["flash-next", "qwen4"])
+def test_dflash_rejects_an_unpinned_vocabulary(profile: str, tmp_path: Path):
+    (tmp_path / "model.safetensors").touch()
+    (tmp_path / "config.json").write_text("{}")
+    (tmp_path / "draft-vocab.u32").write_bytes((42).to_bytes(4, "little"))
+    drafter = check._drafter  # pyright: ignore[reportPrivateUsage]
+    with patch.object(check, "_verify_model_file"), pytest.raises(check.Stop, match="unpinned drafter vocabulary"):
+        drafter("draft", tmp_path, profile, check.fixtures.Digests())
 
 
 def test_runtime_drafting_reads_only_an_explicit_provider():
@@ -823,28 +836,22 @@ def test_qwen4_profile_selects_gpu_and_edge_tests(monkeypatch: pytest.MonkeyPatc
         runner.step2()
         runner.step5({"same-tokens", "long", "long-two", "one-card"})
 
-    assert [call.args[:2] for call in ctest.call_args_list] == [
-        (
+    gpu, matvec, edges = ctest.call_args_list
+    assert gpu.args == (
+        "gpu",
+        [
+            "-L",
             "gpu",
-            [
-                "-L",
-                "gpu",
-                "-R",
-                "^(ze_smoke|moe|step_rows|topk|gemm|qgemm|swiglu_limit|dflash_attn|attn|"
-                "yarn_kernel|kv16|qwen4_gdn|qwen4_features|qwen4_hc|qwen4_prompt_p2p|qwen4_qsa_selection|qwen4_gdn_chunk|"
-                "qwen4_dflash_provider_gpu|qwen4_terminal_fork|qwen4_dflash|qwen4_mtp_provider_gpu|qwen4_kl|"
-                "hugetlb_kv_ckpt)_test$",
-            ],
-        ),
-        ("matvec", ["-L", "gpu", "-R", "^matvec_test$"]),
-        ("edges", ["-R", "^(qwen4_api|qwen4_encoder)_test$"]),
-    ]
-    assert ctest.call_args_list[1].kwargs == {"extra_env": {"FLASH_MODEL": str(ROOT / "model.gguf")}}
-
-
-def test_both_profiles_run_shared_kv16():
-    assert not re.search(check.NON_FLASH_GPU_TESTS, "kv16_test")
-    assert re.search(check.QWEN4_GPU_TESTS, "kv16_test")
+            "-R",
+            "^(ze_smoke|moe|step_rows|topk|gemm|qgemm|swiglu_limit|dflash_attn|attn|"
+            "yarn_kernel|kv16|qwen_router|qwen4_gdn|qwen4_features|qwen4_hc|qwen4_prompt_p2p|"
+            "qwen4_qsa_selection|qwen4_gdn_chunk|qwen4_dflash_provider_gpu|qwen4_dflash|"
+            "qwen4_mtp_provider_gpu|qwen4_kl|hugetlb_kv_ckpt)_test$",
+        ],
+    )
+    assert matvec.args == ("matvec", ["-L", "gpu", "-R", "^matvec_test$"])
+    assert matvec.kwargs == {"extra_env": {"FLASH_MODEL": str(ROOT / "model.gguf")}}
+    assert edges.args == ("edges", ["-R", "^(qwen4_api|qwen4_encoder)_test$"])
 
 
 def test_flash_next_profile_excludes_qwen4_gpu_tests(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
@@ -1022,9 +1029,14 @@ def test_gpu_evidence(ctest_build: Path, monkeypatch: pytest.MonkeyPatch, device
         "dflash_attn",
         "attn",
         "kv16",
+        "qwen_router",
         "qwen4exp_hugetlb_kv_ckpt",
         "yarn_kernel",
+        "mxfp4",
+        "nemochonk_kernels",
+        "pixtral_gpu",
         "batch",
+        "event_batch",
         "pack",
         "mtp_provider_gpu",
         "dflash_provider_gpu",
@@ -1056,7 +1068,7 @@ def test_gpu_evidence(ctest_build: Path, monkeypatch: pytest.MonkeyPatch, device
     assert "new_test" in row["selected"]
     assert row["results"]["new_test"]["status"] == "passed"
     assert row["results"]["ze_smoke_test"]["cards"] == devices
-    assert legacy == {"step": "gpu", "rc": 0, "summary": "20 required tests passed"}
+    assert legacy == {"step": "gpu", "rc": 0, "summary": f"{len(names)} required tests passed"}
     filters = ["-L", "gpu", "-E", "^(api|vision|encoder|qwen4_.*|hugetlb_kv_ckpt)_test$"]
     assert [json.loads(line) for line in (ctest_build / "calls").read_text().splitlines()] == [
         [[*filters, "--show-only=json-v1"], str(devices), mask],
@@ -1189,6 +1201,18 @@ def test_missing_inventory_stops_before_execution(ctest_build: Path, monkeypatch
     assert len((ctest_build / "calls").read_text().splitlines()) == 1
     with pytest.raises(check.Blocked, match=r"missing from discovery: .*hugetlb_kv_ckpt_test"):
         runner.step2()
+
+
+def test_failed_discovery_reports_missing_required_tests(ctest_build: Path, monkeypatch: pytest.MonkeyPatch):
+    runner = parse_check(monkeypatch, ctest_build.parent)
+    runner.b = ctest_build.parent
+    with pytest.raises(check.Blocked, match="--show-only=json-v1"):
+        runner.step2()
+    rows = [json.loads(line) for line in (runner.out / "results.jsonl").read_text().splitlines()]
+    assert check_coverage.ctest_statuses(rows) == {
+        "gpu": dict.fromkeys(check.check_ctest.REQUIRED["flash-next"]["gpu"], "missing")
+        | {"hugetlb_kv_ckpt_test": "not_applicable"}
+    }
 
 
 def test_kl_checks_loaded_devices(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):

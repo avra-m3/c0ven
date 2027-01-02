@@ -11,18 +11,30 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Literal
 
 import protocol
-from frontend.body import array, boolean, number, obj
+from frontend import tool_calls
+from frontend.body import (
+    JSONObject,
+    array,
+    boolean,
+    content_blocks,
+    mixed_content,
+    number,
+    obj,
+    requested_effort,
+    settings,
+    streaming,
+    template_conversation,
+    text_content,
+)
 from frontend.generate import BadRequest, End, Finish, Request, Result
-from frontend.images import ImageError, from_data_url
-from frontend.openai_api import EFFORTS as OPENAI_EFFORTS
-from frontend.openai_api import THINKING_OFF, check_json_output, settings_from, tool_arguments, with_json_instruction
+from frontend.images import from_data_url
+from frontend.openai_api import check_json_output, with_json_instruction
 from frontend.output import Content, Piece, Reasoning, ToolCall, ToolCallStart
-from frontend.template import Conversation, Efforts, TextParts
+from frontend.template import Efforts, TextParts
 
-type JSONObject = dict[str, Any]
 type SSE = tuple[str, JSONObject]
 
 _TEXT_PARTS = ("input_text", "output_text", "text")
@@ -59,45 +71,20 @@ def _join_text(first: str, second: str, sep: str = "") -> str:
     return TextParts((*left, *mid, *right))
 
 
-def _parts_text(content: object, what: str) -> str:
-    """A message's content as text: a string, or text parts kept as TextParts for segment encoding."""
-    if content is None:
-        return ""
-    if isinstance(content, str):
-        return content
-    parts: list[str] = []
-    for part in array(content, what):
-        p = obj(part, what)
-        if p.get("type") not in _TEXT_PARTS:
-            raise BadRequest(f"{what}: only text parts are supported here, not {p.get('type')!r}")
-        parts.append(str(p.get("text", "")))
-    return TextParts(parts)
-
-
 def _user_content(content: object, what: str, images: list[bytes]) -> str | list[JSONObject]:
-    """A user message's content: text, or template items with each image's bytes added to `images`."""
     if content is None or isinstance(content, str):
-        return _parts_text(content, what)
-    parts = [obj(part, what) for part in array(content, what)]
-    if all(p.get("type") in _TEXT_PARTS for p in parts):
-        return TextParts(str(p.get("text", "")) for p in parts)
-    items: list[JSONObject] = []
-    for p in parts:
-        match p.get("type"):
-            case "input_text" | "output_text" | "text":
-                items.append({"type": "text", "text": str(p.get("text", ""))})
-            case "input_image":
-                url = p.get("image_url")
-                if not isinstance(url, str):
-                    raise BadRequest(f"{what}: an input_image needs image_url; file ids are not supported")
-                try:
-                    images.append(from_data_url(url))
-                except ImageError as exc:
-                    raise BadRequest(f"{what}: {exc}") from None
-                items.append({"type": "image"})
-            case kind:
-                raise BadRequest(f"{what}: only text and input_image parts are supported, not {kind!r}")
-    return items
+        return content or ""
+
+    def media(part: JSONObject) -> str:
+        if part.get("type") != "input_image":
+            raise BadRequest(f"{what}: only text and input_image parts are supported, not {part.get('type')!r}")
+        url = part.get("image_url")
+        if not isinstance(url, str):
+            raise BadRequest(f"{what}: an input_image needs image_url; file ids are not supported")
+        images.append(from_data_url(url))
+        return "image"
+
+    return mixed_content(content_blocks(content, what), what, media, _TEXT_PARTS)
 
 
 def _reasoning_text(item: JSONObject, what: str) -> str:
@@ -135,7 +122,7 @@ def _messages(raw: object, instructions: str | None, images: list[bytes]) -> lis
 
     pending_reasoning: list[str] = []
     pending_calls: list[str] = []
-    pending_outputs: dict[str, JSONObject] = {}
+    pending_outputs: list[tuple[str, JSONObject]] = []
 
     def assistant() -> JSONObject:
         msg = out[-1] if out and out[-1]["role"] == "assistant" else None
@@ -152,10 +139,9 @@ def _messages(raw: object, instructions: str | None, images: list[bytes]) -> lis
             assistant()
         if not pending_calls or (not all_calls and not pending_outputs):
             return
-        for cid in pending_calls:
-            if cid not in pending_outputs:
-                raise BadRequest(f"missing function_call_output for {cid!r}")
-        out.extend(pending_outputs[cid] for cid in pending_calls)
+        for item in tool_calls.ordered_results(pending_calls, pending_outputs, "function_call", "function_call_output"):
+            output = _user_content(item.get("output"), "function_call_output.output", images)
+            out.append({"role": "tool", "content": output, "tool_call_id": item["call_id"]})
         pending_calls.clear()
         pending_outputs.clear()
 
@@ -167,14 +153,14 @@ def _messages(raw: object, instructions: str | None, images: list[bytes]) -> lis
             match item.get("role"):
                 case "system" | "developer":
                     flush(all_calls=True)
-                    _append_system(out, _parts_text(item.get("content"), what))
+                    _append_system(out, text_content(item.get("content"), what, _TEXT_PARTS))
                 case "user":
                     flush(all_calls=True)
                     out.append({"role": "user", "content": _user_content(item.get("content"), what, images)})
                 case "assistant":
                     flush()
                     msg = assistant()
-                    msg["content"] = _join_text(msg["content"], _parts_text(item.get("content"), what))
+                    msg["content"] = _join_text(msg["content"], text_content(item.get("content"), what, _TEXT_PARTS))
                 case role:
                     raise BadRequest(f"{what}: unknown role {role!r}")
         elif kind == "reasoning":
@@ -187,10 +173,7 @@ def _messages(raw: object, instructions: str | None, images: list[bytes]) -> lis
             call_id = _req_str(item, "call_id", what)
             if call_id in pending_calls:
                 raise BadRequest(f"{what}: duplicate call_id {call_id!r}")
-            call: JSONObject = {
-                "id": call_id,
-                "function": {"name": name, "arguments": tool_arguments(item.get("arguments"), what)},
-            }
+            call = tool_calls.call(name, item.get("arguments"), call_id, what)
             assistant().setdefault("tool_calls", []).append(call)
             pending_calls.append(call_id)
         elif kind == "function_call_output":
@@ -199,12 +182,7 @@ def _messages(raw: object, instructions: str | None, images: list[bytes]) -> lis
             call_id = _req_str(item, "call_id", what)
             if call_id not in pending_calls:
                 raise BadRequest(f"{what}: no function_call for call_id {call_id!r}")
-            if call_id in pending_outputs:
-                raise BadRequest(f"{what}: duplicate function_call_output for call_id {call_id!r}")
-            output = item.get("output")
-            if not isinstance(output, str):
-                output = _user_content(output, f"{what}.output", images)
-            pending_outputs[call_id] = {"role": "tool", "content": output, "tool_call_id": call_id}
+            pending_outputs.append((call_id, item))
         else:
             raise BadRequest(f"{what}: item type {kind!r} is not supported")
 
@@ -253,11 +231,9 @@ def _text_format(text: JSONObject) -> tuple[JSONObject, bool]:
     raise BadRequest(f"text.format type {kind!r} is not supported")
 
 
-def _reasoning(body: JSONObject) -> tuple[str | None, str | None]:
+def _reasoning(body: JSONObject, efforts: Efforts) -> tuple[str | None, str | None]:
     reasoning = obj(body.get("reasoning") or {}, "reasoning")
-    effort = reasoning.get("effort")
-    if effort is not None and (not isinstance(effort, str) or effort not in OPENAI_EFFORTS):
-        raise BadRequest(f"reasoning.effort {effort!r} is not one of {list(OPENAI_EFFORTS)}")
+    effort = requested_effort(reasoning.get("effort"), efforts, "reasoning.effort")
     summary = reasoning.get("summary")
     if summary is not None and (not isinstance(summary, str) or summary not in _SUMMARIES):
         raise BadRequest(f"reasoning.summary {summary!r} is not one of {list(_SUMMARIES)}")
@@ -295,17 +271,12 @@ def parse(body: JSONObject, defaults: protocol.Settings, efforts: Efforts) -> tu
         raise BadRequest("tool_choice must be 'auto' or 'none': the engine cannot force a call")
     active_tools = [] if choice == "none" else nested
 
-    effort, summary = _reasoning(body)
+    effort, summary = _reasoning(body, efforts)
     fmt, check_json = _text_format(obj(body.get("text") or {}, "text"))
     if check_json:
         messages = with_json_instruction(messages, fmt.get("schema") if fmt.get("type") == "json_schema" else None)
 
-    conversation = Conversation(
-        messages,
-        active_tools or None,
-        enable_thinking=False if effort in THINKING_OFF else None,
-        reasoning_effort=efforts.nearest(effort) if effort is not None and effort not in THINKING_OFF else None,
-    )
+    conversation = template_conversation(body, messages, active_tools, efforts, effort)
     max_tokens = number(body, "max_output_tokens", int)
     max_out = int(max_tokens) if max_tokens is not None else None
     user = body.get("user")
@@ -329,9 +300,9 @@ def parse(body: JSONObject, defaults: protocol.Settings, efforts: Efforts) -> tu
         "user": user,
         "metadata": obj(metadata, "metadata") if metadata is not None else None,
     }
-    schemas = {str(t["name"]): obj(t["parameters"], "parameters") for t in flat} if active_tools else None
-    request = Request(conversation, settings_from(body, defaults), max_out, (), schemas, tuple(images))
-    return request, boolean(body.get("stream")) is True, Meta(echo, check_json, summary is not None)
+    schemas = tool_calls.schemas(active_tools)
+    request = Request(conversation, settings(body, defaults), max_out, (), schemas, tuple(images))
+    return request, streaming(body), Meta(echo, check_json, summary is not None)
 
 
 def _id(prefix: str) -> str:

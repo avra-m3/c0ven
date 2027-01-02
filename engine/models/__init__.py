@@ -29,24 +29,8 @@ def effective_cpu_workers(default: int) -> int:
     return workers
 
 
-def safetensors_architecture(model: Path) -> str:
-    """Identify an indexed checkpoint by its parameters. Reject unknown directories, indexes and shards."""
-    from engine.models.nemochonk.tensors import recognize  # noqa: PLC0415
-
-    if recognize(model):
-        return "nemochonk"
-    raise ValueError(f"unsupported safetensors checkpoint: {model}")
-
-
 class ModelSetup(Protocol):
     """What the engine process and `tools/plan.py` take from a model's setup module."""
-
-    SUPPORTS_KV_DISK: bool
-    """Whether the core can save and restore the model's KV pages and checkpoints."""
-
-    def planning_cards(self, available: int) -> int:
-        """How many of the first `available` cards to pass to planning. Zero means no cards were read."""
-        ...
 
     def open_config(
         self,

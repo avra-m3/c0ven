@@ -9,29 +9,14 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from tools import check_child
-
-_SHARED = """ze_smoke moe step_rows topk gemm qgemm swiglu_limit dflash_attn attn yarn_kernel kv16"""
-_FLASH = """matvec gdn_chunk qwen4exp_hugetlb_kv_ckpt batch pack mtp_provider_gpu
-            dflash_provider_gpu dflash kl"""
-_QWEN = """qwen4_gdn qwen4_features qwen4_hc qwen4_prompt_p2p qwen4_qsa_selection qwen4_gdn_chunk
-           qwen4_dflash_provider_gpu qwen4_terminal_fork qwen4_dflash qwen4_mtp_provider_gpu qwen4_kl hugetlb_kv_ckpt"""
-
-
-def _names(stems: str) -> list[str]:
-    return [f"{stem}_test" for stem in stems.split()]
-
+from tools import check_cases, check_child
 
 REQUIRED = {
-    "flash-next": {"gpu": _names(f"{_SHARED} {_FLASH}"), "edges": _names("api vision encoder")},
-    "qwen4": {
-        "gpu": _names(f"{_SHARED} {_QWEN}"),
-        "matvec": _names("matvec"),
-        "edges": _names("qwen4_api qwen4_encoder"),
-    },
+    name: {step: list(tests) for step, tests in profile.suites} for name, profile in check_cases.PROFILES.items()
 }
-QWEN4_GPU_TESTS = "^(" + "|".join(f"{_SHARED} {_QWEN}".split()) + ")_test$"
+QWEN4_GPU_TESTS = "^(" + "|".join(n.removesuffix("_test") for n in REQUIRED["qwen4"]["gpu"]) + ")_test$"
 _Row = dict[str, Any]
+_CARD_TESTS = ("ze_smoke_test", "kl_test", "qwen4_kl_test")
 
 
 def _selection(data: bytes) -> dict[str, bool]:
@@ -113,6 +98,15 @@ def encoder(profile: str, required: list[str], output: str) -> _Row:
         "verdict": "fail" if failed else "blocked" if gaps else "pass",
         "summary": "; ".join(gaps) or f"{len(required)} encoder subcases passed",
     }
+
+
+def card_gap(name: str, result: _Row, devices: int | None) -> str | None:
+    """Return the reason a passed test's saved card count does not prove the requested count, if required."""
+    if name in _CARD_TESTS or "cards" in result:
+        cards = result.get("cards")
+        if devices is None or type(cards) is not int or cards != devices:
+            return f"{name}: expected {devices} cards, observed {cards}"
+    return None
 
 
 def _outcome(case: ET.Element) -> _Row:
@@ -225,8 +219,8 @@ def run(build: Path, out: Path, profile: str, step: str, args: Sequence[str], *,
         result = results[name]
         if result["status"] != "passed":
             gaps.append(f"{name}: {result['status']} {result.get('reason', '')}".strip())
-        elif "cards" in result and result["cards"] != devices:
-            gaps.append(f"{name}: expected {devices} cards, observed {result['cards']}")
+        elif gap := card_gap(name, result, devices):
+            gaps.append(gap)
     if failed:
         row.update(verdict="fail", summary=f"failed: {', '.join(failed)} ({log})")
     elif gaps:

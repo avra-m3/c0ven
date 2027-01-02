@@ -1,5 +1,5 @@
 // Level 1 (docs/TESTING.md): CpuExperts' SwiGLU limit (ExpertShape::swiglu_limit) against the formula written out
-// here, applied to ggml's dot products of the same weights. compute and compute_many, the latter with h made in step
+// here, applied to ggml's dot products of the same weights. compute_many with h made in step
 // with gate and up (Q8_0 and Q4_K down) and after them (F32 down at K 100), with an expert that several tokens share.
 // With the limit 0 the result is the plain product. Skips (77) on a CPU without the features the pinned ggml build
 // uses.
@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "cpu/experts.h"
+#include "cpu/features.h"
 #include "ggml-cpu.h"
 #include "ggml.h"
 #include "test_util.h"
@@ -69,17 +70,8 @@ double rel_error(const std::vector<float> &a, const std::vector<float> &b) {
 }  // namespace
 
 int main() {
-#define NEEDS(f) \
-  if (!__builtin_cpu_supports(f)) return test::skip("the CPU lacks " f ", which the ggml build uses")
-  NEEDS("avx2");
-  NEEDS("fma");
-  NEEDS("f16c");
-  NEEDS("bmi2");
-  NEEDS("avx512f");
-  NEEDS("avx512vbmi");
-  NEEDS("avx512vnni");
-  NEEDS("avx512bf16");
-#undef NEEDS
+  if (auto missing = missing_cpu_features(ENGINE_CPU_FEATURES); !missing.empty())
+    return test::skip("CPU lacks " + missing);
   Pool pool(4);
   CpuExperts cpu(pool);
   std::mt19937 rng(11);
@@ -117,22 +109,13 @@ int main() {
       std::vector<CpuExperts::Job> jobs;
       std::vector<std::vector<float>> want(NTOK, std::vector<float>(E, 0.0f));
       for (uint32_t t = 0; t < NTOK; t++) {
-        std::vector<ExpertWeights> ews;
         for (uint32_t k = 0; k < 2; k++) {
           const Expert &ex = experts[(t + k) % NEXP];
           ExpertWeights ew{ex.gate.data(), ex.up.data(), ex.down.data(), 1};
-          ews.push_back(ew);
           jobs.push_back({ew, t, w[k]});
           std::vector<float> o = reference(s, ex, x.data() + t * E);
           for (uint32_t i = 0; i < E; i++) want[t][i] += w[k] * o[i];
         }
-        std::vector<float> got(E);
-        cpu.compute(s, ews, {w[0], w[1]}, x.data() + t * E, got.data());
-        double e = rel_error(got, want[t]);
-        bool ok = e <= 1e-5;
-        failures += !ok;
-        std::printf("down %-4s limit %4.1f compute      token %u: error %.2e %s\n", ggml_type_name(down_type), limit,
-                    t, e, ok ? "ok" : "FAIL");
       }
       std::vector<float> y((size_t)NTOK * E);
       const uint64_t runs_before = pool.runs_started();

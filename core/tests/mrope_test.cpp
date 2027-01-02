@@ -66,6 +66,11 @@ int main() {
   check({{false, 3, 0, 0}, {true, 0, 16, 16}, {false, 1, 0, 0}, {true, 0, 2, 10}, {false, 9, 0, 0}});
   check({{true, 0, 6, 4}, {false, 4, 0, 0}});                   // an image first
   check({{false, 6, 0, 0}, {true, 0, 2, 2}, {false, 1, 0, 0}});  // one token: no shift
+  const std::vector<ImageBlock> blocks{{2, 6, 9, 3}};
+  EXPECT(blocks.front().tokens() == 6 && blocks.front().shift() == 3, "3 x 3 windows");
+  const auto last = engine::qwen_family::mrope_position(blocks, 7);
+  EXPECT(last[0] == 2 && last[1] == 3 && last[2] == 4, "position of last merged token");
+  EXPECT(engine::qwen_family::mrope_delta(blocks, 8) == 3, "position after the block");
   std::printf("mrope_test: ok\n");
   return 0;
 }

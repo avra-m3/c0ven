@@ -4,10 +4,11 @@
 #include <utility>
 #include <vector>
 
-#include "models/qwen4exp/groups.h"
+#include "api/model.h"
+#include "models/shared/groups.h"
 #include "test_util.h"
 
-using namespace engine::qwen4exp;
+using namespace engine::shared;
 
 namespace {
 
@@ -90,15 +91,24 @@ void test_equal_vram_splits() {
 
 void test_mixed_vram_and_head_draft() {
   // 24 + 16 + 24 GiB with no P2P: must pair the two 24 GiB cards (0, 2) and leave 16 GiB (1) as single!
-  const auto gs = plan_groups(3, {24 * kGiB, 16 * kGiB, 24 * kGiB}, no_p2p(3), 48, 0);
+  engine::Options opt;
+  std::vector<uint64_t> mem{24 * kGiB, 16 * kGiB, 24 * kGiB};
+  for (auto &v : mem) v = opt.card_memory(v);
+  const auto gs = plan_groups(3, mem, no_p2p(3), 48, 0);
   EXPECT(gs.size() == 2, "3 mixed cards -> 2 groups");
   EXPECT(gs[0].w == 2 && gs[0].devs[0] == 0 && gs[0].devs[1] == 2 && !gs[0].p2p, "pairs the two 24 GiB cards");
   EXPECT(gs[1].w == 1 && gs[1].devs[0] == 1, "leaves 16 GiB card as single");
   EXPECT(gs[0].l1 - gs[0].l0 == 36 && gs[1].l1 - gs[1].l0 == 12, "48 GiB vs 16 GiB -> 36 + 12 layers");
 
   // With 2 GiB head+draft overhead on the last group: 48 vs 14 -> 37 + 11 layers.
-  const auto gd = plan_groups(3, {24 * kGiB, 16 * kGiB, 24 * kGiB}, no_p2p(3), 48, 2 * kGiB);
+  const auto gd = plan_groups(3, mem, no_p2p(3), 48, 2 * kGiB);
   EXPECT(gd[0].l1 - gd[0].l0 == 37 && gd[1].l1 - gd[1].l0 == 11, "head+draft shifts 1 layer off the 16 GiB last group");
+
+  opt.card_memory_bytes = 16 * kGiB;
+  for (auto &v : mem) v = opt.card_memory(v);
+  const auto capped = plan_groups(3, mem, no_p2p(3), 48, 0);
+  EXPECT(capped[0].devs[0] == 0 && capped[0].devs[1] == 1, "capped cards pair in index order");
+  EXPECT(capped[0].l1 == 32 && capped[1].l0 == 32, "32 GiB vs 16 GiB -> 32 + 16 layers");
 }
 
 void test_p2p_topology_pairing() {
@@ -130,6 +140,63 @@ void test_checkpoint_layout() {
   EXPECT(checkpoint_layout_of(gs) != key, "the layer boundary matters");
 }
 
+void test_rank_ranges() {
+  auto groups = plan_groups(3, {24, 16, 6}, {}, 48);
+  const auto original = checkpoint_layout_of(groups);
+  std::vector<engine::Rank> ranks(3);
+  ranks[0].ff = 384;
+  ranks[1].ff = 256;
+  ranks[0].keys = 10;
+  ranks[1].keys = 6;
+  bind_ranges(groups, ranks, 640, 128, 16);
+  const auto &g = groups.front();
+  EXPECT(g.ff_cut == 384 && g.key_cut == 10 && !groups.back().ff_cut, "incorrect cuts");
+  EXPECT(original != checkpoint_layout_of(groups), "checkpoint layout did not change");
+  for (auto [total, cut] : {std::pair{640u, g.ff_cut}, std::pair{16u, g.key_cut}}) {
+    const auto first = rank_range(total, 2, 0, cut);
+    const auto second = rank_range(total, 2, 1, cut);
+    EXPECT(!first.first && first.size == second.first && second.first + second.size == total, "gap or overlap");
+  }
+  for (uint32_t wrong : {320, 385, 512, 0}) {
+    ranks[0].ff = wrong;
+    try {
+      bind_ranges(groups, ranks, 640, 128, 16);
+      EXPECT(false, "bad partition accepted");
+    } catch (const std::invalid_argument &) {
+    }
+  }
+  ranks[0].ff = ranks[1].ff = 320;
+  bind_ranges(groups, ranks, 640, 64, 16);
+  EXPECT(!g.ff_cut && g.key_cut == 10, "unequal recurrent groups changed the equal expert layout");
+  ranks[0].keys = ranks[1].keys = 8;
+  bind_ranges(groups, ranks, 640, 64, 16);
+  EXPECT(!g.key_cut && original == checkpoint_layout_of(groups), "explicit halves changed the checkpoint layout");
+}
+
+void test_group_membership() {
+  std::vector<engine::Rank> ranks(3);
+  auto place = [&](uint32_t a, uint32_t b, uint32_t c) {
+    ranks[0].group_id = a;
+    ranks[1].group_id = b;
+    ranks[2].group_id = c;
+    return plan_groups(3, {24, 24, 16}, no_p2p(3), 48, 0, {}, ranks);
+  };
+  const auto groups = place(1, 2, 1);
+  EXPECT(groups.size() == 2 && groups[0].w == 2 && groups[1].w == 1, "specified groups");
+  EXPECT(groups[0].devs[0] == 0 && groups[0].devs[1] == 2 && groups[1].devs[0] == 1, "non-adjacent pair");
+  EXPECT(!groups[0].p2p && groups[0].l1 == 30 && groups[1].l0 == 30, "staged pair, 40:24 layer split");
+  auto rejects = [&](uint32_t a, uint32_t b, uint32_t c) {
+    try {
+      place(a, b, c);
+      return false;
+    } catch (const std::invalid_argument &) {
+      return true;
+    }
+  };
+  EXPECT(rejects(1, 1, 1) && rejects(1, 3, 1) && rejects(0, 1, 1) && rejects(1, 4, 2),
+         "reject width >2, missing, unspecified and out-of-range groups");
+}
+
 void test_parse_group_widths() {
   EXPECT(parse_group_widths("", 3).empty(), "empty spec returns empty");
   const auto w11 = parse_group_widths("1,1", 2);
@@ -137,6 +204,11 @@ void test_parse_group_widths() {
   const auto gs11 = plan_groups(2, {24 * kGiB, 24 * kGiB}, full_p2p(2), 48, 0, w11);
   EXPECT(gs11.size() == 2 && page_classes_of(gs11) == 1, "1,1 has page_classes 1");
   EXPECT(gs11[0].l1 == 24 && gs11[1].l1 == 48, "1,1 splits 48 into 24 + 24");
+
+  const auto fwd = plan_groups(3, {24 * kGiB, 20 * kGiB, 16 * kGiB}, no_p2p(3), 48);
+  const auto rev = plan_groups(3, {16 * kGiB, 20 * kGiB, 24 * kGiB}, no_p2p(3), 48);
+  EXPECT(fwd.size() == 2 && fwd[1].w == 1 && fwd[1].devs[0] == 0, "equal-skew tie leaves largest card last (fwd)");
+  EXPECT(rev.size() == 2 && rev[1].w == 1 && rev[1].devs[0] == 2, "equal-skew tie leaves largest card last (rev)");
 
   const auto w12 = parse_group_widths(" 1 , 2 ", 3);
   EXPECT(w12.size() == 2 && w12[0] == 1 && w12[1] == 2, "1,2 with spaces");
@@ -165,5 +237,7 @@ int main() {
   test_p2p_topology_pairing();
   test_checkpoint_layout();
   test_parse_group_widths();
+  test_group_membership();
+  test_rank_ranges();
   return 0;
 }

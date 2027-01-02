@@ -1,15 +1,13 @@
 """Render a private verification run directory as report.json and summary.md, offline."""
 
-import os
 import re
-import statistics
-import tempfile
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
 from tools import (
     check,
+    check_coverage,
     check_pr,
     verify_budget,
     verify_final,
@@ -18,7 +16,8 @@ from tools import (
     verify_pieces,
     verify_resume,
 )
-from tools.verify_files import check_policy, digest, encode, interrupted_attempts, parse, raw, require
+from tools.check_metrics import measurements
+from tools.verify_files import check_policy, digest, encode, interrupted_attempts, parse, raw, require, write_report
 
 Rec = dict[str, Any]
 
@@ -241,29 +240,15 @@ def _metrics(rows: list[Rec]) -> dict[str, Any]:
         entry: Rec = result.setdefault(arm, {}).setdefault(scenario, {})
         entry["requests"] = len(items)
         for key in ("seconds", "ttft", "decode_tps", "tokens"):
-            values: list[float] = []
-            for item in items:
-                value = item.get(key)
-                if isinstance(value, (int, float)) and not isinstance(value, bool):
-                    values.append(float(value))
+            sample = measurements(item.get(key) for item in items)
             entry[key] = {
-                "count": len(values),
-                "median": statistics.median(values) if values else None,
-                "min": min(values) if values else None,
-                "max": max(values) if values else None,
+                "count": sample.count,
+                "median": sample.median,
+                "min": sample.minimum,
+                "max": sample.maximum,
             }
         entry["finishes"] = sorted({str(item.get("finish")) for item in items})
     return result
-
-
-def _write(path: Path, data: bytes) -> None:
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
-        tmp.write(data)
-        tmp.flush()
-        os.fsync(tmp.fileno())
-        name = tmp.name
-    Path(name).chmod(0o600)
-    Path(name).replace(path)
 
 
 def _show(row: Rec, key: str) -> str:
@@ -323,10 +308,30 @@ def _final_tests(
     return row
 
 
-def _reservations(root: Path, offline_id: str) -> tuple[verify_pieces.Journal | None, Rec]:
+def _closing_guard(directory: Path, swap_limit: int | None) -> Rec | None:
+    end = directory / "end.json"
+    if not end.exists(follow_symlinks=False):
+        return dict(status="incomplete", reason="missing reservation end.json")
+    boundary, recovered = verify_resume.read_standalone_end(end)
+    try:
+        boundary.check_totals(swap_limit, None)
+    except verify_resume.GuardStop as exc:
+        return dict(status="failed", reason=str(exc))
+    if boundary.eligible:
+        return None
+    # Older recovered totals lack a marker, but may have the observer's stop timestamp.
+    if recovered or (directory / "detected.json").exists(follow_symlinks=False):
+        return dict(status="incomplete", reason="reservation interrupted")
+    return dict(status="failed", reason="ineligible host boundary")
+
+
+def _reservations(
+    root: Path, offline_id: str, swap_limit: int | None
+) -> tuple[verify_pieces.Journal | None, Rec, Rec | None]:
     count = len(list(root.glob("reservation-*")))
     journal = None
     row = None
+    guard = None
     for number in range(1, count + 1):
         directory = root / f"reservation-{number}"
         require(directory.is_dir() and not directory.is_symlink(), "invalid reservation directory")
@@ -351,25 +356,27 @@ def _reservations(root: Path, offline_id: str) -> tuple[verify_pieces.Journal | 
         elif row and row["status"] == "passed":
             # Each standalone reservation must earn its own pass.
             row = None
+        if number == count:
+            guard = _closing_guard(directory, swap_limit)
     if row is None:
-        return journal, dict(status="not run", reason="")
+        return journal, dict(status="not run", reason=""), guard
     require(row.get("status") in ("passed", "failed"), "unknown GPU test outcome")
-    return journal, dict(status=row["status"], reason=_reason(row["reason"]))
+    return journal, dict(status=row["status"], reason=_reason(row["reason"])), guard
 
 
-def _admission(root: Path, offline_id: str, *, mock: bool) -> str | None:
+def _admission(root: Path, offline_id: str, *, mock: bool) -> tuple[str | None, int | None]:
     admission = root / "admission.json"
     comparison = root / "plan.json"
     frozen = comparison.exists(follow_symlinks=False)
     if not frozen:
         require(not any(root.glob("final-*")), "missing final tests plan")
         if not admission.exists(follow_symlinks=False):
-            return None
+            return None, None
     envelope = parse(raw(admission))
     manifest = envelope["manifest"]
     require(manifest["offline_sha256"] == offline_id, "offline plan changed")
     if not frozen:
-        return None
+        return None, None
     data = raw(comparison)
     plan = parse(data)
     plan_id = digest(data)
@@ -378,8 +385,9 @@ def _admission(root: Path, offline_id: str, *, mock: bool) -> str | None:
         "changed comparison or admission",
     )
     check_policy(root, plan["limits"], plan["profile"]["build"], mock=mock)
-    verify_resume.check_replay(root, verify_history.comparison(root))
-    return plan_id
+    comparison_plan = verify_history.comparison(root)
+    verify_resume.check_replay(root, comparison_plan)
+    return plan_id, comparison_plan.swap_limit
 
 
 def _budget(row: Rec) -> str:
@@ -414,10 +422,7 @@ def _assessment(
     for log in logs:
         if not log.is_file():
             continue
-        for line in log.read_bytes().splitlines():
-            row = parse(line)
-            if row.get("event") == "ctest":
-                tests[row["suite"]] = {k: v["status"] for k, v in row["results"].items()}
+        tests.update(check_coverage.ctest_statuses(parse(line) for line in log.read_bytes().splitlines()))
     done = sorted({s for run in runs if not run.failures for s in run.scenarios if run.ran(s)})
     missing = sorted(set(gaps) | (set(inputs.get("skips", {})) - set(done)))
     skipped = any(state not in ("passed", "not_applicable") for suite in tests.values() for state in suite.values())
@@ -523,8 +528,8 @@ def write_check(runner: check.Check) -> None:
         gaps=gaps,
     )
     report: Rec = dict(version=1, plan=plan, verification=result, simulated=runner.mock_backend)
-    _write(runner.out / "report.json", encode(report))
-    _write(runner.out / "pr.md", check_pr.verification(report).encode())
+    write_report(runner.out / "report.json", encode(report))
+    write_report(runner.out / "pr.md", check_pr.verification(report).encode())
 
 
 def build(root: Path) -> tuple[Rec, str]:
@@ -541,8 +546,8 @@ def _build(root: Path) -> tuple[Rec, str]:
     offline_id = digest(offline_data)
     offline = parse(offline_data)
     inputs = offline["inputs"]
-    plan_id = _admission(root, offline_id, mock=inputs.get("mock_port") is not None)
-    journal, gpu = _reservations(root, offline_id)
+    plan_id, swap_limit = _admission(root, offline_id, mock=inputs.get("mock_port") is not None)
+    journal, gpu, guard = _reservations(root, offline_id, swap_limit)
     if inputs.get("check"):
         return _adaptive(root, inputs, journal)
     attempts = _attempts(root, plan_id, journal)
@@ -633,7 +638,8 @@ def _build(root: Path) -> tuple[Rec, str]:
         "metrics": metrics,
     }
     failed = (
-        gpu["status"] == "failed"
+        (guard is not None and guard["status"] == "failed")
+        or gpu["status"] == "failed"
         or final["status"] == "failed"
         or any(row["candidate_failures"] or row["status"] in ("candidate", "baseline") for row in attempts)
     )
@@ -648,10 +654,18 @@ def _build(root: Path) -> tuple[Rec, str]:
         measured,
         logs,
         failed=failed,
-        complete=not uncovered and not failed and inputs.get("suite") != "screen" and gpu["status"] == "passed",
+        complete=guard is None
+        and not uncovered
+        and not failed
+        and inputs.get("suite") != "screen"
+        and gpu["status"] == "passed",
         gaps=uncovered,
         root=root,
     )
+    if guard:
+        report["coverage"]["host_guard"] = guard
+        if not report["verification"]["exit_code"]:
+            report["verification"]["exit_code"] = verify_judge.NEEDS_DECISION
     detail = _budget(final) if "used_s" in final else final["reason"]
     status = check_pr.status_line(report)
     lines = [
@@ -662,6 +676,7 @@ def _build(root: Path) -> tuple[Rec, str]:
         f"Devices requested: {report['plan']['devices']}.",
         f"Target: {inputs['target']:g} s. Cap: {cap if cap is not None else 'none'} s.",
         f"Uncovered ({len(uncovered)}): {', '.join(uncovered) or 'none'}",
+        *([f"Host guard: {guard['reason']}."] if guard else []),
         f"GPU tests: {gpu['status']}{f' ({gpu["reason"]})' if gpu['reason'] else ''}.",
         f"Final tests: {final['status']}{f' ({detail})' if detail else ''}.",
         *(
@@ -733,8 +748,8 @@ def _build(root: Path) -> tuple[Rec, str]:
 def write(root: Path, *, head: str | None = None) -> Rec:
     """Write private reports and pr.md. Mark pr.md stale if the supplied full PR head differs."""
     report, summary = build(root)
-    _write(root / "report.json", encode(report))
+    write_report(root / "report.json", encode(report))
     if not report["plan"].get("check"):
-        _write(root / "summary.md", summary.encode())
-    _write(root / "pr.md", check_pr.verification(report, head).encode())
+        write_report(root / "summary.md", summary.encode())
+    write_report(root / "pr.md", check_pr.verification(report, head).encode())
     return report

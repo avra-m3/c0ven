@@ -94,3 +94,49 @@ def test_missing_bytes_counts_what_is_left(tmp_path: Path) -> None:
     (tmp_path / "b.gguf.part").write_bytes(b"xxx")
     files = [RemoteFile("", "a.gguf", 1, ""), RemoteFile("", "b.gguf", 10, ""), RemoteFile("", "c.gguf", 5, "")]
     assert model_fetch.missing_bytes(files, tmp_path) == 12
+
+
+@pytest.mark.parametrize(
+    ("name", "target", "count", "projectors"),
+    [
+        ("qwen4", "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", 2, 1),
+        ("qwen4-q6", "Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf", 2, 1),
+        ("nano", "consolidated-00001-of-00004.safetensors", 7, 0),
+        ("nano-gguf", "NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf", 1, 1),
+    ],
+)
+def test_family_install(
+    name: str, target: str, count: int, projectors: int, *, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen: list[tuple[str, Path]] = []
+
+    def get(item: RemoteFile, directory: Path) -> None:
+        assert item.size > 0
+        assert len(bytes.fromhex(item.sha256)) == 32
+        assert len(item.url.split("/resolve/")[1].split("/")[0]) == 40
+        seen.append((item.name, directory))
+
+    monkeypatch.setattr(model_fetch, "download", get)
+
+    def missing(files: list[RemoteFile], directory: Path) -> int:
+        return 0
+
+    monkeypatch.setattr(model_fetch, "missing_bytes", missing)
+    model_fetch.main([name, "--dir", str(tmp_path)])
+    assert seen[0] == (target, tmp_path)
+    assert len(seen) == count + projectors + 2
+    assert sum(file.startswith("mmproj-") for file, _ in seen) == projectors
+    assert seen[-2:] == [(file, tmp_path / "dflash") for file in ("model.safetensors", "config.json")]
+    if name == "nano":
+        assert {file for file, _ in seen[4:7]} == {"consolidated.safetensors.index.json", "params.json", "tekken.json"}
+    seen.clear()
+    model_fetch.main([name, "--dir", str(tmp_path), "--no-draft", "--no-vision"])
+    assert len(seen) == count
+
+
+def test_keep_an_unrelated_drafter(tmp_path: Path) -> None:
+    other = tmp_path / "config.json"
+    other.write_bytes(b"x" * model_fetch.NANO_DRAFTER[-1].size)
+    with pytest.raises(SystemExit, match="existing file differs"):
+        model_fetch.download(model_fetch.NANO_DRAFTER[-1], tmp_path)
+    assert other.read_bytes().startswith(b"x")

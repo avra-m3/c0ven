@@ -1,4 +1,4 @@
-// Load the MTP layer (from a raw BF16 directory or a NextN block in the model GGUF) and its per-card expert cache.
+// Load the MTP layer (from a raw BF16 directory or a GGUF NextN block) and its per-card expert cache.
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -8,13 +8,15 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 
+#include "cpu/multirow.h"
 #include "ggml.h"
 #include "load/runs.h"
-#include "model_impl.h"
+#include "models/shared/qwen-family/migration.h"
 #include "util/cache_dir.h"
 
-namespace engine::QWEN_MODEL {
+namespace engine::qwen_family {
 
 using namespace detail;
 
@@ -31,7 +33,7 @@ void raw_to_float(uint32_t type, const uint8_t *src, float *dst, size_t n) {
   if (type == QT_F32) {
     std::memcpy(dst, src, n * sizeof(float));
   } else {
-    ggml_get_type_traits((ggml_type)type)->to_float(src, dst, (int64_t)n);
+    row_decoder_for(type)(src, dst, (int64_t)n);
   }
 }
 
@@ -49,7 +51,7 @@ std::vector<uint16_t> gguf_bf16(const GgufTensor &t) {
     if (quant_block_bytes(t.type) == 0)
       throw std::runtime_error(t.name + " is " + ggml_type_label(t.type) + "; the MTP loader cannot read it as BF16");
     std::vector<float> f(b.size());
-    ggml_get_type_traits((ggml_type)t.type)->to_float(t.data, f.data(), (int64_t)f.size());
+    row_decoder_for(t.type)(t.data, f.data(), (int64_t)f.size());
     for (size_t i = 0; i < f.size(); i++) b[i] = bf16_bits(f[i]);
   }
   return b;
@@ -118,49 +120,67 @@ uint64_t cache_key(const std::string &dir, const std::string &what) {
 
 }  // namespace
 
-// One tensor of the MTP directory, BF16, as raw words.
-static std::vector<uint16_t> mtp_tensor(const std::string &dir, const std::string &name, size_t elements) {
-  std::string path = dir + "/" + name;
-  int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-  if (fd < 0) throw std::runtime_error("cannot open the MTP tensor " + path);
-  std::vector<uint16_t> v(elements);
-  size_t got = 0;
-  while (got < elements * 2) {
-    ssize_t n = ::read(fd, reinterpret_cast<uint8_t *>(v.data()) + got, elements * 2 - got);
-    if (n <= 0) break;
-    got += (size_t)n;
-  }
-  ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);  // read once a load: its pages back to the host (ADR-0032)
-  ::close(fd);
-  if (got != elements * 2) throw std::runtime_error("the MTP tensor " + name + " is short");
-  return v;
-}
+// Ranks read the same raw tensors, but a hit in a per-card expert cache can skip a read.
+// Closing the group releases any file the last rank did not need (ADR-0032).
+struct Runtime::MtpFiles {
+  struct File {
+    explicit File(const std::string &path) : fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC)) {
+      if (fd < 0) throw std::runtime_error("cannot open the MTP tensor " + path);
+    }
+    File(const File &) = delete;
+    File &operator=(const File &) = delete;
+    ~File() {
+      ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+      ::close(fd);
+    }
+    int fd;
+  };
+  std::unordered_map<std::string, File> open;
 
-void Model::load_mtp(Card &card) {
-  const std::string dir = opt_.draft_dir;
+  std::vector<uint16_t> read(const std::string &dir, const std::string &name, size_t elements, bool last) {
+    auto it = open.try_emplace(name, dir + "/" + name).first;
+    std::vector<uint16_t> v(elements);
+    size_t got = 0;
+    while (got < elements * 2) {
+      ssize_t n = ::pread(it->second.fd, reinterpret_cast<uint8_t *>(v.data()) + got, elements * 2 - got, got);
+      if (n <= 0) throw std::runtime_error("the MTP tensor " + name + " is short");
+      got += (size_t)n;
+    }
+    if (last) open.erase(it);
+    return v;
+  }
+};
+
+void Runtime::load_mtp_weights(Card &card, MtpFiles &files) {
   const auto &s = *mtp_shape_;
-  const auto &split = mtp_split_;
-  card.mtp = std::make_unique<MtpCard>();
+  const uint32_t E = s.target.embd;
   MtpCard &M = *card.mtp;
-  const uint32_t c = card.c, C = card.C, E = s.target.embd, ff = split.ff, f0 = c * ff;
+  const auto &split = mtp_split_;
+  const std::string dir = opt_.draft_dir;
+  const uint32_t c = card.c, C = card.C, ff = split.ff, f0 = c * ff;
   const uint32_t q0 = c * split.nq, kv0 = c * split.nkv;
   auto dev16 = [&](const std::vector<uint16_t> &v) { return upload<uint16_t>(card, v.data(), v.size() * 2); };
   auto devf = [&](const std::vector<float> &v) { return upload<float>(card, v.data(), v.size() * 4); };
   const bool from_gguf = s.gguf_layer.has_value();
   const uint32_t L = s.gguf_layer.value_or(0);
+  const auto &weights = s.companion_files.empty() ? gguf_.tensors() : s.companion_tensors;
+  auto source = [&](const char *suffix) -> const GgufTensor & {
+    return staged_.read(weights.at(blk(L, suffix)), *reader_);
+  };
+  auto raw_tensor = [&](const std::string &name) { return files.read(dir, name, s.elements.at(name), c + 1 == C); };
   auto tensor = [&](const std::string &raw, const char *gguf_suffix) {
-    return from_gguf ? gguf_bf16(src(blk(L, gguf_suffix))) : mtp_tensor(dir, raw, s.elements.at(raw));
+    return from_gguf ? gguf_bf16(source(gguf_suffix)) : raw_tensor(raw);
   };
   // Raw BF16 norms take +1 (llama.cpp's converter already shifts GGUF norms).
   auto norm = [&](const std::string &raw, const char *gguf_suffix) {
     if (from_gguf) {
-      const GgufTensor &t = src(blk(L, gguf_suffix));
+      const GgufTensor &t = source(gguf_suffix);
       if (t.type == QT_F32) return upload<float>(card, t.data, t.bytes);
       std::vector<float> f(t.elements());
       raw_to_float(t.type, t.data, f.data(), f.size());
       return devf(f);
     }
-    auto h = mtp_tensor(dir, raw, s.elements.at(raw));
+    auto h = raw_tensor(raw);
     std::vector<float> f(h.size());
     for (size_t i = 0; i < h.size(); i++) f[i] = bf16f(h[i]) + 1.0f;
     return devf(f);
@@ -187,7 +207,7 @@ void Model::load_mtp(Card &card) {
   M.gh = norm("mtp.pre_fc_norm_hidden.weight", "nextn.hnorm.weight");
   if (from_gguf) {
     // eh_proj holds [fc_embedding | fc_hidden] along columns (ggml shape {2*E, E}).
-    const auto eh = gguf_bf16(src(blk(L, "nextn.eh_proj.weight")));
+    const auto eh = gguf_bf16(source("nextn.eh_proj.weight"));
     M.fc_e = dev16(cols(eh, E, 2 * (size_t)E, 0, E));
     M.fc_h = dev16(cols(eh, E, 2 * (size_t)E, E, E));
   } else {
@@ -204,8 +224,8 @@ void Model::load_mtp(Card &card) {
   for (int i = 0; i < 2; i++) {
     std::string p = hcn[i];
     M.hc_norm[i] = norm(p + "hc_norm.weight", ghn[i][0]);
-    if (from_gguf && gguf_.find(blk(L, ghn[i][1]))) {
-      M.hc_down[i] = dev16(gguf_bf16(src(blk(L, ghn[i][1]))));
+    if (from_gguf && weights.contains(blk(L, ghn[i][1]))) {
+      M.hc_down[i] = dev16(gguf_bf16(source(ghn[i][1])));
     } else {
       auto down = tensor(p + "input_mix_weight_down.weight", ghn[i][2]);
       auto inj = tensor(p + "block_inject_weight.weight", ghn[i][3]);
@@ -246,11 +266,11 @@ void Model::load_mtp(Card &card) {
   }
   if (from_gguf) {
     const uint32_t gqk = quant_block_values(s.gu_type), dqk = quant_block_values(s.down_type);
-    const GgufTensor *gu_fused = gguf_.find(blk(L, "ffn_gate_up_exps.weight")) ? &src(blk(L, "ffn_gate_up_exps.weight"))
-                                                                               : nullptr;
-    const GgufTensor *g_exps = gu_fused ? nullptr : &src(blk(L, "ffn_gate_exps.weight"));
-    const GgufTensor *u_exps = gu_fused ? nullptr : &src(blk(L, "ffn_up_exps.weight"));
-    const GgufTensor &dn_exps = src(blk(L, "ffn_down_exps.weight"));
+    const GgufTensor *gu_fused =
+        weights.contains(blk(L, "ffn_gate_up_exps.weight")) ? &source("ffn_gate_up_exps.weight") : nullptr;
+    const GgufTensor *g_exps = gu_fused ? nullptr : &source("ffn_gate_exps.weight");
+    const GgufTensor *u_exps = gu_fused ? nullptr : &source("ffn_up_exps.weight");
+    const GgufTensor &dn_exps = source("ffn_down_exps.weight");
     const bool gu_raw = is_raw(gu_fused ? gu_fused->type : g_exps->type), dn_raw = is_raw(dn_exps.type);
     const size_t grow = gu_raw ? ggml_row_size((ggml_type)s.gu_type, E) : 0;
     const size_t drow = dn_raw ? ggml_row_size((ggml_type)s.down_type, ff) : 0;
@@ -323,10 +343,11 @@ void Model::load_mtp(Card &card) {
                   h.payload_bytes == payload;
         uint64_t hash = fnv(nullptr, 0);
         for (uint32_t e0 = 0; ok && e0 < s.experts; e0 += batch) {
-          ok = read_all(fd, buf.data(), buf.size());
+          const size_t bytes = std::min(batch, s.experts - e0) * split.slot_bytes;
+          ok = read_all(fd, buf.data(), bytes);
           if (!ok) break;
-          hash = fnv(buf.data(), buf.size(), hash);
-          card.up->copy(M.cache + (uint64_t)e0 * split.slot_bytes, buf.data(), (uint64_t)batch * split.slot_bytes);
+          hash = fnv(buf.data(), bytes, hash);
+          card.up->copy(M.cache + (uint64_t)e0 * split.slot_bytes, buf.data(), bytes);
           card.up->synchronize();
         }
         ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
@@ -338,10 +359,8 @@ void Model::load_mtp(Card &card) {
       }
     }
     if (!cached) {
-      auto gu = mtp_tensor(dir, "mtp.layers.0.mlp.experts.gate_up_proj",
-                           s.elements.at("mtp.layers.0.mlp.experts.gate_up_proj"));
-      auto dn = mtp_tensor(dir, "mtp.layers.0.mlp.experts.down_proj",
-                           s.elements.at("mtp.layers.0.mlp.experts.down_proj"));
+      auto gu = raw_tensor("mtp.layers.0.mlp.experts.gate_up_proj");
+      auto dn = raw_tensor("mtp.layers.0.mlp.experts.down_proj");
       const size_t grow = ggml_row_size((ggml_type)qt, E), drow = ggml_row_size((ggml_type)qt, ff);
       // Written to a temporary file and renamed into place once complete, so a reader never sees half a file.
       std::string tmp = cache_path.empty() ? "" : cache_path + ".tmp." + std::to_string(::getpid());
@@ -353,7 +372,9 @@ void Model::load_mtp(Card &card) {
       head.payload_hash = fnv(nullptr, 0);
       bool writing = out >= 0 && write_all(out, &head, sizeof head);
       for (uint32_t e0 = 0; e0 < s.experts; e0 += batch) {
-        pool_->run(batch, [&](uint64_t i) {
+        const uint32_t nb = std::min(batch, s.experts - e0);
+        const size_t bytes = nb * split.slot_bytes;
+        pool_->run(nb, [&](uint64_t i) {
           const uint32_t e = e0 + (uint32_t)i;
           std::vector<float> f((size_t)std::max(ff, E) * E);
           std::vector<uint8_t> q((size_t)std::max<size_t>(ff * grow, E * drow));
@@ -372,11 +393,11 @@ void Model::load_mtp(Card &card) {
           ggml_quantize_chunk((ggml_type)qt, f.data(), q.data(), 0, E, ff, nullptr);
           to_runs(qt, {{q.data(), drow, 0, E, 0, ff / qk}}, slot + split.down_off);
         });
-        card.up->copy(M.cache + (uint64_t)e0 * split.slot_bytes, buf.data(), (uint64_t)batch * split.slot_bytes);
+        card.up->copy(M.cache + (uint64_t)e0 * split.slot_bytes, buf.data(), bytes);
         card.up->synchronize();
         if (writing) {
-          head.payload_hash = fnv(buf.data(), buf.size(), head.payload_hash);
-          writing = write_all(out, buf.data(), buf.size());
+          head.payload_hash = fnv(buf.data(), bytes, head.payload_hash);
+          writing = write_all(out, buf.data(), bytes);
         }
       }
       if (out >= 0) {
@@ -395,23 +416,36 @@ void Model::load_mtp(Card &card) {
   M.kv_stride = (uint64_t)opt_.max_ctx * split.kv_cell_bytes;
   M.kc = upload<uint8_t>(card, nullptr, opt_.slots * M.kv_stride);
   M.vc = upload<uint8_t>(card, nullptr, opt_.slots * M.kv_stride);
-  constexpr size_t W = STEP_MAX_ROWS;
-  auto fbuf = [&](size_t n) { return upload<float>(card, nullptr, W * n * 4); };
-  M.R = fbuf(s.hc_dim());
-  M.e = fbuf(E);
-  M.en = fbuf(E);
-  M.hn = fbuf(s.hc_dim());
-  M.hs = fbuf(s.hc_dim());
   M.first = upload<uint32_t>(card, nullptr, opt_.slots * 4);
   M.first_host.assign(opt_.slots, 0);
   card.up->copy(M.first, M.first_host.data(), opt_.slots * 4);  // ordered before the counts upload below
-  M.plan = upload<StepPlan>(card, nullptr, sizeof(StepPlan));
-  M.rest = upload<StepPlan>(card, nullptr, sizeof(StepPlan));
-  {
-    std::vector<uint32_t> n(s.target.hc * W + 1);
-    for (uint32_t i = 0; i < n.size(); i++) n[i] = i;
-    M.counts = upload<uint32_t>(card, n.data(), n.size() * 4);
+}
+
+void Runtime::load_mtp(Transition *tx) {
+  MtpFiles files;
+  const auto &s = *mtp_shape_;
+  const uint32_t E = s.target.embd;
+  for (uint32_t c = 0; c < last_width(); ++c) {
+    auto &card = group_card(ngroups() - 1, c);
+    card.mtp = std::make_unique<MtpCard>();
+    MtpCard &M = *card.mtp;
+    if (tx) tx->mtp(card);
+    else load_mtp_weights(card, files);
+    constexpr size_t W = STEP_MAX_ROWS;
+    auto fbuf = [&](size_t n) { return upload<float>(card, nullptr, W * n * 4); };
+    M.R = fbuf(s.hc_dim());
+    M.e = fbuf(E);
+    M.en = fbuf(E);
+    M.hn = fbuf(s.hc_dim());
+    M.hs = fbuf(s.hc_dim());
+    M.plan = upload<StepPlan>(card, nullptr, sizeof(StepPlan));
+    M.rest = upload<StepPlan>(card, nullptr, sizeof(StepPlan));
+    {
+      std::vector<uint32_t> n(s.target.hc * W + 1);
+      for (uint32_t i = 0; i < n.size(); i++) n[i] = i;
+      M.counts = upload<uint32_t>(card, n.data(), n.size() * 4);
+    }
   }
 }
 
-}  // namespace engine::QWEN_MODEL
+}  // namespace engine::qwen_family

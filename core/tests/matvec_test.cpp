@@ -10,36 +10,14 @@
 #include "ggml.h"
 #include "load/gguf.h"
 #include "load/runs.h"
+#include "models/shared/kernel_layout.h"
 #include "models/shared/quant_ops.h"
 #include "quant.h"
+#include "quant_reference.h"
 #include "test_util.h"
 #include "ze/library.h"
 
 using namespace engine;
-
-namespace {
-
-// The a8 rule of kernels/common.cl, on the host.
-std::vector<uint8_t> quantize_a8(const std::vector<float> &x) {
-  size_t K = x.size();
-  std::vector<uint8_t> a(K + K / 8);
-  for (size_t u = 0; u < K / 32; u++) {
-    float amax = 0;
-    for (int i = 0; i < 32; i++) amax = std::fmax(amax, std::fabs(x[32 * u + i]));
-    float d = amax / 127.0f, id = d != 0 ? 1.0f / d : 0.0f;
-    for (int i = 0; i < 32; i++) a[32 * u + i] = (uint8_t)(int8_t)std::round(x[32 * u + i] * id);
-    std::memcpy(a.data() + K + 4 * u, &d, 4);
-  }
-  return a;
-}
-
-double a8_value(const std::vector<uint8_t> &a, size_t K, size_t i) {
-  float d;
-  std::memcpy(&d, a.data() + K + 4 * (i / 32), 4);
-  return (double)d * (int8_t)a[i];
-}
-
-}  // namespace
 
 int main() {
   if (test::gpus() == 0) return test::no_gpu();
@@ -68,15 +46,15 @@ int main() {
     ggml_get_type_traits((ggml_type)type)->to_float(blocks, wref.data(), (int64_t)(rows * K));
 
     const uint32_t step_lanes = model_ops::lanes_for(type, K);
-    const bool steps = model_ops::mv_entry(type, step_lanes, K, rows, 1).name != "matvec";
+    const bool steps = MATVEC_STEP_MODULE(type, step_lanes);
     const uint32_t ntok = steps ? 8 : 4;
     std::vector<uint8_t> act;
-    const uint32_t capacity = model_ops::mv_entry(type, step_lanes, K, rows, 16).token_tiles ? 16 : ntok;
+    const uint32_t capacity = steps ? 16 : ntok;
     std::vector<std::vector<uint8_t>> a8(capacity);
     for (uint32_t tk = 0; tk < capacity; tk++) {
       std::vector<float> x(K);
       for (auto &v : x) v = normal(rng) * (tk + 1);
-      a8[tk] = quantize_a8(x);
+      a8[tk] = test::quantize_a8(x);
       act.insert(act.end(), a8[tk].begin(), a8[tk].end());
     }
     auto *dW = static_cast<uint8_t *>(rt.alloc_device(card, runs.size()));
@@ -94,13 +72,13 @@ int main() {
         std::string mod = std::string("matvec_") + ggml_type_label(type) + "_l" + std::to_string(lanes);
         for (auto &c : mod) c = (char)std::tolower(c);
         uint32_t rows32 = (uint32_t)rows, bpr32 = (uint32_t)bpr, K32 = (uint32_t)K, stride = (uint32_t)a8[0].size();
-        auto product = [&](const std::string &name, uint32_t count) {
+        auto product = [&](const std::string &name, uint32_t count, uint32_t local_x = 64) {
           std::fill(dY, dY + rows * ntok, NAN);
           *dN = count;
           auto kernel = lib.get(card, mod, name);
           if (ks == 0) {
-            uint32_t groups = (rows32 + 4 * (16 / lanes) - 1) / (4 * (16 / lanes));
-            up.launch(kernel, {dW, rows32, bpr32, dA, K32, stride, dN, dY, rows32, grids}, groups, 1, 1, 64);
+            uint32_t groups = (rows32 + local_x / lanes - 1) / (local_x / lanes);
+            up.launch(kernel, {dW, rows32, bpr32, dA, K32, stride, dN, dY, rows32, grids}, groups, 1, 1, local_x);
           } else {
             up.launch(kernel, {dW, rows32, bpr32, dA, K32, stride, dN, dY, rows32, grids, ks},
                       (rows32 + 16 / lanes - 1) / (16 / lanes), 1, 1, 16 * ks);
@@ -112,7 +90,7 @@ int main() {
         for (uint32_t tk = 0; tk < nt; tk++)
           for (uint64_t r = 0; r < rows; r++) {
             double ref = 0;
-            for (uint64_t i = 0; i < K; i++) ref += (double)wref[r * K + i] * a8_value(a8[tk], K, i);
+            for (uint64_t i = 0; i < K; i++) ref += (double)wref[r * K + i] * test::a8_value(a8[tk], K, i);
             maxref = std::max(maxref, std::fabs(ref));
             double e = std::fabs(ref - dY[tk * rows + r]);
             maxerr = std::isnan(e) ? INFINITY : std::max(maxerr, e);
@@ -125,21 +103,19 @@ int main() {
                     ks ? ks : 1, nt, rel, ok ? "ok" : "FAIL");
 
         // Compare each width-one entry with the same lane count and split checked against ggml above.
-        if (nt != 1 || lanes != step_lanes || !rt.cards()[card].is_hpg()) continue;
-        std::string name;
-        if (ks == 4 && rows <= 512 && MATVEC_STEP_MODULE(type, lanes)) {
-          name = model_ops::mv_ks_entry(type, 1, true);
+        if (nt != 1 || lanes != step_lanes || !lib.arch(card).prefer_hpg_short_matvec) continue;
+        const auto layout = kernel_layout::select_quant_matvec(lib.arch(card), type, K32, rows32, 1);
+        const auto &name = layout.entry;
+        if (ks == 4 && lanes == 8 && rows <= 512 && MATVEC_STEP_MODULE(type, lanes)) {
           EXPECT(name == "matvec_ks_1", "%s: missing split width one", mod.c_str());
-        } else if (!ks && MATVEC_HPG_SHORT(type, lanes)) {
-          auto entry = model_ops::mv_entry(type, lanes, K32, rows32, 1, true);
-          EXPECT(entry.name == "matvec_step_1" && !entry.token_tiles, "%s: missing short width one", mod.c_str());
-          name = entry.name;
+        } else if (!ks && lanes == 4 && (type == QT_IQ4_NL || type == QT_Q8_0)) {
+          EXPECT(name == "matvec_step_1", "%s: missing short width one", mod.c_str());
         } else {
           continue;
         }
         std::vector<float> full(dY, dY + rows);
         for (uint32_t n : {0u, 1u}) {
-          product(name, n);
+          product(name, n, layout.local_x);
           EXPECT(std::memcmp(dY, full.data(), n * rows * sizeof(float)) == 0, "%s %s differs", mod.c_str(), name.c_str());
           for (uint64_t i = n * rows; i < ntok * rows; i++)
             EXPECT(std::isnan(dY[i]), "%s %s wrote past token %u", mod.c_str(), name.c_str(), n);
@@ -147,31 +123,28 @@ int main() {
       }
     }
     if (steps) {
-      const uint32_t r = rows, b = bpr, k = K, stride = a8[0].size(), group = 64 / step_lanes;
-      auto mod = model_ops::mv_module(type, step_lanes, capacity);
-      auto product = [&](const model_ops::MvEntry &entry, uint32_t count) {
+      const uint32_t r = rows, b = bpr, k = K, stride = a8[0].size();
+      auto product = [&](const std::string &mod, const std::string &name, uint32_t count, uint32_t groups,
+                         uint32_t local_x) {
         *dN = count;
         std::fill_n(dY, capacity * r, NAN);
-        auto kernel = lib.get(card, mod, entry.name);
-        if (entry.token_tiles)
-          up.launch(kernel, {dW, r, dA, dN, dY}, r / 4, entry.token_tiles, 1, 64);
-        else
-          up.launch(kernel, {dW, r, b, dA, k, stride, dN, dY, r, grids}, (r + group - 1) / group, 1, 1, 64);
+        up.launch(lib.get(card, mod, name), {dW, r, b, dA, k, stride, dN, dY, r, grids}, groups, 1, 1, local_x);
         up.synchronize();
       };
-      product({"matvec"}, capacity);
+      const uint32_t group = 64 / step_lanes;
+      product(model_ops::mv_module(type, step_lanes, capacity), "matvec", capacity, (r + group - 1) / group, 64);
       std::vector<float> full(dY, dY + capacity * r);
-      for (uint32_t width : {1u, 2u, 3u, 4u, 6u, 8u, 12u, 16u}) {
-        if (width > capacity) continue;
-        mod = model_ops::mv_module(type, step_lanes, width);
-        const auto entry = model_ops::mv_entry(type, step_lanes, k, r, width);
-        EXPECT(entry.name != "matvec", "%s: missing width %u", mod.c_str(), width);
+      for (uint32_t width : kStepWidths) {
+        // Test the non-split entry even for matrices small enough to split K.
+        const auto layout = kernel_layout::select_quant_matvec(lib.arch(card), type, k, r, width, 0);
+        const auto &mod = layout.module;
+        EXPECT(layout.entry != "matvec", "%s: missing width %u", mod.c_str(), width);
         for (uint32_t n = 0; n <= width; n++) {
-          product(entry, n);
+          product(mod, layout.entry, n, layout.groups_n(r), layout.local_x);
           EXPECT(std::memcmp(dY, full.data(), n * r * sizeof(float)) == 0, "%s %s differs at %u", mod.c_str(),
-                 entry.name.c_str(), n);
+                 layout.entry.c_str(), n);
           for (uint32_t i = n * r; i < capacity * r; i++)
-            EXPECT(std::isnan(dY[i]), "%s %s wrote past token %u", mod.c_str(), entry.name.c_str(), n);
+            EXPECT(std::isnan(dY[i]), "%s %s wrote past token %u", mod.c_str(), layout.entry.c_str(), n);
         }
       }
     }
@@ -216,12 +189,15 @@ int main() {
       check(type, "shared down", blocks.data(), 2560, K);
     }
 
-  auto q8 = test::random_blocks(QT_Q8_0, 256 * 64, rng);
-  for (uint32_t width : {12u, 16u}) {
-    EXPECT(model_ops::mv_entry(QT_Q8_0, 16, 2048, 4096, width).token_tiles == 2, "missing Q8 tile");
-    EXPECT(model_ops::mv_entry(QT_Q8_0, 16, 2048, 4100, width).name == "matvec", "tiled large Q8 matrix");
+  for (uint32_t K : {512u, 2048u, 4096u}) {
+    auto q8 = test::random_blocks(QT_Q8_0, 257 * K / 32, rng);
+    check(QT_Q8_0, "tiled decode", q8.data(), 257, K);
   }
-  check(QT_Q8_0, "Qwen4 decode", q8.data(), 256, 2048);
+
+  for (uint32_t type : {QT_Q4_K, QT_Q5_K, QT_Q6_K, QT_IQ4_XS}) {
+    auto blocks = test::random_blocks(type, 257 * 1024 / quant_block_values(type), rng);
+    check(type, "short rows", blocks.data(), 257, 1024);
+  }
 
   // Every quantised type of the file; the first tensor of each, by name order.
   std::string path = test::model_path();
@@ -241,6 +217,22 @@ int main() {
         }
       EXPECT(t, "no tensor of type %s", ggml_type_label(type));
       check(type, t->name, t->data, std::min<uint64_t>(t->shape[1], 1000), t->shape[0]);
+    }
+  }
+  // One packed bit per row, across whole and rank-sliced expert products.
+  for (uint32_t type : {QT_Q4_K, QT_Q5_K}) {
+    const uint32_t field = quant_nfields(type) - 2;
+    const uint32_t bytes = quant_field_size(type, field), rows = 8 * bytes;
+    for (uint32_t K : {256u, 512u, 2048u}) {
+      const uint32_t bpr = K / quant_block_values(type);
+      auto blocks = test::random_blocks(type, rows * bpr, rng);
+      for (uint32_t i = 0; i < rows * bpr; ++i) {
+        auto *sc = blocks.data() + i * quant_block_bytes(type) + quant_field_offset(type, field);
+        const uint32_t bit = i / bpr;
+        std::memset(sc, 0, bytes);
+        sc[bit / 8] = 1u << (bit % 8);
+      }
+      check(type, "one scale or minimum bit", blocks.data(), rows, K);
     }
   }
   EXPECT(failures == 0, "%d case(s) over tolerance", failures);

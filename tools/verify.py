@@ -26,45 +26,57 @@ from subprocess import PIPE, Popen
 from typing import Any, Literal, Protocol, cast
 
 _ROOT = Path(__file__).absolute().parents[1].resolve()
+_INVENTORY = "tools/verify_inputs.json"
+
+
+def _runner_file(name: str) -> Path:
+    path = _ROOT / name
+    if path.resolve() != path or not path.is_file():
+        raise ValueError(f"linked or missing runner input: {name}")
+    return path
+
+
+def _tool_inventory() -> dict[str, str]:
+    # No package initializer may run before the standalone checks.
+    roles: dict[str, str] = json.loads(_runner_file(_INVENTORY).read_bytes())
+    if (
+        type(roles) is not dict
+        or not roles
+        or not all(
+            name.isidentifier() and role in ("import", "shared", "worker", "offline") for name, role in roles.items()
+        )
+    ):
+        raise ValueError(f"invalid tool inventory: {_INVENTORY}")
+    return roles
+
+
+try:
+    _TOOLS = _tool_inventory()
+except (OSError, ValueError) as exc:
+    if not __package__:
+        sys.exit(f"invalid runner: {exc}")
+    raise
+
 _SOURCES = {
+    "protocol": "protocol.py",
     "tools": "tools/__init__.py",
     "engine": "engine/__init__.py",
     "engine.api": "engine/api/__init__.py",
+    "engine.api.abi": "engine/api/abi.py",
     "engine.api.interface": "engine/api/interface.py",
     "engine.gguf_files": "engine/gguf_files.py",
     "engine.host": "engine/host.py",
     "engine.memory_plan": "engine/memory_plan.py",
+    "engine.models": "engine/models/__init__.py",
+    "engine.models.shared": "engine/models/shared/__init__.py",
+    "engine.models.shared.banks": "engine/models/shared/banks.py",
     "engine.safetensors": "engine/safetensors.py",
-    "tools.verify": "tools/verify.py",
-    "tools.check": "tools/check.py",
-    "tools.check_child": "tools/check_child.py",
-    "tools.check_cases": "tools/check_cases.py",
-    "tools.check_ctest": "tools/check_ctest.py",
-    "tools.check_long": "tools/check_long.py",
-    "tools.check_devices": "tools/check_devices.py",
-    "tools.check_evidence": "tools/check_evidence.py",
-    "tools.check_metrics": "tools/check_metrics.py",
-    "tools.check_coverage": "tools/check_coverage.py",
-    "tools.check_pr": "tools/check_pr.py",
-    "tools.check_public": "tools/check_public.py",
-    "tools.model_fetch": "tools/model_fetch.py",
-    "tools.fixtures": "tools/fixtures.py",
-    "tools.verify_budget": "tools/verify_budget.py",
-    "tools.verify_files": "tools/verify_files.py",
-    "tools.verify_final": "tools/verify_final.py",
-    "tools.verify_hardware": "tools/verify_hardware.py",
-    "tools.verify_history": "tools/verify_history.py",
-    "tools.verify_judge": "tools/verify_judge.py",
-    "tools.verify_pieces": "tools/verify_pieces.py",
-    "tools.verify_probe": "tools/verify_probe.py",
-    "tools.verify_metrics": "tools/verify_metrics.py",
-    "tools.verify_mock": "tools/verify_mock.py",
-    "tools.verify_report": "tools/verify_report.py",
-    "tools.verify_resume": "tools/verify_resume.py",
+    **{f"tools.{name}": f"tools/{name}.py" for name, role in _TOOLS.items() if role in {"import", "shared"}},
 }
 _TRACKED = (
     *_SOURCES.values(),
-    "tools/verify_worker.py",
+    _INVENTORY,
+    *(f"tools/{name}.py" for name, role in _TOOLS.items() if role == "worker"),
     "reference/messages.jsonl",
     "reference/manifest.json",
     "reference/check/long-255k.json",
@@ -91,9 +103,7 @@ def _commit(tree: Path, *tracked: str) -> str:
 
 def _check_paths() -> None:
     for name in _TRACKED:
-        path = _ROOT / name
-        if path.resolve() != path or not path.is_file():
-            raise ValueError(f"linked or missing runner input: {name}")
+        _runner_file(name)
     # Ask the finder directly: importing a child to inspect its origin would first run the package initializer.
     for module, name in _SOURCES.items():
         parent = _ROOT.joinpath(*module.split(".")[:-1])
@@ -138,11 +148,13 @@ from tools.verify_files import (
     encode,
     files,
     files_digest,
+    meminfo,
     mock_host,
     parse,
     publish,
     raw,
     require,
+    swap_pages,
     verified_experts,
 )
 from tools.verify_resume import Attempt, Boundary, Comparison, Progress, Served, Stream
@@ -1175,17 +1187,17 @@ class _BytesPolicy:
 
 
 def _available_gib() -> float:
-    for line in Path("/proc/meminfo").read_text().splitlines():
-        if line.startswith("MemAvailable:"):
-            return int(line.split()[1]) / (1 << 20)
-    raise ValueError("missing MemAvailable")
+    available = meminfo().get("MemAvailable")
+    if available is None:
+        raise ValueError("missing MemAvailable")
+    return available / (1 << 20)
 
 
 def _swap_pages() -> int:
-    for line in Path("/proc/vmstat").read_text().splitlines():
-        if line.startswith("pswpout "):
-            return int(line.split()[1])
-    raise ValueError("missing pswpout")
+    pages = swap_pages()
+    if pages is None:
+        raise ValueError("missing pswpout")
+    return pages
 
 
 @dataclass
@@ -1304,7 +1316,10 @@ def _standalone_guard(
             if not (previous / "piece.json").exists(follow_symlinks=False):
                 verify_pieces.record(previous, "", "interrupted", str(reconcile_reason))
         if end.exists(follow_symlinks=False):
-            prior = Boundary(**parse(raw(end)))
+            if piece is None:
+                prior, _ = verify_resume.read_standalone_end(end)
+            else:
+                prior = Boundary(**parse(raw(end)))
             if recovering:
                 for path in (previous / "start.json", *previous.glob("sample-*.json")):
                     sample_row = Boundary(**parse(raw(path))["boundary"])
@@ -1315,7 +1330,10 @@ def _standalone_guard(
         else:
             require(reconcile_reason is not None, "reservation missing end.json; use --reconcile REASON after a kill")
             prior = _recover_reservation(previous, tracker)
-            publish(end, encode(asdict(prior)))
+            row = asdict(prior)
+            if piece is None:
+                row["recovered"] = True
+            publish(end, encode(row))
         prior.check_totals(swap_limit, resume_cap)
         if recovering:
             verify_pieces.seal(previous, interruption=reconcile_reason)
@@ -1380,6 +1398,11 @@ def _standalone_guard(
                 # A guard can trip between the last sample and the final accounting write.
                 blocked = piece.get("check") and not end_boundary.eligible
                 verify_pieces.seal(directory, interruption="host guard" if blocked else None)
+        if piece is None:
+            # Reject a late guard failure without replacing any failure from the work itself.
+            end_boundary.check_totals(swap_limit, None)
+            if not end_boundary.eligible:
+                raise verify_resume.GuardStop("ineligible host boundary")
 
 
 def _build_files(tree: Path, *, mock: bool = False) -> tuple[Path, ...]:

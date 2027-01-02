@@ -1,11 +1,11 @@
-// The MTP layer's execution layout, from either a raw BF16 directory or a NextN block in the model GGUF. It borrows
+// The MTP layer's execution layout, from either a raw BF16 directory or a GGUF NextN block. It borrows
 // the target's embedding, final residual, output head and decode scratch; its routed experts and kernel module are its
 // own.
 #pragma once
 
 #include <optional>
 
-#include "load/gguf.h"
+#include "models/shared/qwen-family/shape.h"
 #include "quant.h"
 
 namespace engine::qwen_family {
@@ -21,7 +21,10 @@ struct MtpShape {
   } target;
   uint32_t hc_lr, heads, kv_heads, head_dim, experts, used, ff, att_splits;
   uint32_t gu_type = QT_IQ4_NL, down_type = QT_IQ4_NL;
-  std::optional<uint32_t> gguf_layer;  // set when loaded from blk.<layer>.* in the model GGUF
+  std::optional<uint32_t> gguf_layer;
+  // Standalone NextN descriptors index the files after the decoder's. No payload or mapping survives validation.
+  std::vector<std::string> companion_files;
+  std::map<std::string, GgufTensor> companion_tensors;
   std::string module;
   std::map<std::string, uint64_t> elements;  // validated BF16 words per tensor read by the raw loader
 
@@ -29,43 +32,20 @@ struct MtpShape {
   MtpSplit split(uint32_t cards) const;
 };
 
-// Target fields the MTP head's recorded kernels and shared target buffers require.
-struct MtpTarget {
-  uint32_t embd, vocab, layers, hc, hc_lr, att_key, att_h, att_kv, used, ff, att_splits;
-  std::string (*module)(uint32_t experts);  // throws if this model has no such module
-};
+// op is empty for a layer. Only routed modules need the number of experts.
+using Module = std::string (*)(const std::string &op, uint32_t experts);
 
 // target has passed shape_mismatches. Checks all raw tensors, including experts served from a quantised cache.
 // If a planning manifest is present its BF16 shapes must describe the same tensors.
-MtpShape read_mtp_shape(const std::string &dir, const MtpTarget &target,
-                        const std::map<std::string, GgufTensor> &tensors);
+MtpShape read_mtp_shape(const std::string &dir, const Shape &target, const Tensors &tensors, Module module);
 
 // Checks the NextN block embedded at blk.<target.layers>.* in the model GGUF.
-MtpShape read_gguf_mtp_shape(const MtpTarget &target, const std::map<std::string, GgufValue> &meta,
-                             const std::map<std::string, GgufTensor> &tensors);
+MtpShape read_gguf_mtp_shape(const Shape &target, const Metadata &meta, const Tensors &tensors, Module module);
 
-// Dispatches between an embedded NextN block (when path is one of gguf's files) and a raw MTP directory.
-MtpShape open_mtp_shape(const std::string &path, const MtpTarget &target, const GgufModel &gguf);
+// Shard order for the direct reader at load and wake.
+std::vector<std::string> weight_files(const GgufModel &gguf, const std::optional<MtpShape> &mtp);
 
-template <class Shape>
-MtpShape bind_mtp_shape(const std::string &dir, const Shape &s, const std::map<std::string, GgufTensor> &tensors,
-                        std::string (*module)(uint32_t)) {
-  return read_mtp_shape(dir, {s.embd, s.vocab, s.layers, s.hc, s.hc_lr, s.att_key, s.att_h, s.att_kv, s.used,
-                              s.ff, s.att_splits(), module}, tensors);
-}
-
-template <class Shape>
-MtpShape bind_gguf_mtp_shape(const Shape &s, const std::map<std::string, GgufValue> &meta,
-                             const std::map<std::string, GgufTensor> &tensors, std::string (*module)(uint32_t)) {
-  return read_gguf_mtp_shape({s.embd, s.vocab, s.layers, s.hc, s.hc_lr, s.att_key, s.att_h, s.att_kv, s.used,
-                              s.ff, s.att_splits(), module}, meta, tensors);
-}
-
-template <class Shape>
-MtpShape bind_mtp_shape(const std::string &path, const Shape &s, const GgufModel &gguf,
-                        std::string (*module)(uint32_t)) {
-  return open_mtp_shape(path, {s.embd, s.vocab, s.layers, s.hc, s.hc_lr, s.att_key, s.att_h, s.att_kv, s.used,
-                               s.ff, s.att_splits(), module}, gguf);
-}
+// path names a decoder shard with embedded NextN, a standalone MTP GGUF, or a raw BF16 directory.
+MtpShape open_mtp_shape(const std::string &path, const Shape &target, const GgufModel &gguf, Module module);
 
 }  // namespace engine::qwen_family

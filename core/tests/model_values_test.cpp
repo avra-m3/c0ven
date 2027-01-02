@@ -8,8 +8,8 @@
 #include <vector>
 
 #include "api/model.h"
-#include "models/qwen4exp/model.h"
-#include "models/shared/qwen-family/mtp_drafter.h"
+#include "models/shared/qwen-family/runtime.h"
+#include "models/shared/mtp_drafter.h"
 #include "test_util.h"
 
 using engine::image_block_tokens;
@@ -22,16 +22,16 @@ int main() {
   // The tokens are the file's, found by their text; a file without video has no video token.
   std::map<std::string, engine::GgufValue> meta;
   meta["tokenizer.ggml.tokens"] = std::vector<std::string>{"a", "<|image_pad|>", "b", "<|video_pad|>"};
-  const ImageShape f = engine::qwen4exp::image_shape_of(meta);
+  const ImageShape f = engine::qwen_family::image_shape_of(meta);
   EXPECT(f.image_token == 1 && f.video_token == 3, "the file's image and video tokens");
-  EXPECT(f.patch_bytes == 768 && f.merge == 2, "16-pixel RGB patches merged 2 x 2");
+  EXPECT(f.patch_bytes == 0, "the text model alone has no patch size");
   meta["tokenizer.ggml.tokens"] = std::vector<std::string>{"a", "<|image_pad|>"};
-  EXPECT(engine::qwen4exp::image_shape_of(meta).video_token == kNoToken, "no video token");
+  EXPECT(engine::qwen_family::image_shape_of(meta).video_token == kNoToken, "no video token");
 
   // Flash-Next's file: <|image_pad|> 248,056 and <|video_pad|> 248,057.
-  const ImageShape q{248056, 248057, f.patch_bytes, f.merge};
-  EXPECT(engine::qwen_family::kDraftMaxLayer == 3, "the draft layer's default drafts a round");
-  EXPECT(engine::qwen_family::kDraftMaxCap == 7, "the most drafts a round: a window's rows but one");
+  const ImageShape q{248056, 248057, 768, 2};
+  EXPECT(engine::shared::kDraftMaxLayer == 3, "the draft layer's default drafts a round");
+  EXPECT(engine::shared::kDraftMaxCap == 7, "the most drafts a round: a window's rows but one");
 
   // Flash-Next's image of 32 x 48 patches: 16 x 24 tokens, each 2 x 2 patches of 768 bytes, once a frame.
   EXPECT(image_block_tokens(q, 1, 32, 48) == 384, "an image's tokens");

@@ -8,8 +8,9 @@
 #include <vector>
 
 #include "api/model.h"
+#include "load/backing.h"
+#include "load/direct.h"
 #include "load/gguf.h"
-#include "models/shared/qwen-family/swap_reads.h"
 #include "models/shared/row_cache.h"
 #include "util/host_pool.h"
 
@@ -31,11 +32,8 @@ class Ngram {
   // there is none).
   std::array<uint64_t, kNgramHeads> rows(int32_t t, int32_t p1, int32_t p2) const;
 
-  // u: 16 rows of the table's width w, the file's embedding, row h at u[w h], dequantised from the file's type.
-  void gather(int32_t t, int32_t p1, int32_t p2, float *u);
-
-  // The same for n consecutive tokens (p1 and p2 precede tokens[0]): u[i * 16 w ...] for token i. Each distinct row
-  // is read once.
+  // n consecutive tokens (p1 and p2 precede tokens[0]). For row width w, embedding i starts at u[i * 16 w].
+  // Each distinct row is read from disk at most once per batch.
   void gather_many(const int32_t *tokens, uint32_t n, int32_t p1, int32_t p2, float *u);
 
   // The same for n tokens with their own predecessors, as a decode step's rows have: all their reads at once.
@@ -51,8 +49,11 @@ class Ngram {
   double read_latency_us();
 
  private:
+  // Delegation lets the destructor release resources if initialization throws.
+  explicit Ngram(HostPool *host_pool) : host_pool_(host_pool) {}
+
   void read_rows(const std::vector<uint64_t> &ids, uint8_t *out);
-  void fill(const std::vector<uint64_t> &ids, uint32_t n, float *u, bool decode);  // ids: 16 a token
+  void fill(const std::vector<uint64_t> &ids, float *u, bool decode);
 
   void map_ram(uint64_t huge_bytes);
   bool map_cache(uint64_t huge_bytes);

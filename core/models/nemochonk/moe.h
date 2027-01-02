@@ -3,9 +3,14 @@
 
 #include <memory>
 
+#include "models/nemochonk/experts.h"
+#include "models/nemochonk/misses.h"
 #include "models/nemochonk/router.h"
+#include "models/shared/kv_share_vm.h"
 
 namespace engine::nemochonk {
+
+class PeerBuffers;
 
 class Pair;
 
@@ -48,21 +53,53 @@ struct MoeTimes {
 
 class Moe {
  public:
-  Moe(ze::Runtime &rt, Router router, Residency &weights, uint32_t capacity, unsigned threads);
+  static constexpr uint32_t max_capacity = 1u << 17;
+  static void check_banks(const shared::BankLayout &banks, uint32_t prompt_rows);
+
+  Moe(ze::Runtime &rt, Router router, Residency &weights, uint32_t capacity, unsigned threads, bool rare_on_cpu = false);
   ~Moe();
+  void peer_buffers(PeerBuffers &buffers);
+  void time_products(bool enabled);  // device timestamps for synchronous runs
+
+  // The shortcut reads the pre-mixer residual. Keep the MoE scratch exclusive until
+  // complete. Destroying an unfinished shortcut joins any outstanding CPU work.
+  class Shortcut {
+    friend class Moe;
+    Shortcut(uint32_t layer, uint32_t rows, bool prompt, std::span<const ResidentExpert> entries)
+        : layer(layer), rows(rows), prompt(prompt), entries(entries) {}
+
+    uint32_t layer, rows;
+    bool prompt;
+    std::span<const ResidentExpert> entries;
+    std::array<const uint8_t *, 2> cache{};
+    MoeTimes times;
+    std::vector<Experts::Job> hits;
+    std::vector<MissJob> staged;
+    bool shared_reader = false, projected = false;
+    Completion<MissStats> cpu;
+  };
+  // Single rank, with run's inputs. A ready norm is in shortcut_norm_buf for route,
+  // norm_buf for complete. Complete consumes the shortcut on the same MoE.
+  Shortcut route(uint32_t layer, uint32_t rows, const uint16_t *pre, const Routes *forced, bool prompt,
+                 bool norm_ready = false);
+  MoeTimes complete(Shortcut work, const uint16_t *post, uint16_t *routed, uint16_t *output,
+                    bool norm_ready = false);
 
   // Synchronous. Inputs and outputs are device BF16. forced, if supplied, holds host
   // [rows,10] pairs. Otherwise use the shortcut gate. selected stays valid until the next run.
-  // Set prompt for a one-row prompt. Multiple rows always use the GPU prompt path.
+  // Set prompt for prompt rows. Multiple rows always use prompt tiles, even during decode.
   MoeTimes run(uint32_t layer, uint32_t rows, const uint16_t *pre, const uint16_t *post,
                uint16_t *routed, uint16_t *output, const Routes *forced, bool prompt = false);
   // Both cards supply the same residuals and receive the same routed and combined outputs.
   MoeTimes run_pair(uint32_t layer, uint32_t rows, const uint16_t *pre0, const uint16_t *pre1,
                     const uint16_t *post0, const uint16_t *post1, uint16_t *sum0, uint16_t *sum1,
-                    uint16_t *output0, uint16_t *output1, const Routes *forced, bool prompt = false);
+                    uint16_t *output0, uint16_t *output1, const Routes *forced, bool prompt = false,
+                    bool shortcut_norm_ready = false, bool ffn_norm_ready = false);
   // Shortcut-MoE prompt prefetch: record gate + project_input before the preceding mixer,
   // then start async host-to-GPU expert DMA while the mixer runs on the compute engine.
   bool can_prefetch() const;
+  // Dense and shared projections run at different schedule indices. Each borrows one local tile.
+  uint16_t *ffn_hidden(uint32_t card) const;
   uint16_t *norm_buf(uint32_t card) const;
   uint16_t *shortcut_norm_buf(uint32_t card) const;
   void prefetch_gate(ze::List &list, uint32_t card, uint32_t layer, uint32_t rows, const uint16_t *pre,
@@ -76,7 +113,7 @@ class Moe {
   Products products() const;
 
   // At most eight sparse candidate exchanges in addition to the 73 mandatory rounds.
-  static constexpr uint32_t rounds = 81, layers = 28;
+  static constexpr uint32_t rounds = 81, layers = routed_layers;
   struct IO {
     const uint16_t *pre, *post;
     uint16_t *sum, *output;
@@ -94,6 +131,24 @@ class Moe {
   // and drains the split lists and releases both cards with one event per layer.
   double service(Pair &chain);
   MoeTimes result(uint32_t index) const;
+  // Borrow optional swap counters and prompt profile. All three use the target bank rows.
+  void enable_routing(std::vector<float> *use, std::vector<float> *prompt_use, std::vector<uint32_t> *profile = nullptr);
+  // Choose replacements and read outgoing slots in the background. Keep placement fixed
+  // until finish_swaps publishes up to limit choices between steps (zero discards them).
+  void prepare_swaps(uint32_t limit);
+  uint32_t finish_swaps(uint32_t limit);
+  // Throws if an upload could have overwritten part of an active slot.
+  void require_valid() const;
+  void check_swaps(shared::SwapGate &gate, bool kv_short) const;
+  bool swaps_ready() const;
+  bool swaps_settled() const;
+  // Mapped empty slots can receive host or disk experts in parallel with the current decode.
+  // finish_swaps publishes the completed prefix. The rest of the slots stay empty.
+  void prepare_refills(std::span<const shared::RefillChoice> refills);
+  // Return borrowed slots to their backing tiers. Only host-bound victims require a download.
+  void prepare_evictions(std::span<const shared::LayerEvict> plan);
+  void finish_evictions();
+  void move_expert_slot(uint32_t layer_idx, uint32_t from_slot, uint32_t to_slot);
 
  private:
   struct Impl;

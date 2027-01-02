@@ -4,6 +4,7 @@
 code and model directories), and [ADR-0064](0064-the-kernels-sizes-have-one-header-the-core-reads-the-file.md), item 5, for Qwen4.
 Extends model selection in [ADR-0060](0060-the-control-plane-takes-a-models-rules-through-modelsetup.md)
 and [ADR-0061](0061-the-core-picks-its-model-by-the-files-architecture.md).
+Item 2 superseded in part by [ADR-0141](0141-shared-kernel-sources.md) for shared OpenCL sources.
 **Revisit when:** a third decoder uses the same file identifier.
 
 ## Context

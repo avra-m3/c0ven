@@ -33,6 +33,7 @@
 #include "api/drafter.h"
 #include "api/lookup.h"
 #include "api/model.h"
+#include "models/shared/drain.h"
 #include "api/open_engine.h"
 #include "api/sampling.h"
 #include "api/swap_cadence.h"
@@ -45,7 +46,7 @@ using engine::kNoToken;
 using engine::penalised;
 using engine::row_after;
 using engine::row_at;
-using engine::sample_p;
+using engine::sample_token;
 using engine::StepIn;
 using engine::StepInput;
 
@@ -75,7 +76,7 @@ enum DraftStop : uint8_t {
   kStopMax,    // reached draft_max
   kStopShare,  // reached the fewer drafts the round's share of the window's rows gave it
   kStopP,      // a draft fell below draft_min_p
-  kStopChoice, // reached the shorter length chosen by the scheduler, below its share of the rows
+  kStopChoice, // the core chose this length below draft_max, including a pick past the default floor
 };
 
 // engine_stats' counters by a draft's position in its slot's run, 1 to kDepths (a run holds STEP_MAX_RUN rows).
@@ -101,7 +102,6 @@ struct Slot {
   uint32_t generated = 0;
   bool done = false;
   std::vector<int32_t> drafts;  // the draft layer's proposals for the positions after next
-  std::optional<engine::TerminalFork> sibling;
   DraftStop draft_stop = kStopNone;  // why the draft layer's drafts in drafts end where they do
   std::vector<SlotImage> images;
   bool stalled = false;         // STALLED was sent, and no page has been mapped since
@@ -111,6 +111,8 @@ struct Slot {
   engine::SingleDrafts single;
   std::array<double, kDepths> confidence{}, match{};  // sampler probabilities and estimated matches
   bool single_block = false;    // the held proposal came from a lone decode pass
+  double block_ms = 0;          // full block and preceding confirmation, zero until timed
+  int32_t stopped = kNoToken;   // the first pick below the default stop, outside drafts
   uint32_t asked = 0;           // the drafts asked of the draft layer for drafts, which may hold fewer
   uint64_t choice = 0;          // the trial's choice that shared out drafts (TrialPick); 0 for drafts made otherwise
   bool lookup_round = false;    // drafts holds the lookup's drafts
@@ -124,12 +126,10 @@ struct Slot {
   // Its drafts: d, of ask asked, ended by stop, shared out by the trial's choice from (0 for none). Every change to
   // drafts goes through these, so choice is always that of the drafts held.
   void set_drafts(std::vector<int32_t> d, uint32_t ask, DraftStop stop, uint64_t from = 0) {
-    sibling.reset();
     single_block = false;
     drafts = std::move(d), asked = ask, draft_stop = stop, choice = from;
   }
   void clear_drafts() {
-    sibling.reset();
     single_block = false;
     lookup_round = false;
     drafts.clear(), asked = 0, draft_stop = kStopNone, choice = 0;
@@ -202,7 +202,11 @@ struct engine_ctx {
   // the engine thread.
   std::vector<std::vector<uint32_t>> table;
   std::vector<uint32_t> mapped, queued_mapped;
-  std::vector<uint32_t> top;  // per slot: one past its highest mapped page, as applied; engine thread
+  std::vector<uint32_t> top;  // per slot: one past its highest mapped page, as applied; under mu
+  struct PageRange {
+    uint32_t first = UINT32_MAX, end = 0, cut = UINT32_MAX;
+  };
+  std::vector<PageRange> dirty;  // engine thread
   std::deque<engine_event> events;
   std::deque<engine_timing> timing;
   uint32_t plans_done = 0, plans_taken = 0;
@@ -216,8 +220,11 @@ struct engine_ctx {
   uint32_t shared_turns = 0;    // its choices by choose_shared_drafts, whose close slots take turns; under mu
   engine::WindowTimes window_times;  // decode steps of one slot and rounds of any number, by their rows
   bool adaptive_depth = false;
+  bool adaptive_stop = false;
   engine::RoundTimes single_windows;  // lone verification, by rows actually checked and expert misses
-  engine::WindowTimes single_blocks;  // lone proposal passes, by rows requested including the anchor
+  // The draft pass includes confirmation. A plain step has no pending window commit.
+  bool after_round = false;
+  engine::RoundTimes single_blocks[2];  // full block after a plain step or after a round
   // Equal row counts can cost different amounts when split between different numbers of writers.
   // The providers without adaptive depth share the original timing history at index zero.
   struct SharedTimes {
@@ -237,6 +244,7 @@ struct engine_ctx {
   bool stop = false;
   bool asleep = false;
   bool audit_picks = false;  // ENGINE_AUDIT_PICKS=1 at open: log sampled candidate scores (diagnostic only)
+  bool release_unconfirmed = false;  // a later successful move cannot account for older handles
   uint64_t checkpoint_bytes = 0;
   uint8_t *bounce = nullptr;  // pinned: a group of pages on their way to or from a file (engine_save_pages)
   uint64_t bounce_bytes = 0;
@@ -255,7 +263,10 @@ struct engine_ctx {
     }
     if (timing.size() == kTimingRing) timing.pop_front();
     timing.push_back(t);
-    if (t.kind == ENGINE_TIMING_DECODE || t.kind == ENGINE_TIMING_ROUND) step_end_ns = t.end_ns;
+    if (t.kind == ENGINE_TIMING_DECODE || t.kind == ENGINE_TIMING_ROUND) {
+      step_end_ns = t.end_ns;
+      after_round = t.kind == ENGINE_TIMING_ROUND;
+    }
   }
 
   bool media(int32_t tok) const { return engine::is_media(image_shape, tok); }
@@ -286,35 +297,32 @@ struct engine_ctx {
   // A plan's page changes, in order: copies between pages, then the slots' rows written to the cards. Runs on the
   // engine thread; submit checked them.
   void apply_pages(const std::vector<engine_page_change> &changes) {
-    std::vector<std::pair<uint32_t, uint32_t>> dirty(slots.size(), {UINT32_MAX, 0});  // logical pages [lo, hi)
-    std::vector<uint32_t> cut(slots.size(), UINT32_MAX);  // the first logical page unmapped
+    if (changes.empty()) return;
+    dirty.assign(slots.size(), {});
     for (const engine_page_change &c : changes) {
-      if (c.page != ENGINE_NO_PAGE) {
+      auto &d = dirty[c.slot];
+      if (c.page == ENGINE_NO_PAGE) {
+        d.cut = std::min(d.cut, c.logical);
+        d.end = std::min(d.end, c.logical);
+      } else {
         if (c.cells) model->copy_cells(c.source, c.page, c.cells);
         table[c.slot][c.logical] = c.page;
-        dirty[c.slot].first = std::min(dirty[c.slot].first, c.logical);
-        dirty[c.slot].second = std::max(dirty[c.slot].second, c.logical + 1);
-      }
-      std::lock_guard<std::mutex> lk(mu);
-      if (c.page == ENGINE_NO_PAGE) {
-        cut[c.slot] = std::min(cut[c.slot], c.logical);
-        dirty[c.slot].second = std::min(dirty[c.slot].second, c.logical);
-        mapped[c.slot] = std::min(mapped[c.slot], c.logical);
-      } else {
-        if (c.logical == mapped[c.slot]) mapped[c.slot]++;
-        slots[c.slot].stalled = false;
+        d.first = std::min(d.first, c.logical);
+        d.end = std::max(d.end, c.logical + 1);
       }
     }
     for (uint32_t s = 0; s < dirty.size(); s++) {
-      if (cut[s] != UINT32_MAX) model->unmap_pages(s, cut[s]);
-      if (dirty[s].first < dirty[s].second)
-        model->set_pages(s, dirty[s].first, table[s].data() + dirty[s].first, dirty[s].second - dirty[s].first);
+      const auto &d = dirty[s];
+      if (d.cut != UINT32_MAX) model->unmap_pages(s, d.cut);
+      if (d.first < d.end) model->set_pages(s, d.first, table[s].data() + d.first, d.end - d.first);
     }
-    std::vector<bool> changed(slots.size(), false);
-    for (const engine_page_change &c : changes) changed[c.slot] = true;
     std::lock_guard<std::mutex> lk(mu);
-    for (uint32_t s = 0; s < slots.size(); s++) {
-      if (!changed[s]) continue;
+    for (uint32_t s = 0; s < dirty.size(); s++) {
+      const auto &d = dirty[s];
+      if (d.first == UINT32_MAX && d.cut == UINT32_MAX) continue;
+      if (slots[s].reset_due) continue;  // admitted again while copying
+      mapped[s] = std::max(std::min(mapped[s], d.cut), d.end);
+      if (d.first < d.end) slots[s].stalled = false;
       top[s] = 0;
       for (uint32_t i = 0; i < mapped[s]; i++) top[s] = std::max(top[s], table[s][i] + 1);
     }
@@ -322,15 +330,17 @@ struct engine_ctx {
 
   // The pages a plan may touch (Model::kv_need): the caller's in use, the pages its changes name, and every page
   // its slots map.
-  uint32_t kv_in_use(const engine_step_plan &plan, const std::vector<engine_page_change> &changes) const {
+  uint32_t kv_in_use(const engine_step_plan &plan, const std::vector<engine_page_change> &changes) {
     const uint32_t P = model->kv_pages();
     uint32_t n = P - std::min(plan.kv_free, P);
     for (const engine_page_change &c : changes) {
-      if (c.page != ENGINE_NO_PAGE) n = std::max(n, c.page + 1);
+      if (c.page == ENGINE_NO_PAGE) continue;
+      n = std::max(n, c.page + 1);
       if (c.cells) n = std::max(n, c.source + 1);
     }
-    for (uint32_t i = 0; i < plan.nslots && i < ENGINE_MAX_STEP_SLOTS; i++) n = std::max(n, top[plan.slots[i]]);
-    for (uint32_t i = 0; i < plan.npieces && i < ENGINE_MAX_PROMPT_PIECES; i++) n = std::max(n, top[plan.pieces[i].slot]);
+    std::lock_guard<std::mutex> lk(mu);
+    for (uint32_t i = 0; i < plan.nslots; i++) n = std::max(n, top[plan.slots[i]]);
+    for (uint32_t i = 0; i < plan.npieces; i++) n = std::max(n, top[plan.pieces[i].slot]);
     return std::min(n, P);
   }
 
@@ -392,7 +402,7 @@ struct engine_ctx {
   // samples, emits and ends the request if it must. Under mu.
   void produce(uint32_t s, const std::vector<Candidate> &cand) {
     Slot &sl = slots[s];
-    const auto token = sample_p(cand, sl.settings, sl.fed, penalty_window(sl.tokens, sl.settings)).first;
+    const auto token = sample_token(cand, sl.settings, sl.fed, penalty_window(sl.tokens, sl.settings));
     if (audit_picks) {
       // Record the sampled ID separately: the frontend consumes control tokens and merges byte fragments.
       std::string scores;
@@ -453,17 +463,15 @@ struct engine_ctx {
 
   // A shared or prompt pass is not a sample of the cost of a lone block.
   bool single_block(const engine::DraftRequest &r) const {
-    return writers == 1 && !r.allow_sibling && r.anchor_pos > slots[r.sequence.slot].prompt.size() &&
+    return writers == 1 && r.anchor_pos > slots[r.sequence.slot].prompt.size() &&
            (adaptive_depth || (audit_picks && drafter->adaptive_block_depth()));
   }
 
+  bool alone() const { return writing_at_start == 1 && writing_slots() == 1 && !reading(); }
+
   void request_draft(DraftSequence seq, uint32_t most, std::vector<int32_t> hist) {
     Slot &sl = slots[seq.slot];
-    engine::DraftRequest request{seq, sl.fed, sl.next, most};
-#ifdef ENGINE_TERMINAL_FORK
-    request.allow_sibling = model->terminal_forks() && sl.settings.temperature <= 0 && !penalised(sl.settings);
-#endif
-    if (adaptive_depth && most == STEP_MAX_RUN - 1 && writers <= 1 && !request.allow_sibling &&
+    if (adaptive_depth && most == STEP_MAX_RUN - 1 && writers <= 1 &&
         !penalised(sl.settings) && sl.settings.max_tokens - sl.generated > most &&
         sl.fed + most < std::min(info.max_ctx, mapped_cells(seq.slot)) && writing_slots() == 1 && !reading()) {
       auto look = sl.lookup.drafts(sl.tokens, sl.next, most, [this](int32_t t) { return media(t); }, true);
@@ -473,12 +481,14 @@ struct engine_ctx {
         return;  // advance_drafts still sends the confirmed rows, without a proposal request.
       }
     }
-    requests.push_back(request);
+    requests.push_back({seq, sl.fed, sl.next, most});
     if (audit_picks && writers == 1)
       std::fprintf(stderr, "DEPTH %u %u %u\n", seq.slot, sl.generated, requests.back().max_tokens);
     sampling.push_back({sl.settings, std::move(hist)});
-    if (adaptive_depth && single_block(requests.back()) && !penalised(sl.settings))
+    if (adaptive_depth && single_block(requests.back()) && !penalised(sl.settings) && alone()) {
       sampling.back().agreement = sl.single.agreement();
+      sampling.back().keep_stop = adaptive_stop;
+    }
   }
 
   std::vector<engine::Proposal> advance_drafts(engine::TargetRows target) {
@@ -503,12 +513,22 @@ struct engine_ctx {
       if (p.stop == engine::ProposalStop::budget)
         stop = reached(p.tokens.size(), r.max_tokens, share_limit((uint32_t)requests.size(), r.max_tokens));
       sl.set_drafts(std::move(p.tokens), r.max_tokens, stop, choice_id);
-      sl.sibling = p.sibling;
       if (single_block(r) && stop != kStopNone && sampling[i].count == sl.drafts.size()) {
-        sl.single_block = true;
+        sl.single_block = !adaptive_depth || (sampling[i].agreement >= 0 && alone());
         sl.confidence = sampling[i].confidence;
         sl.match = sampling[i].match;
-        if (adaptive_depth) single_blocks.add(1 + r.max_tokens, (now_ns() - step_end_ns) * 1e-6);
+        // This pick did not go through the provider's proposal checks.
+        const int32_t pick = sampling[i].stopped;
+        sl.stopped = stop == kStopP && sl.drafts.size() < sl.asked && pick >= 0 && (uint32_t)pick < info.vocab
+                         ? pick
+                         : kNoToken;
+        sl.block_ms = 0;
+        if (adaptive_depth && sl.single_block && single_fits(r.sequence.slot, r.anchor_pos)) {
+          auto &blocks = single_blocks[after_round];
+          const uint32_t rows = 1 + r.max_tokens;
+          blocks.add_solo(rows, (now_ns() - step_end_ns) * 1e-6, 0);
+          if (blocks.timed(rows)) sl.block_ms = blocks.ms(rows);
+        }
       }
     }
   }
@@ -518,6 +538,25 @@ struct engine_ctx {
     return pos + slots[s].asked < std::min(info.max_ctx, mapped_cells(s));
   }
 
+  // Only decide after lookup has declined and the writing slots are known. Leave the proposal
+  // intact: even a plain step can tell us whether its first omitted prediction would have matched.
+  uint32_t verify_depth(uint32_t s) {
+    Slot &sl = slots[s];
+    const uint32_t n = (uint32_t)sl.drafts.size();
+    if (!adaptive_depth || !sl.single_block) return n;
+    if (!alone() || !single_fits(s, sl.fed)) {
+      sl.single_block = false;
+      return n;
+    }
+    const uint32_t room = sl.settings.max_tokens - sl.generated - 1;
+    if (n > room) return n;
+    const double next = n < room && sl.stopped != kNoToken ? sl.match[n] : 0;
+    double commit_ms = 0;
+    if (!n && next && single_blocks[0].timed(STEP_MAX_RUN) && single_blocks[1].timed(STEP_MAX_RUN))
+      commit_ms = std::max(0.0, single_blocks[1].ms(STEP_MAX_RUN) - single_blocks[0].ms(STEP_MAX_RUN));
+    return sl.single.choose(std::span(sl.match).first(n), single_windows, sl.block_ms, next, commit_ms);
+  }
+
   // Only a lone pass followed by its own verification measures a depth. A page boundary is not a rejection.
   void observe_single(uint32_t s, uint32_t verified, uint32_t accepted, uint64_t ns, uint32_t misses,
                       uint32_t fed_before, uint32_t gen_before, uint32_t emitted, int omitted_match = -1) {
@@ -525,13 +564,20 @@ struct engine_ctx {
     if (!sl.single_block) return;
     if (audit_picks) {
       std::fprintf(stderr, "VERIFY %u %u %u %u", s, gen_before, verified, accepted);
-      for (size_t i = 0; i < sl.drafts.size(); i++) std::fprintf(stderr, " %.9g", sl.confidence[i]);
+      for (size_t i = 0; i < std::max<size_t>(verified, sl.drafts.size()); i++)
+        std::fprintf(stderr, " %.9g", sl.confidence[i]);
       std::fprintf(stderr, "\n");
       std::fprintf(stderr, "OUTCOME %u %u %u %d\n", s, gen_before, emitted, omitted_match);
     }
     if (!adaptive_depth || !single_fits(s, fed_before)) return;
-    single_windows.add(1 + verified, ns * 1e-6, misses);
-    sl.single.add(verified, accepted, emitted);
+    const bool cheaper = single_windows.add_solo(1 + verified, ns * 1e-6, misses);
+    sl.single.add(verified, accepted, emitted, omitted_match, sl.block_ms, cheaper);
+    // With no extra row the last emitted token is the bonus, including on a plain step.
+    const size_t n = sl.drafts.size();
+    if (n && emitted && (verified || omitted_match >= 0))
+      sl.single.first(verified ? accepted > 0 : omitted_match == 1);
+    if (sl.stopped != kNoToken && emitted > n)
+      sl.single.boundary(sl.match[n], verified > n ? accepted > n : sl.next == sl.stopped);
   }
 
   // The drafts each row's slot of a step or round of several slots may make for the next: kSharedDrafts each of
@@ -549,12 +595,14 @@ struct engine_ctx {
     if (++shared_choices % engine::kSharedCheck == 0)
       return engine::even_drafts(n, engine::kSharedDrafts, engine::kEvenRows, draft_max, first);
     std::vector<engine::DraftOdds> odds;
+    odds.reserve(n);
     for (const StepIn &r : rows) odds.push_back(slots[r.slot].odds);
     auto fits = [&](const std::vector<uint32_t> &d) {
-      std::vector<StepIn> next;
+      std::array<StepIn, STEP_MAX_ROWS> next;
+      uint32_t count = 0;
       for (uint32_t i = 0; i < n; i++)
-        for (uint32_t j = 0; j <= d[i]; j++) next.push_back({rows[i].slot, rows[i].pos + 2 * STEP_MAX_RUN - j});
-      return model->step_fits(next.data(), (uint32_t)next.size());
+        for (uint32_t j = 0; j <= d[i]; j++) next[count++] = {rows[i].slot, rows[i].pos + 2 * STEP_MAX_RUN - j};
+      return model->step_fits(next.data(), count);
     };
     const auto &times = shared_times[adaptive_depth && n <= ENGINE_MAX_STEP_SLOTS ? n : 0];
     engine::SharedChoice c = engine::choose_shared_drafts(odds, draft_max, STEP_MAX_ROWS, times.window,
@@ -592,8 +640,7 @@ struct engine_ctx {
   }
   // drafted: the slot's drafts before the window took k of them; short: the window's rows, not the context or the
   // slot's pages, took fewer.
-  void count_run(Slot &sl, bool lookup, uint32_t k, uint32_t a, size_t drafted = 0, bool short_window = false,
-                 uint32_t fork_back = 0) {
+  void count_run(Slot &sl, bool lookup, uint32_t k, uint32_t a, size_t drafted = 0, bool short_window = false) {
     sl.stats.steps++;
     sl.stats.rounds++;
     sl.stats.drafts += k;
@@ -611,8 +658,7 @@ struct engine_ctx {
       stats.layer_drafts += k;
       stats.layer_accepted += a;
       stats.layer_ns += round_ns;
-      for (uint32_t j = 0; j < k && j < kDepths; j++)
-        stats.*kDraftsAt[j + 1 == k ? j - fork_back : j] += 1;
+      for (uint32_t j = 0; j < k && j < kDepths; j++) stats.*kDraftsAt[j] += 1;
       for (uint32_t j = 0; j < a && j < kDepths; j++) stats.*kAcceptedAt[j] += 1;
       const DraftStop why = k < drafted ? (short_window ? kStopShare : kStopNone) : sl.draft_stop;
       stats.layer_stop_max += why == kStopMax;
@@ -653,12 +699,12 @@ struct engine_ctx {
   // Reads the piece's tokens from its slot. False when there is nothing to read: the slot is gone or done, or its next
   // cell has no page (it stalls). Runs on the engine thread.
   bool prepare_piece(engine_prompt_piece pc, uint32_t window, Piece &pi) {
-    std::lock_guard<std::mutex> lk(mu);
+    std::unique_lock lk(mu);
     if (pc.slot >= slots.size()) return false;
     Slot &sl = slots[pc.slot];
-    if (!sl.used || sl.reset_due || sl.done || sl.fed >= sl.prompt.size() || info.prompt_chunk == 0) return false;
+    if (!sl.used || sl.reset_due || sl.done || sl.fed >= sl.prompt.size()) return false;
     const uint32_t pos0 = sl.fed, left = (uint32_t)sl.prompt.size() - pos0;
-    uint32_t n = std::min(left, info.prompt_chunk);
+    uint32_t n = std::min(left, std::max(1u, info.prompt_chunk));
     if (pc.tokens) n = std::min(n, pc.tokens);
     if (mapped_cells(pc.slot) <= pos0) {
       stall(pc.slot, pos0);
@@ -676,7 +722,8 @@ struct engine_ctx {
     // A decode step takes no cell of an image's block: such a piece goes by the prompt path.
     bool image = false;
     for (const SlotImage &im : sl.images)
-      image |= im.first < pos0 + n && im.first + (im.grid_h / 2) * (im.grid_w / 2) > pos0;
+      image |= im.first < pos0 + n &&
+               im.first + engine::image_span(image_shape, im.frames, im.grid_h, im.grid_w) > pos0;
     pi.windowed = n <= window && !image;
     pi.restart = sl.windows_end != pos0;
     if (drafter) pi.draft_rows = drafter->prompt_suffix(n, left - n);
@@ -685,6 +732,19 @@ struct engine_ctx {
     const uint32_t nn = std::min(left - n, pc.tokens ? std::min(pc.tokens, info.prompt_chunk) : info.prompt_chunk);
     if (!pi.windowed && nn > window)
       pi.next.assign(sl.prompt.begin() + pos0 + n, sl.prompt.begin() + pos0 + n + nn);
+    if (drafter) {
+      // Only the engine thread uses the index. Admission can replace the slot while it grows.
+      auto lookup = std::move(sl.lookup);
+      std::vector<int32_t> prefix;
+      if (lookup.indexed() < pos0)  // a checkpoint or individual forced rows
+        prefix.assign(sl.tokens.begin() + lookup.indexed(), sl.tokens.end());
+      lk.unlock();
+      lookup.append(prefix);
+      lookup.append(pi.toks);
+      lk.lock();
+      if (!current({pi.slot, pi.incarnation})) return false;
+      sl.lookup = std::move(lookup);
+    }
     return true;
   }
 
@@ -726,7 +786,6 @@ struct engine_ctx {
       sl.clear_drafts();
       return;
     }
-    if (drafter) sl.lookup.index(sl.tokens);
     emit({ENGINE_EVENT_PROMPT, pi.slot, kNoToken, sl.fed});
     if (sl.fed == sl.prompt.size()) {
       prompt_ended = true;
@@ -936,17 +995,19 @@ struct engine_ctx {
       // gives more tokens in it (api/draft_gate.h, docs/adr/0071-writers-draft-while-a-slot-reads-its-prompt.md).
       std::vector<engine::GateRow> gate;
       std::vector<std::vector<int32_t>> ds;
+      const uint32_t verify = rows.size() == 1 ? verify_depth(who[0]) : 0;
       for (uint32_t s : who) {
         const Slot &w = slots[s];
-        gate.push_back({w.fed >= w.prompt.size(), w.generated, !w.drafts.empty()});
+        gate.push_back({w.fed >= w.prompt.size(), w.generated, rows.size() == 1 ? verify > 0 : !w.drafts.empty()});
         ds.push_back(w.drafts);
       }
       choice = engine::choose_step(drafter != nullptr, reading(), gate);
       if (choice.kind != engine::StepKind::kStep) {
         stats.reading_rounds += choice.beside_reader;
-        if (choice.kind == engine::StepKind::kRound)
-          round(std::move(lk), plan, seq[0], rows[0], ds[0]);
-        else
+        if (choice.kind == engine::StepKind::kRound) {
+          if (verify > ds[0].size()) ds[0].push_back(sl.stopped);
+          round(std::move(lk), plan, seq[0], rows[0], ds[0], verify);
+        } else
           rounds(std::move(lk), plan, std::span(seq.data(), rows.size()), rows, ds);
         return;
       }
@@ -976,9 +1037,6 @@ struct engine_ctx {
         uint32_t s = who[i];
         Slot &sl = slots[s];
         if (!current(seq[i])) continue;
-        // A probability stop before the first draft still costs a one-row decode.
-        if (rows.size() == 1 && choice.undrafted)
-          observe_single(s, 0, 0, t1 - t0, misses, sl.fed, sl.generated, 1);
         if (choice.undrafted && sl.drafts.empty() && sl.draft_stop == kStopP && sl.asked > 0)
           sl.odds.layer_round(0, 0, sl.asked, 0, true);
         sl.tokens.push_back(rows[i].token);
@@ -991,6 +1049,12 @@ struct engine_ctx {
         if (sl.fed == sl.prompt.size()) emit({ENGINE_EVENT_PROMPT, s, kNoToken, sl.fed});
         if (sl.fed > sl.prompt.size()) sl.stats.steps++;  // the row was one of its own tokens
         produce(s, out[i]);
+        if (rows.size() == 1 && choice.undrafted) {
+          const int match = sl.drafts.empty() ? -1 : int(sl.drafts.front() == sl.next);
+          if (!sl.drafts.empty())
+            sl.odds.layer_round(0, 0, sl.asked, (uint32_t)sl.drafts.size(), sl.draft_stop == kStopP);
+          observe_single(s, 0, 0, t1 - t0, misses, rows[i].pos, sl.generated - 1, 1, match);
+        }
         sl.clear_drafts();
         if (drafter) confirm_draft(seq[i], (uint32_t)i, 1, sl.next);
       }
@@ -1024,34 +1088,14 @@ struct engine_ctx {
   // drafts verified in one window; the drafts accepted while each equals the token sampled after the row before it,
   // and the next token after them; the accepted rows committed; the draft layer catches up and drafts again.
   void round(std::unique_lock<std::mutex> gate, uint32_t plan, DraftSequence seq, StepIn row0,
-             const std::vector<int32_t> &drafts) {
+             const std::vector<int32_t> &drafts, uint32_t verify) {
     const uint32_t s = row0.slot, p = row0.pos;
-    uint32_t k = (uint32_t)std::min<size_t>(drafts.size(), info.max_ctx - 1 - p);
+    const bool trimmed = verify < drafts.size();
+    uint32_t k = std::min(verify, info.max_ctx - 1 - p);
     k = std::min<uint32_t>(k, STEP_MAX_RUN - 1);
     k = std::min(k, mapped_cells(s) - 1 - p);  // decode checked p under the same lock
-    // Wait until lookup has declined and we know another writer did not join.
-    Slot &held = slots[s];
-    bool trimmed = false;
-    if (adaptive_depth && held.single_block && !penalised(held.settings) && k == drafts.size() &&
-        single_fits(s, p) && held.settings.max_tokens - held.generated > k &&
-        single_blocks.timed(1 + held.asked)) {
-      k = held.single.choose(std::span(held.match).first(k), single_windows, single_blocks.ms(1 + held.asked));
-      trimmed = k < drafts.size();
-    }
     std::vector<StepIn> rows{row0};
     for (uint32_t j = 0; j < k; j++) rows.push_back(row_after(rows.back(), drafts[j]));
-    const auto sibling = slots[s].sibling;
-    if (sibling && k == drafts.size()) {
-      const uint32_t scratch = k + sibling->append;
-      if (scratch < STEP_MAX_RUN && scratch < info.max_ctx - p && scratch < mapped_cells(s) - p &&
-          sibling->depth + 1 < scratch && scratch - sibling->depth - 1 <= (p + scratch) % KV_PAGE_CELLS) {
-        k = scratch;
-        rows.resize(k + 1);
-        rows.back() = row_after(rows[sibling->depth], sibling->token);
-        rows.back().pos = p + k;
-        rows.back().fork_back = k - sibling->depth - 1;
-      }
-    }
     const uint64_t t0 = now_ns();
     const auto settings = slots[s].settings;
     auto hist = penalty_window(slots[s].tokens, settings);
@@ -1060,18 +1104,10 @@ struct engine_ctx {
     std::vector<int32_t> picks;
     const bool pen = penalised(settings);
     uint32_t a = 0;
-    const uint32_t primary = k - (rows.back().fork_back != 0);
-    for (; a <= primary; a++) {
+    for (; a <= k; a++) {
       if (pen) hist.push_back(rows[a].token);
-      picks.push_back(sample_p(out[a], settings, p + a + 1, hist).first);
-      if (rows.back().fork_back && a == sibling->depth && picks[a] == sibling->token) {
-        model->promote_terminal();
-        rows[a + 1] = row_after(rows[a], sibling->token);
-        picks.push_back(sample_p(out.back(), settings, p + a + 2, hist).first);
-        a++;
-        break;
-      }
-      if (a == primary || drafts[a] != picks[a]) break;
+      picks.push_back(sample_token(out[a], settings, p + a + 1, hist));
+      if (a == k || drafts[a] != picks[a]) break;
     }
     model->commit(s, p, a + 1);
     {
@@ -1084,10 +1120,12 @@ struct engine_ctx {
       Slot &sl = slots[s];
       if (!current(seq)) return;
       count_round(rows.size(), t1 - t0, ss);
+      const bool extended = drafts.size() > sl.drafts.size();
       const bool prob_stop = sl.draft_stop == kStopP;
       const uint32_t fed_before = sl.fed, gen_before = sl.generated;
       if (trimmed) sl.draft_stop = kStopChoice;
-      count_run(sl, sl.lookup_round, k, a, trimmed ? k : drafts.size(), false, rows.back().fork_back);
+      if (extended) sl.draft_stop = k == draft_max ? kStopMax : kStopChoice;
+      count_run(sl, sl.lookup_round, k, a, trimmed ? k : drafts.size());
       for (uint32_t j = 0; j <= a; j++) sl.tokens.push_back(rows[j].token);
       sl.fed = p + a + 1;
       bool done = false;
@@ -1099,10 +1137,12 @@ struct engine_ctx {
       if (sl.lookup_round)
         sl.odds.lookup_round(a, k);
       else {
-        if (k || sl.asked) sl.odds.layer_round(a, primary, sl.asked, (uint32_t)drafts.size(), prob_stop);
+        // Other writers cannot use a pick below the floor. Price only what the provider offered them.
+        const uint32_t made = (uint32_t)sl.drafts.size();
+        if (k || sl.asked) sl.odds.layer_round(std::min(a, made), std::min(k, made), sl.asked, made, prob_stop);
         // A terminal bonus still reveals the first omitted result. No later pick was emitted.
-        const int omitted_match = trimmed && emitted > primary ? int(drafts[primary] == picks[primary]) : -1;
-        observe_single(s, primary, a, t1 - t0, adaptive_depth ? ss.distinct_misses : ss.misses, fed_before, gen_before,
+        const int omitted_match = trimmed && emitted > k ? int(drafts[k] == picks[k]) : -1;
+        observe_single(s, k, a, t1 - t0, adaptive_depth ? ss.distinct_misses : ss.misses, fed_before, gen_before,
                        emitted, omitted_match);
       }
       sl.clear_drafts();
@@ -1180,7 +1220,7 @@ struct engine_ctx {
       uint32_t a = 0;
       for (; a <= k[i]; a++) {
         if (pen) hist[i].push_back(rows[start[i] + a].token);
-        picks[i].push_back(sample_p(out[start[i] + a], settings[i], p + a + 1, hist[i]).first);
+        picks[i].push_back(sample_token(out[start[i] + a], settings[i], p + a + 1, hist[i]));
         if (a == k[i] || drafts[i][a] != picks[i][a]) break;
       }
       acc[i] = a;
@@ -1317,7 +1357,7 @@ struct engine_ctx {
           stats.swaps += *swapped;
           stats.swap_ns += swap_ns;
         } else if (swaps && run_round) {
-          // Leave the cadence due: retry while the same placement is still in use.
+          swap_cadence.defer();
           stats.swap_rounds_skipped++;
         }
         stats.ngram_rows = ng.rows;
@@ -1487,6 +1527,18 @@ struct engine_ctx {
 
 namespace engine {
 
+static std::vector<Rank> read_ranks(const engine_rank *ranks, uint32_t count) {
+  if (!ranks) return {};
+  if (!count || count > kMaxCards) throw std::invalid_argument("invalid number of ranks");
+  std::vector<Rank> result;
+  for (uint32_t i = 0; i < count; ++i) {
+    const auto &r = ranks[i];
+    if (!std::memchr(r.pci, 0, sizeof(r.pci))) throw std::invalid_argument("unterminated PCI address");
+    result.push_back({r.pci, r.limit, r.ff, r.keys, r.vocab, r.group_id});
+  }
+  return result;
+}
+
 engine_status open_engine(const engine_config *config, engine_info *info, engine_ctx **out, OpenModel opener,
                           TestClock clock) {
   static_assert(engine::kMaxCards == ENGINE_MAX_CARDS, "ENGINE_MAX_CARDS must match engine::kMaxCards");
@@ -1507,8 +1559,15 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
     if (config->flags & ENGINE_CONFIG_EXPERTS_SET) opt.experts_per_layer = config->experts_per_layer;
     if (config->cpu_threads) opt.cpu_threads = config->cpu_threads;
     if (config->reserve_bytes) opt.reserve_bytes = config->reserve_bytes;
+    opt.card_memory_bytes = config->card_memory_bytes;
+    opt.ranks = read_ranks(config->ranks, config->max_cards);
     if (config->prompt_chunk || (config->flags & ENGINE_CONFIG_PROMPT_SET)) opt.prompt_chunk = config->prompt_chunk;
     if (config->routing_profile) opt.routing_profile = config->routing_profile;
+    if ((config->host_expert_layers != 0) != (config->host_experts != nullptr) || config->host_expert_layers > 65536)
+      throw std::invalid_argument("invalid host expert count array");
+    if (config->arena_huge_pieces) opt.arena_huge_pieces = config->arena_huge_pieces;
+    if (config->host_expert_layers)
+      opt.host_experts.assign(config->host_experts, config->host_experts + config->host_expert_layers);
     if (config->mtp_dir) opt.draft_dir = config->mtp_dir;
     if (config->vision_path) opt.vision_path = config->vision_path;
     opt.kv_pages = config->kv_pages;
@@ -1522,6 +1581,7 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
     opt.hugetlb_vision = (config->flags & ENGINE_CONFIG_HUGETLB_VISION) != 0;
     opt.kv_huge_bytes = config->kv_huge_bytes;
     opt.checkpoint_huge_bytes = config->checkpoint_huge_bytes;
+    opt.checkpoints = config->checkpoints;
     if (config->flags & ENGINE_CONFIG_LIMIT_HUGE_FALLBACK) opt.huge_fallback_bytes = config->huge_fallback_bytes;
     auto e = std::make_unique<engine_ctx>();
     e->test_clock = clock;
@@ -1538,6 +1598,7 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
     e->info.vocab = li.vocab;
     for (uint32_t c = 0; c < ENGINE_MAX_CARDS; c++) {
       e->info.device_bytes[c] = li.device_bytes[c];
+      e->info.placement[c] = li.placement[c];
       e->info.expert_budget[c] = li.expert_budget[c];
       e->info.copy_bytes_per_s[c] = li.copy_bytes_per_s[c];
     }
@@ -1557,6 +1618,10 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
     e->drafter = e->model->drafter();
     e->info.drafting = e->drafter != nullptr;
     e->info.image_tokens_max = e->model->image_tokens_max();
+    if (e->info.image_tokens_max) {
+      e->info.image_patch_bytes = e->image_shape.patch_bytes;
+      e->info.image_merge = e->image_shape.merge;
+    }
     e->info.kv_pages = e->model->kv_pages();
     e->info.pages_per_slot = e->model->pages_per_slot();
     e->info.page_classes = e->model->page_classes();
@@ -1565,6 +1630,7 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
     e->fixed_work = (config->flags & ENGINE_CONFIG_FIXED_WORK) != 0;
     if (e->drafter) {
       e->adaptive_depth = !e->fixed_work && !config->draft_max && e->drafter->adaptive_block_depth();
+      e->adaptive_stop = e->adaptive_depth && config->draft_min_p == 0 && e->drafter->adaptive_stop();
       e->draft_max = config->draft_max ? std::min({config->draft_max, (uint32_t)STEP_MAX_RUN - 1,
                                                    e->drafter->max_tokens()})
                                        : e->drafter->default_tokens();
@@ -1641,7 +1707,7 @@ engine_status engine_admit(engine_ctx *e, uint32_t slot, const engine_settings *
   sl.used = true;
   sl.reset_due = true;  // the engine thread may be running a plan on the lists the reset uses
   sl.settings = *settings;
-  e->mapped[slot] = e->queued_mapped[slot] = 0;
+  e->top[slot] = e->mapped[slot] = e->queued_mapped[slot] = 0;
   sl.prompt.assign(prompt, prompt + n_prompt);
   return ENGINE_OK;
 }
@@ -1663,19 +1729,19 @@ engine_status engine_admit_images(engine_ctx *e, uint32_t slot, const engine_ima
   for (uint32_t i = 0; i < n; i++) {
     const engine_image &im = images[i];
     const uint64_t tokens = engine::image_block_tokens(sh, im.frames, im.grid_h, im.grid_w);
+    const uint64_t span = engine::image_span(sh, im.frames, im.grid_h, im.grid_w);
     if (!im.pixels || !tokens || tokens > e->info.image_tokens_max || im.first < end ||
-        im.first + tokens > sl.prompt.size()) {
+        im.first + span > sl.prompt.size()) {
       e->error = "image " + std::to_string(i) + ": out of range, out of order, too large or not 1 or 2 frames";
       return ENGINE_BAD_ARGUMENT;
     }
-    const int32_t pad = im.frames == 1 ? sh.image_token : sh.video_token;
-    for (uint64_t t = im.first; t < im.first + tokens; t++)
-      if (sl.prompt[t] != pad) {
+    for (uint32_t irow = 0; irow < span; ++irow)
+      if (sl.prompt[im.first + irow] != engine::image_token_at(sh, im.frames, im.grid_h, im.grid_w, irow)) {
         e->error = "image " + std::to_string(i) + ": the prompt's block is not " +
                    (im.frames == 1 ? "image" : "video") + " tokens";
         return ENGINE_BAD_ARGUMENT;
       }
-    end = (uint32_t)(im.first + tokens);
+    end = (uint32_t)(im.first + span);
     auto px = std::make_shared<const std::vector<uint8_t>>(im.pixels,
                                                            im.pixels + engine::image_bytes(sh, tokens, im.frames));
     ims.push_back({im.first, im.grid_h, im.grid_w, im.frames, px});
@@ -1698,17 +1764,30 @@ engine_status engine_release(engine_ctx *e, uint32_t slot) {
   return ENGINE_OK;
 }
 
-engine_status engine_submit(engine_ctx *e, const engine_step_plan *plan) {
+engine_status engine_submit(engine_ctx *e, const engine_step_plan *plan) try {
   if (!e || !plan || plan->nslots > ENGINE_MAX_STEP_SLOTS || plan->npieces > ENGINE_MAX_PROMPT_PIECES ||
       (plan->npages && !plan->pages))
     return ENGINE_BAD_ARGUMENT;
   std::lock_guard<std::mutex> lk(e->mu);
   if (e->sleeping()) return ENGINE_ERROR;
   if (e->plans.size() >= 64) return ENGINE_BUSY;
+  for (uint32_t i = 0; i < plan->nslots; i++) {
+    if (plan->slots[i] >= e->slots.size()) {
+      e->error = "decode slot out of range";
+      return ENGINE_BAD_ARGUMENT;
+    }
+  }
+  for (uint32_t i = 0; i < plan->npieces; i++) {
+    if (plan->pieces[i].slot >= e->slots.size()) {
+      e->error = "prompt slot out of range";
+      return ENGINE_BAD_ARGUMENT;
+    }
+  }
   // The page changes against the tables as the plans queued before leave them, all or none.
   const uint32_t C = e->info.page_classes ? e->info.page_classes : std::max<uint32_t>(1, e->info.cards);
   const uint32_t kvp = e->info.kv_pages, npp = e->info.pages_per_slot;
-  std::vector<uint32_t> after = e->queued_mapped;
+  std::vector<uint32_t> after;
+  if (plan->npages) after = e->queued_mapped;
   for (uint32_t i = 0; i < plan->npages; i++) {
     const engine_page_change &c = plan->pages[i];
     std::string bad;
@@ -1730,11 +1809,15 @@ engine_status engine_submit(engine_ctx *e, const engine_step_plan *plan) {
     else if (c.logical == after[c.slot])
       after[c.slot]++;
   }
-  e->queued_mapped = std::move(after);
-  e->plans.push_back({*plan, std::vector<engine_page_change>(plan->pages, plan->pages + plan->npages)});
-  e->plans.back().plan.pages = nullptr;
+  Queued next{*plan, {}};
+  next.plan.pages = nullptr;
+  if (plan->npages) next.pages.assign(plan->pages, plan->pages + plan->npages);
+  e->plans.push_back(std::move(next));
+  if (plan->npages) e->queued_mapped.swap(after);
   e->cv.notify_all();
   return ENGINE_OK;
+} catch (const std::bad_alloc &) {
+  return ENGINE_ERROR;
 }
 
 engine_status engine_poll(engine_ctx *e, engine_event *buf, uint32_t cap, uint32_t *n) {
@@ -2113,6 +2196,164 @@ engine_status engine_read_slot_stats(engine_ctx *e, uint32_t slot, engine_slot_s
   return ENGINE_OK;
 }
 
+engine_status engine_reshard(engine_ctx *e, const engine_target *target, engine_info *info) {
+  if (!e || !target || !info) return ENGINE_BAD_ARGUMENT;
+  std::unique_lock<std::mutex> lk(e->mu);
+  const auto &t = *target;
+  if (e->sleeping()) return ENGINE_ERROR;
+  if (e->release_unconfirmed) {
+    e->error = "prior GPU cleanup unconfirmed; restart the engine before changing cards";
+    return ENGINE_ERROR;
+  }
+  try {
+    if (!t.ranks || !t.cards || t.cards > ENGINE_MAX_CARDS || !t.page_map || t.old_pages != e->info.kv_pages ||
+        !t.pages || t.pages > UINT32_MAX / KV_PAGE_CELLS || !t.classes || t.classes > 2 || t.pages % t.classes ||
+        t.banks > 65536 || bool(t.banks) != bool(t.gpu || t.host))
+      throw std::invalid_argument("invalid placement, page map or bank count");
+    auto ranks = engine::read_ranks(t.ranks, t.cards);
+    for (uint32_t i = 0; i < t.cards; ++i) {
+      if (ranks[i].pci.empty()) throw std::invalid_argument("a live placement requires PCI addresses");
+      for (uint32_t j = 0; j < i; ++j)
+        if (ranks[j].pci == ranks[i].pci) throw std::invalid_argument("duplicate GPU " + ranks[i].pci);
+    }
+    std::vector<bool> seen(t.pages);
+    for (uint32_t i = 0; i < t.old_pages; ++i) {
+      const auto p = t.page_map[i];
+      if (p == ENGINE_NO_PAGE) continue;
+      if (p >= t.pages || seen[p]) throw std::invalid_argument("invalid or duplicate destination page");
+      seen[p] = true;
+    }
+    e->drain(lk);
+    if (e->sleeping() || t.old_pages != e->info.kv_pages) return ENGINE_BUSY;
+    engine::shared::Drain drain(t.workspace);
+    engine::Migration move{t, std::move(ranks), {}, {}, {}, {}, drain};
+    std::vector<uint8_t *> retired;
+    for (auto &ck : e->checkpoints) {
+      retired.push_back(ck.data);
+      if (ck.busy) {
+        e->error = "a checkpoint transfer is running";
+        return ENGINE_BUSY;
+      }
+      move.checkpoints.push_back(ck.full ? ck.data : nullptr);
+    }
+    auto tables = e->table;
+    // A different page class count can add one padding entry. Reserve before the publication point.
+    for (auto &row : tables) row.reserve(e->info.pages_per_slot + 1);
+    std::vector<uint32_t> tops(e->slots.size());
+    for (uint32_t s = 0; s < e->slots.size(); ++s) {
+      const auto &slot = e->slots[s];
+      const uint32_t n = slot.used ? e->mapped[s] : 0;
+      move.positions.push_back(slot.used && !slot.reset_due ? slot.fed : UINT32_MAX);
+      for (uint32_t j = 0; j < n; ++j) {
+        const auto p = t.page_map[tables[s][j]];
+        if (p == ENGINE_NO_PAGE || p % t.classes != j % t.classes)
+          throw std::invalid_argument("missing or misaligned live KV page");
+        tables[s][j] = p;
+        tops[s] = std::max(tops[s], p + 1);
+      }
+      move.tables.emplace_back(tables[s].begin(), tables[s].begin() + n);
+    }
+
+    // Scratch can retire during replacement and the source readers retire at commit.
+    engine::ze::Retirement retirement;
+    std::unique_ptr<engine::Model> next;
+    try {
+      next = e->model->replace(move);
+    } catch (...) {
+      // Stay blocked if restoring the source throws or closing any temporary
+      // command list fails. A later move cannot prove those handles are gone.
+      e->release_unconfirmed = true;
+      drain.restore();
+      e->release_unconfirmed = retirement.failed();
+      if (e->release_unconfirmed) {
+        e->error = "placement failed; GPU cleanup unconfirmed; restart the engine before changing cards";
+        return ENGINE_ERROR;
+      }
+      throw;
+    }
+    if (t.stats) {
+      *t.stats = {};
+      for (uint32_t d = 0; d < t.cards; ++d) t.stats->device_bytes[d] = drain.device_peak(move.ranks[d].pci);
+      t.stats->host_bytes = drain.peak();
+      t.stats->pinned_bytes = drain.pinned();
+      t.stats->direct_bytes = drain.transfer.direct_bytes();
+      t.stats->bounced_bytes = drain.transfer.bounced_bytes();
+      t.stats->peer_bytes = drain.transfer.peer_bytes();
+    }
+    drain.commit();
+    auto old = std::move(e->model);
+    e->model = std::move(next);
+    e->info.pages_per_slot = e->model->pages_per_slot();
+    for (auto &row : tables) row.resize(e->info.pages_per_slot);
+    e->table.swap(tables);
+    e->top.swap(tops);
+    for (size_t i = 0; i < e->slots.size(); ++i)
+      e->mapped[i] = e->queued_mapped[i] = uint32_t(move.tables[i].size());
+    e->drafter = e->model->drafter();
+    if (e->adaptive_depth) {
+      e->window_times = {};
+      e->single_windows = {};
+      for (auto &times : e->single_blocks) times = {};
+      for (auto &times : e->shared_times) times = {};
+      for (auto &trial : e->trials) trial = {};
+      e->trial_pick = {};
+      for (auto &sl : e->slots) {
+        sl.single = {};
+        sl.single_block = false;
+      }
+    }
+    e->checkpoint_bytes = e->model->slot_state_bytes();
+    for (size_t i = 0; i < e->checkpoints.size(); ++i) {
+      e->checkpoints[i].data = move.converted[i];
+      e->checkpoints[i].bytes = e->checkpoint_bytes;
+    }
+    // Publication is irreversible. A cleanup error cannot turn into a false rollback report.
+    bool clean = true;
+    try {
+      old->free_checkpoints(retired);
+      if (e->bounce) old->free_pinned(e->bounce);
+    } catch (const std::exception &ex) {
+      clean = false;
+      std::fprintf(stderr, "engine: retiring checkpoint buffers: %s\n", ex.what());
+    }
+    e->bounce = nullptr;
+    e->bounce_bytes = 0;
+    old.reset();
+    const auto &li = e->model->info();
+    e->info.cards = li.cards;
+    e->info.kv_pages = e->model->kv_pages();
+    e->info.page_classes = e->model->page_classes();
+    e->info.checkpoint_layout = e->model->checkpoint_layout();
+    e->info.experts_per_layer = li.experts_per_layer;
+    e->info.arena_bytes = li.arena_bytes;
+    e->info.fetch_rows = e->model->fetch_rows();
+    e->info.decode_weight = e->model->decode_weight();
+    e->info.load_seconds = li.seconds;
+    e->info.arena_huge_bytes = li.arena_huge_bytes;
+    e->info.kv_huge_bytes = li.kv_huge_bytes;
+    e->info.checkpoint_huge_bytes = li.checkpoint_huge_bytes;
+    e->info.huge_pages_mapped_bytes = li.huge_pages_mapped_bytes;
+    for (uint32_t d = 0; d < ENGINE_MAX_CARDS; ++d) {
+      e->info.device_bytes[d] = li.device_bytes[d];
+      e->info.placement[d] = li.placement[d];
+      e->info.expert_budget[d] = li.expert_budget[d];
+      e->info.copy_bytes_per_s[d] = li.copy_bytes_per_s[d];
+    }
+    e->stats.experts_cached = e->model->experts_cached();
+    e->stats.experts_floor = e->model->experts_floor();
+    *info = e->info;
+    e->release_unconfirmed = !clean || !retirement.confirmed();
+    info->release_confirmed = !e->release_unconfirmed;
+    return ENGINE_OK;
+  } catch (const std::invalid_argument &ex) {
+    e->error = ex.what();
+    return ENGINE_BAD_ARGUMENT;
+  } catch (const std::exception &ex) {
+    e->error = ex.what();
+    return ENGINE_ERROR;
+  }
+}
+
 engine_status engine_sleep(engine_ctx *e) {
   if (!e) return ENGINE_BAD_ARGUMENT;
   std::unique_lock<std::mutex> lk(e->mu);
@@ -2136,15 +2377,18 @@ engine_status engine_sleep(engine_ctx *e) {
   if (busy()) return ENGINE_BUSY;
   try {
     e->model->sleep();
+    e->asleep = true;  // no submissions even if releasing host memory fails
+    std::fill_n(e->info.device_bytes, ENGINE_MAX_CARDS, 0);
     e->unpin_checkpoints();
+    e->info.checkpoint_huge_bytes = 0;
+    e->info.huge_pages_mapped_bytes = e->model->info().huge_pages_mapped_bytes;
   } catch (const std::exception &ex) {
     e->error = ex.what();
     return ENGINE_ERROR;
+  } catch (...) {
+    e->error = "unknown engine sleep error";
+    return ENGINE_ERROR;
   }
-  e->asleep = true;
-  for (uint32_t c = 0; c < ENGINE_MAX_CARDS; c++) e->info.device_bytes[c] = 0;
-  e->info.checkpoint_huge_bytes = 0;
-  e->info.huge_pages_mapped_bytes = e->model->info().huge_pages_mapped_bytes;
   return ENGINE_OK;
 }
 
@@ -2155,21 +2399,36 @@ engine_status engine_wake(engine_ctx *e, engine_info *info) {
     try {
       e->model->wake();
       e->pin_checkpoints();
-    } catch (const std::exception &ex) {
-      e->error = ex.what();
-      e->model->sleep();
-      e->unpin_checkpoints();
+    } catch (...) {
+      // Both cleanups are independent. Report the wake error, even if both also fail.
+      try {
+        e->model->sleep();
+      } catch (...) {
+      }
+      try {
+        e->unpin_checkpoints();
+      } catch (...) {
+      }
+      try {
+        throw;
+      } catch (const std::exception &ex) {
+        e->error = ex.what();
+      } catch (...) {
+        e->error = "unknown engine wake error";
+      }
       return ENGINE_ERROR;
     }
     e->asleep = false;
     // The model woke with its own table (each slot its own run of pages); Python maps every slot afresh.
     for (auto &row : e->table) std::fill(row.begin(), row.end(), 0u);
+    std::fill(e->top.begin(), e->top.end(), 0u);
     std::fill(e->mapped.begin(), e->mapped.end(), 0u);
     std::fill(e->queued_mapped.begin(), e->queued_mapped.end(), 0u);
     const auto &li = e->model->info();
     e->info.experts_per_layer = li.experts_per_layer;
     for (uint32_t c = 0; c < ENGINE_MAX_CARDS; c++) {
       e->info.device_bytes[c] = li.device_bytes[c];
+      e->info.placement[c] = li.placement[c];
       e->info.expert_budget[c] = li.expert_budget[c];
     }
     e->info.fetch_rows = e->model->fetch_rows();
@@ -2201,6 +2460,13 @@ void engine_close(engine_ctx *e) {
   }
   e->cv.notify_all();
   if (e->thread.joinable()) e->thread.join();
+  if (!e->asleep) {
+    try {
+      e->unpin_checkpoints();
+    } catch (const std::exception &ex) {
+      std::fprintf(stderr, "engine: closing checkpoint buffers: %s\n", ex.what());
+    }
+  }
   delete e;
 }
 
@@ -2226,6 +2492,9 @@ engine_status engine_cards(engine_card *cards, uint32_t cap, uint32_t *n) {
       o.pcie_width = c.pcie_width;
       o.host_flag_polling = c.host_flag_polling;
       o.pcie_bytes_per_s = c.pcie_bytes_per_s;
+      o.vm_block_bytes = rt.vm_block(i);
+      for (uint32_t j = 0; j < found.size() && j < ENGINE_MAX_CARDS; ++j)
+        if (rt.peer_candidate(i, j)) o.peer_mask |= 1u << j;
     }
     return ENGINE_OK;
   } catch (const std::exception &ex) {
@@ -2245,8 +2514,27 @@ uint32_t engine_abi_layout(engine_abi_row *table, uint32_t cap) {
       ROW(engine_config, draft_max), ROW(engine_config, draft_min_p), ROW(engine_config, vision_path),
       ROW(engine_config, kv_pages), ROW(engine_config, kv_resident_cells), ROW(engine_config, ngram_huge_bytes),
       ROW(engine_config, kv_huge_bytes), ROW(engine_config, checkpoint_huge_bytes),
-      ROW(engine_config, huge_fallback_bytes),
-      SIZE(engine_config),
+      ROW(engine_config, huge_fallback_bytes), ROW(engine_config, card_memory_bytes),
+      ROW(engine_config, host_experts), ROW(engine_config, host_expert_layers),
+      ROW(engine_config, arena_huge_pieces), ROW(engine_config, ranks), SIZE(engine_config),
+      ROW(engine_rank, pci), ROW(engine_rank, limit), ROW(engine_rank, ff), ROW(engine_rank, keys),
+      ROW(engine_rank, vocab), ROW(engine_rank, group_id), SIZE(engine_rank),
+      ROW(engine_target, ranks), ROW(engine_target, cards), ROW(engine_target, pages),
+      ROW(engine_target, classes), ROW(engine_target, resident), ROW(engine_target, page_map),
+      ROW(engine_target, old_pages), ROW(engine_target, banks), ROW(engine_target, gpu),
+      ROW(engine_target, host), ROW(engine_target, arena_huge_pieces), ROW(engine_target, workspace),
+      ROW(engine_target, kv_huge_bytes), ROW(engine_target, checkpoint_huge_bytes),
+      ROW(engine_target, huge_fallback_bytes), ROW(engine_target, stats), SIZE(engine_target),
+      ROW(engine_migration, device_bytes), ROW(engine_migration, host_bytes), ROW(engine_migration, pinned_bytes),
+      ROW(engine_migration, direct_bytes), ROW(engine_migration, bounced_bytes), ROW(engine_migration, peer_bytes),
+      SIZE(engine_migration),
+      ROW(engine_partition, group), ROW(engine_partition, rank), ROW(engine_partition, layers_first),
+      ROW(engine_partition, layers_end), ROW(engine_partition, ff_first), ROW(engine_partition, ff_end),
+      ROW(engine_partition, keys_first), ROW(engine_partition, keys_end), ROW(engine_partition, q_first),
+      ROW(engine_partition, q_end), ROW(engine_partition, kv_first), ROW(engine_partition, kv_end),
+      ROW(engine_partition, vocab_first), ROW(engine_partition, vocab_end), ROW(engine_partition, peer),
+      ROW(engine_partition, cached_experts), ROW(engine_partition, expert_bytes), ROW(engine_partition, host_expert_bytes),
+      SIZE(engine_partition),
       ROW(engine_info, api_version), ROW(engine_info, cards), ROW(engine_info, slots), ROW(engine_info, max_ctx),
       ROW(engine_info, experts_per_layer), ROW(engine_info, vocab), ROW(engine_info, device_bytes),
       ROW(engine_info, arena_bytes), ROW(engine_info, load_seconds), ROW(engine_info, prompt_chunk),
@@ -2259,7 +2547,8 @@ uint32_t engine_abi_layout(engine_abi_row *table, uint32_t cap) {
       ROW(engine_info, private_prefix_tail),
       ROW(engine_info, checkpoint_layout), ROW(engine_info, arena_huge_bytes), ROW(engine_info, kv_huge_bytes),
       ROW(engine_info, checkpoint_huge_bytes), ROW(engine_info, huge_pages_mapped_bytes),
-      SIZE(engine_info),
+      ROW(engine_info, image_patch_bytes), ROW(engine_info, image_merge), ROW(engine_info, placement),
+      ROW(engine_info, release_confirmed), SIZE(engine_info),
       ROW(engine_settings, temperature), ROW(engine_settings, top_k), ROW(engine_settings, top_p),
       ROW(engine_settings, max_tokens), ROW(engine_settings, seed), ROW(engine_settings, n_stop),
       ROW(engine_settings, stop), ROW(engine_settings, min_p), ROW(engine_settings, penalty_last_n),
@@ -2304,7 +2593,8 @@ uint32_t engine_abi_layout(engine_abi_row *table, uint32_t cap) {
       ROW(engine_slot_stats, lookup_accepted), SIZE(engine_slot_stats),
       ROW(engine_card, name), ROW(engine_card, pci), ROW(engine_card, memory), ROW(engine_card, device_id),
       ROW(engine_card, ip_version), ROW(engine_card, xe_cores), ROW(engine_card, pcie_gen),
-      ROW(engine_card, pcie_width), ROW(engine_card, host_flag_polling), ROW(engine_card, pcie_bytes_per_s), SIZE(engine_card),
+      ROW(engine_card, pcie_width), ROW(engine_card, host_flag_polling), ROW(engine_card, pcie_bytes_per_s),
+      ROW(engine_card, vm_block_bytes), ROW(engine_card, peer_mask), SIZE(engine_card),
       ROW(engine_abi_row, name), ROW(engine_abi_row, offset), ROW(engine_abi_row, size), SIZE(engine_abi_row),
   };
 #undef ROW

@@ -10,6 +10,7 @@ static inline float attn_merge_splits(__global const float *pt, uint ns, uint pa
                                       float sink, bool has_sink, bool guard_empty) {
   float mx = has_sink ? sink : -INFINITY;
   for (uint s = 0; s < ns; s++) mx = fmax(mx, pt[s * part_stride + head_d]);
+  if (mx == -INFINITY) return 0.0f;
   float acc = 0.0f;
   float sum = has_sink ? exp(sink - mx) : 0.0f;
   for (uint s = 0; s < ns; s++) {

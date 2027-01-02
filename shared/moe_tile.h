@@ -6,6 +6,7 @@
 #include "quant.h"
 #include "types.h"
 
+#define MOE_SCAN_WG 512  // experts per pass of the prompt scan
 #define MOE_TILE 64  // a multiple of 32
 
 typedef struct {
@@ -38,5 +39,7 @@ SHARED_ASSERT(sizeof(MoeGroup) == 40, "MoeGroup layout");
 #define MOE_WG_ROWS 32
 #define MOE_GU_ROWS(a) ((a) <= 2 ? 4 : 2)
 #define MOE_DOWN_ROWS(type, a) ((type) == QT_Q2_0 && (a) <= 2 ? 8 : 4)
+
+#define MXFP4_HEAD_TOKENS 8  // accumulators per output row in mv_mxfp4_head
 
 #endif

@@ -13,6 +13,7 @@ Front end to engine:
     STATS
     SLEEP [<drain_ms> [EXIT]]
     WAKE
+    RESHARD <pci>[=<bytes>] ...
     QUIT
 
 A request's images come before its GEN, one IMG line each, in prompt order; a video is one IMG line per pair of its
@@ -24,6 +25,7 @@ Engine to front end:
     INFO key=value ...
     READY <max_context> <slots>
     ASLEEP <ms>
+    PLACEMENT <draining|committed|failed> <json>
     RESUME <rid> <reused>
     PP <rid> <reached> <prompt> <ms>
     T <rid> <id>[,<id>...]
@@ -39,6 +41,10 @@ and `lookup_drafts` and `lookup_accepted` the part of those from its own tokens 
 engine's counters since it started, and is answered with a `STATS` line: the core's (`engine_stats` in
 `include/engine_api.h`, field for field) and the scheduler's (DESIGN.md, section 7). It is answered awake or asleep.
 
+`RESHARD` names the complete target in rank order. Give all limits or none; zero selects the startup ceiling.
+`PLACEMENT` may report a drain before the terminal reply. Only a commit changes the layout; check
+`release_confirmed` before reassigning a removed device (docs/API.md).
+
 `SLEEP` gives the cards back (ADR-0032). The engine refuses its queued requests and every later `GEN` with
 `ERR <rid>`, lets the running ones go on for up to `drain_ms` (default 0), ends the rest with finish `cancel`, frees
 its memory on the cards and answers `ASLEEP` with the time from the command. With `EXIT` it closes the core after
@@ -48,10 +54,15 @@ the start. `QUIT` ends the engine immediately, awake or asleep.
 
 from __future__ import annotations
 
+import json
 import math
+import re
 from dataclasses import dataclass, field, fields, replace
 from enum import StrEnum
-from typing import ClassVar
+from typing import ClassVar, cast
+
+RESTART_GPUS = "_C0VEN_RESTART_GPUS"
+"""Private child environment key: the last committed RESHARD line, not a change to startup ceilings."""
 
 TOP_K_MAX = 64
 """The largest top-k the cards sample from (Strata's limit, kept: the cards exchange top-k candidates)."""
@@ -102,10 +113,6 @@ class Settings:
             raise ProtocolError(f"penalty_repeat must be > 0, not {self.penalty_repeat}")
         if not 0 <= self.seed < 2**64:
             raise ProtocolError(f"seed must fit in 64 bits, not {self.seed}")
-
-    @property
-    def greedy(self) -> bool:
-        return self.temperature == 0 or self.top_k == 1
 
     @property
     def penalised(self) -> bool:
@@ -200,10 +207,52 @@ class Gen:
 
 
 @dataclass(frozen=True, slots=True)
+class ImageLayout:
+    """An image's RGB patch side in pixels, optional row terminators and support for two-frame patches.
+    `merge` patches per side give one projected row. The engine reports the encoder's dimensions in INFO.
+    """
+
+    side: int = 16
+    row_ends: bool = False
+    video: bool = True
+    merge: int = 2
+
+    def __post_init__(self) -> None:
+        if self.side < 1 or self.merge < 1:
+            raise ValueError("image patch and merge sizes must be positive")
+
+    def from_info(self, info: dict[str, str]) -> ImageLayout:
+        """Apply the engine's patch and merge sizes. Missing fields retain the model defaults."""
+        return replace(
+            self,
+            side=int(info.get("image_patch_side", self.side)),
+            merge=int(info.get("image_merge", self.merge)),
+        )
+
+    @property
+    def factor(self) -> int:
+        """Pixels along one side of a merged window."""
+        return self.side * self.merge
+
+    @property
+    def patch_bytes(self) -> int:
+        """Bytes in one frame of a channel-first RGB patch."""
+        return 3 * self.side**2
+
+    def span(self, grid_h: int, grid_w: int) -> int:
+        """Length of the prompt block, including row terminators, for a grid of whole windows."""
+        return (grid_h // self.merge) * (grid_w // self.merge + self.row_ends)
+
+
+IMAGE_LAYOUT = ImageLayout()
+ROW_IMAGE_LAYOUT = ImageLayout(14, row_ends=True, video=False)
+
+
+@dataclass(frozen=True, slots=True)
 class Img:
     """An image, or a pair of a video's frames, of request rid's prompt (docs/spec/MODEL_VISION.md): its block of
-    grid_h * grid_w / 4 tokens starts at prompt index `first`; the file at `path` holds grid_h x grid_w patches of
-    `frames` x 768 bytes in the encoder's order. `frames` is 1 for a still image, 2 for a frame pair."""
+    tokens starts at prompt index `first`; the file at `path` holds grid_h x grid_w patches of
+    `frames` x ImageLayout.patch_bytes in the encoder's order. `frames` is 1 for a still image, 2 for a frame pair."""
 
     rid: int
     first: int
@@ -252,12 +301,37 @@ class Wake:
 
 
 @dataclass(frozen=True, slots=True)
+class Reshard:
+    """An ordered target of distinct PCI addresses with optional byte limits (0 uses the startup cap)."""
+
+    devices: tuple[str, ...]
+    limits: tuple[int, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not 1 <= len(self.devices) <= 8 or any(
+            not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]", d) for d in self.devices
+        ):
+            raise ProtocolError("expected 1..8 PCI addresses in dddd:bb:dd.f format")
+        if len(set(self.devices)) != len(self.devices):
+            raise ProtocolError("duplicate PCI address")
+        if self.limits and (
+            len(self.limits) != len(self.devices) or any(type(n) is not int or not 0 <= n < 2**64 for n in self.limits)
+        ):
+            raise ProtocolError("invalid per-device byte limit")
+
+    def encode(self) -> str:
+        if not self.limits:
+            return "RESHARD " + " ".join(self.devices)
+        return "RESHARD " + " ".join(f"{d}={n}" for d, n in zip(self.devices, self.limits, strict=True))
+
+
+@dataclass(frozen=True, slots=True)
 class Quit:
     def encode(self) -> str:
         return "QUIT"
 
 
-type Command = Img | Gen | Stop | Stats | Sleep | Wake | Quit
+type Command = Img | Gen | Stop | Stats | Sleep | Wake | Reshard | Quit
 
 
 def parse_command(line: str) -> Command:
@@ -288,6 +362,11 @@ def parse_command(line: str) -> Command:
             return Sleep(_int(drain_ms, "drain_ms"), exit_after=True)
         case ["WAKE"]:
             return Wake()
+        case ["RESHARD", *args]:
+            if any("=" in a for a in args):
+                pairs = [a.partition("=") for a in args]
+                return Reshard(tuple(p[0] for p in pairs), tuple(_int(p[2], "limit") for p in pairs))
+            return Reshard(tuple(args))
         case ["QUIT"]:
             return Quit()
         case _:
@@ -295,6 +374,17 @@ def parse_command(line: str) -> Command:
 
 
 # Engine to front end.
+
+
+@dataclass(frozen=True, slots=True)
+class Placement:
+    """A control reply, never a terminal error for the engine or any of its requests."""
+
+    phase: str
+    data: dict[str, object]
+
+    def encode(self) -> str:
+        return f"PLACEMENT {self.phase} " + json.dumps(self.data, separators=(",", ":"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -437,7 +527,7 @@ class Error:
         return f"ERR {'-' if self.rid is None else self.rid} {_one_line(self.message)}"
 
 
-type Event = Info | Ready | Asleep | Resume | Progress | Tokens | Done | StatsReport | Error
+type Event = Info | Ready | Asleep | Resume | Progress | Tokens | Done | StatsReport | Error | Placement
 
 
 def parse_event(line: str) -> Event:
@@ -445,6 +535,10 @@ def parse_event(line: str) -> Event:
     if not parts:
         raise ProtocolError("empty line")
     match parts:
+        case ["T", rid, ids]:
+            return Tokens(_int(rid, "rid"), _ids(ids))
+        case ["PP", rid, reached, prompt, ms]:
+            return Progress(_int(rid, "rid"), _int(reached, "reached"), _int(prompt, "prompt"), _float(ms, "ms"))
         case ["INFO", *pairs]:
             return Info(_pairs(pairs, "INFO"))
         case ["STATS", *pairs]:
@@ -455,10 +549,6 @@ def parse_event(line: str) -> Event:
             return Asleep(_float(ms, "ms"))
         case ["RESUME", rid, reused]:
             return Resume(_int(rid, "rid"), _int(reused, "reused"))
-        case ["PP", rid, reached, prompt, ms]:
-            return Progress(_int(rid, "rid"), _int(reached, "reached"), _int(prompt, "prompt"), _float(ms, "ms"))
-        case ["T", rid, ids]:
-            return Tokens(_int(rid, "rid"), _ids(ids))
         case ["DONE", rid, generated, prompt, prompt_ms, decode_ms, finish, *rest]:
             try:
                 why = Finish(finish)
@@ -481,6 +571,14 @@ def parse_event(line: str) -> Event:
             )
         case ["ERR", rid, *words]:
             return Error(None if rid == "-" else _int(rid, "rid"), " ".join(words))
+        case ["PLACEMENT", phase, *_] if phase in ("draining", "committed", "failed"):
+            try:
+                payload = json.loads(line.split(None, 2)[2])
+                if isinstance(payload, dict):
+                    return Placement(phase, cast(dict[str, object], payload))
+            except ValueError, IndexError:
+                pass
+            raise ProtocolError("invalid placement reply")
         case _:
             raise ProtocolError(f"unknown event: {line[:60]!r}")
 
@@ -509,6 +607,14 @@ def _pairs(pairs: list[str], line: str) -> dict[str, str]:
             raise ProtocolError(f"{line} pair without '=': {pair!r}")
         out[key] = value
     return out
+
+
+def positive_gib(text: str) -> float:
+    """Parse a GiB limit for an engine or server flag. Raise ValueError unless the bytes fit a positive uint64."""
+    amount = float(text)
+    if not 1 <= amount * (1 << 30) < 1 << 64:
+        raise ValueError(f"{text}: expected a positive GiB limit that fits in uint64 bytes")
+    return amount
 
 
 def tokens(text: str) -> int:

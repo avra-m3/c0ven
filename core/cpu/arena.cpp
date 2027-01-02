@@ -82,11 +82,27 @@ Arena::Arena(uint64_t piece_bytes, Policy policy, uint64_t explicit_bytes, HostP
 
 Arena::~Arena() {
   for (const Piece &p : pieces_)
-    if (!pool_ || !pool_->contains(p.at)) munmap(p.at, bytes_);
+    if (p.owned && (!pool_ || !pool_->contains(p.at))) munmap(p.at, bytes_);
+}
+
+std::function<void()> Arena::borrow(Arena &from, uint32_t index) {
+  const auto &p = from.pieces_.at(index);
+  if (&from == this || bytes_ != from.bytes_ || !p.owned || !pool_ || !from.pool_)
+    throw std::invalid_argument("invalid arena loan");
+  const auto next = pieces_.size();
+  if (from.pool_->contains(p.at)) {
+    auto commit = pool_->borrow_piece(*from.pool_, p.at);
+    pieces_.push_back({p.at, 0, false});
+    return commit;
+  }
+  pieces_.push_back({p.at, 0, p.thp, false});
+  return [this, &from, index, next] {
+    from.pieces_[index].owned = false;
+    pieces_[next].owned = true;
+  };
 }
 
 Arena::Piece Arena::new_piece() {
-  if (pieces_.empty() && policy_ == Policy::thp) thp_left_ = thp_budget();
   if (explicit_left_ && (explicit_left_ < bytes_ || bytes_ % huge)) {
     std::fprintf(stderr, "engine: arena: HugeTLB budget or page size cannot fit a whole piece\n");
     explicit_left_ = 0;
@@ -106,6 +122,7 @@ Arena::Piece Arena::new_piece() {
     explicit_left_ = 0;
   }
 
+  if (!thp_left_ && policy_ == Policy::thp) thp_left_ = thp_budget();
   auto *at = aligned_piece(bytes_);
   // Swapping a page out drops its bindings. Lock on first touch by the loader.
   if (mlock2(at, bytes_, MLOCK_ONFAULT) != 0) {
@@ -123,13 +140,13 @@ Arena::Piece Arena::new_piece() {
                    std::strerror(e));
     }
   }
-  const bool thp = bytes_ >= huge && (policy_ == Policy::request_thp || thp_left_ >= bytes_);
+  const bool thp = bytes_ >= huge && (policy_ == Policy::request_thp || thp_left_.value_or(0) >= bytes_);
   if (!thp && policy_ != Policy::ordinary) {
     std::fprintf(stderr, "engine: arena: ordinary pages: %s\n",
                  bytes_ < huge ? "piece smaller than 2 MiB" : "THP budget exhausted after 5 GiB reserve");
     policy_ = Policy::ordinary;
   }
-  if (thp && policy_ == Policy::thp) thp_left_ -= bytes_;
+  if (thp && policy_ == Policy::thp) *thp_left_ -= bytes_;
   if (madvise(at, bytes_, thp ? MADV_HUGEPAGE : MADV_NOHUGEPAGE))
     std::fprintf(stderr, "engine: arena: %s: %s\n", thp ? "MADV_HUGEPAGE" : "MADV_NOHUGEPAGE", std::strerror(errno));
   return {at, 0, thp};
@@ -146,7 +163,7 @@ uint64_t Arena::piece_budget(uint64_t piece_bytes, uint64_t need, uint64_t count
 
 uint8_t *Arena::allocate(uint64_t need) {
   if (!need || need > bytes_) throw std::invalid_argument("anon_arena: invalid allocation size");
-  if (pieces_.empty() || bytes_ - pieces_.back().used < need) {
+  if (remaining() < need) {
     // Grow the vector before acquiring a mapping.
     if (pieces_.size() == pieces_.capacity()) pieces_.reserve(2 * pieces_.size() + 1);
     pieces_.push_back(new_piece());

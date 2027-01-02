@@ -14,7 +14,7 @@ from starlette.testclient import TestClient
 from tokenizers import Tokenizer
 
 import protocol
-from engine.api.interface import IMAGE_PATCH_BYTES, Image, prefix_key
+from engine.api.interface import Image, prefix_key
 from engine.process import read_image
 from frontend import images
 from frontend.app import create_app
@@ -58,7 +58,7 @@ def test_patches_are_in_the_encoders_order():
     rgb = np.random.default_rng(1).integers(0, 256, (64, 96, 3), dtype=np.uint8)
     data = images.patches(rgb)
     gh, gw = 4, 6
-    assert len(data) == gh * gw * IMAGE_PATCH_BYTES
+    assert len(data) == gh * gw * protocol.IMAGE_LAYOUT.patch_bytes
     n = 0
     for big_r in range(gh // 2):
         for big_c in range(gw // 2):
@@ -68,6 +68,56 @@ def test_patches_are_in_the_encoders_order():
                 want = rgb[16 * r : 16 * r + 16, 16 * c : 16 * c + 16, :].transpose(2, 0, 1)
                 assert (patch == want).all(), (r, c)
                 n += 1
+
+
+def test_area_resizing():
+    rgb = np.zeros((28, 3, 3), dtype=np.uint8)
+    rgb[:, 1] = 210
+    out = io.BytesIO()
+    PILImage.fromarray(rgb).save(out, "PNG")
+    gh, gw, data = images.prepare(out.getvalue(), 1, protocol.ROW_IMAGE_LAYOUT)
+    assert (gh, gw) == (2, 2)
+    row = np.frombuffer(data, dtype=np.uint8).reshape(4, 3, 14, 14)[0, 0, 0]
+    assert row.tolist() == [0] * 9 + [140] + [210] * 4
+
+
+@pytest.mark.parametrize(("height", "width"), [(3, 1), (15, 75), (155, 37), (93, 107), (1, 12289)])
+def test_area_projection_matches_pixel_coverage(height: int, width: int):
+    def weights(old: int, size: int) -> np.ndarray:
+        left = np.arange(size)[:, None] * old
+        edges = np.arange(old) * size
+        return np.maximum(0, np.minimum(left + old, edges + size) - np.maximum(left, edges)) / old
+
+    rgb = np.random.default_rng(433).integers(0, 256, (height, width, 3), dtype=np.uint8)
+    out = io.BytesIO()
+    PILImage.fromarray(rgb).save(out, "PNG")
+    layout = protocol.ROW_IMAGE_LAYOUT
+    gh, gw, data = images.prepare(out.getvalue(), 4, layout)
+    vertical, horizontal = weights(height, gh * layout.side), weights(width, gw * layout.side)
+    expected = np.stack([vertical @ channel @ horizontal.T for channel in rgb.transpose(2, 0, 1)], axis=-1)
+    assert data == images.patches(np.rint(expected).astype(np.uint8), layout.side)
+
+
+def test_row_image(tmp_path: Path):
+    layout = protocol.ROW_IMAGE_LAYOUT
+    gh, gw, pixels = images.prepare(png(80, 41), 64, layout)
+    assert (gh, gw, len(pixels)) == (4, 6, 24 * 588)
+    path = tmp_path / "image"
+    path.write_bytes(pixels)
+    msg = protocol.Img(0, 1, gh, gw, str(path))
+    im = read_image(msg, layout)
+    assert (im.tokens, im.span) == (6, 8)
+    key = prefix_key((1, 10, 10, 10, 12, 10, 10, 10, 13, 2), (im,))
+    assert key == (1, *([-1 - im.digest()] * 8), 2)
+    with pytest.raises(ValueError, match="bytes"):
+        read_image(msg)
+    with pytest.raises(ValueError, match="video"):
+        Image(0, gh, gw, pixels * 2, 2, layout).check()
+    gh, gw, _ = images.prepare(png(3000, 200), 12, layout)
+    assert gh * gw <= 4 * 12
+    out = io.BytesIO()
+    PILImage.new("RGBA", (28, 28)).save(out, "PNG")
+    assert images.prepare(out.getvalue(), 1, layout)[2] == bytes([255]) * 4 * 588
 
 
 def test_prepare_sizes_an_image_to_the_engines_limit():
@@ -261,3 +311,31 @@ def test_the_scheduler_refuses_images_out_of_place():
     run.add(1, prompt, 3, (Image(18, 4, 4, b"\x00" * 16 * 768),))
     (err,) = [e for e in run.events if isinstance(e, protocol.Error)]
     assert "past the prompt" in err.message
+
+
+def test_projector_geometry_reaches_render_and_prefix_keys(model: Model, tokenizer: Tokenizer, tmp_path: Path):
+    class CustomEncoder(FakeEngine):
+        @property
+        def info(self) -> dict[str, str]:
+            return {"image_patch_side": "14", "image_merge": "3"}
+
+    engine = CustomEncoder(tokenizer, image_tokens_max=25)
+    url = "data:image/png;base64," + base64.b64encode(png(420, 420)).decode()
+    content = [{"type": "image_url", "image_url": {"url": url}}]
+    with TestClient(create_app(model, engine)) as client:
+        r = client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": content}]})
+    assert r.status_code == 200, r.text
+    ((im,),) = engine.images
+    assert (im.grid_h, im.grid_w, im.tokens) == (15, 15, 25)
+    assert len(im.pixels) == 15 * 15 * 588
+    layout = protocol.ImageLayout(side=14, merge=3)
+    file = tmp_path / "pixels"
+    file.write_bytes(im.pixels)
+    got = read_image(protocol.Img(0, im.first, 15, 15, str(file)), layout)
+    prompt = tuple(engine.prompts[0])
+    assert prompt[im.first : im.first + 25] == (tokenizer.token_to_id("<|image_pad|>"),) * 25
+    key = prefix_key(prompt, (got,))
+    assert key[im.first : im.first + 25] == (-1 - got.digest(),) * 25
+    assert key[im.first + 25 :] == prompt[im.first + 25 :]
+    with pytest.raises(ValueError, match="whole"):
+        Image(0, 4, 4, b"", layout=layout).check()

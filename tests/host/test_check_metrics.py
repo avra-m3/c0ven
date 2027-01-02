@@ -7,7 +7,12 @@ import pytest
 
 from tools.check import Run
 from tools.check_evidence import Record, read_evidence
-from tools.check_metrics import Delta, Group, Range, summarize
+from tools.check_metrics import Delta, Group, Range, measurements, summarize
+
+
+def test_measurements():
+    assert measurements([1, True, "5", 3.5, None, float("inf"), float("nan")]) == Range(2, 2.25, 1, 3.5)
+    assert measurements([False, None]) == Range(0, None, None, None)
 
 
 def _write(path: Path, arm: str, requests: list[Record], *, failed: bool = False, verified: int | None = None):

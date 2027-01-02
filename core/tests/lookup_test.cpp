@@ -20,6 +20,13 @@ using engine::WindowTimes;
 
 namespace {
 
+double place_drafts(const DraftOdds &o, uint32_t k) {
+  const auto chances = o.drafts_made(k);
+  double total = 0;
+  for (uint32_t j = 1; j <= k; ++j) total += j * chances[j];
+  return total;
+}
+
 bool never(int32_t) { return false; }
 bool is_99(int32_t t) { return t == 99; }
 
@@ -69,8 +76,8 @@ int main() {
     EXPECT(lk.drafts(t, 7, 7, never).empty(), "no match for another next");
     // Indexed ahead a piece at a time, as a prompt is read: the same drafts.
     Lookup ahead;
-    ahead.index(std::vector<int32_t>(t.begin(), t.begin() + 25));
-    ahead.index(t);
+    ahead.append(std::span(t).first(25));
+    ahead.append(std::span(t).subspan(25));
     EXPECT(ahead.drafts(t, 119, 7, never) == run(120, 7), "indexed ahead");
   }
 
@@ -88,6 +95,11 @@ int main() {
     Lookup lk;
     EXPECT(lk.drafts(conflict, 92, 7, never, true).empty(), "third match differs at the last token");
     EXPECT(lk.drafts(conflict, 92, 7, never) == run(93, 7), "ordinary lookup still breaks ties by recency");
+    const auto five = cat(other, cat(cat(twice, twice), prefix));
+    Lookup many;
+    for (auto &token : five) many.append({&token, 1});
+    EXPECT(many.drafts(five, 92, 7, never, true) == run(93, 7), "ignore the fifth-newest end");
+    EXPECT(many.drafts(conflict, 92, 7, never, true).empty(), "a shorter history rebuilds the index");
   }
 
   // A match shorter than kLookupMin proposes nothing; one of kLookupMin does.
@@ -237,6 +249,39 @@ int main() {
     EXPECT(std::fabs(u.ms(8) - (32 + 0.025 * u.misses_row() * 8)) < 1e-3, "with misses: %g", u.ms(8));
   }
 
+  // A solo width loses its old price only after repeated fast rounds with comparable work.
+  {
+    RoundTimes solo, shared;
+    for (int i = 0; i < 16; ++i) {
+      solo.add_solo(8, 64, 128);
+      shared.add(8, 64, 128);
+    }
+    auto light = solo;
+    auto slow = shared;
+    for (int i = 0; i < 8; ++i) {
+      light.add_solo(8, 24, 32);
+      slow.add(8, 24, 32);
+    }
+    EXPECT(std::fabs(light.observed_ms(8) - slow.observed_ms(8)) < 1e-9,
+           "cheap rounds with fewer misses discarded the old price");
+
+    solo.add_solo(8, 28, 128);
+    EXPECT(solo.observed_ms(8) > 28, "one fast round discarded the old price");
+    solo.add_solo(8, 64, 128);
+    solo.add_solo(8, 28, 128);
+    EXPECT(solo.observed_ms(8) > 28, "fast rounds separated by a slow round confirmed a drop");
+    solo.add_solo(4, 16, 64);
+    solo.add_solo(4, 16, 64);
+    solo.add_solo(8, 24, 128);
+    EXPECT(solo.timed(8) && std::fabs(solo.observed_ms(8) - 24) < 1e-9 && std::fabs(solo.ms(8) - 24) < 1e-9,
+           "repeatable drop did not reset the solo price: %g", solo.observed_ms(8));
+    EXPECT(solo.timed(4) && std::fabs(solo.observed_ms(4) - 16) < 1e-9, "reset changed another width's price");
+
+    shared.add(8, 28, 128);
+    shared.add(8, 24, 128);
+    EXPECT(shared.observed_ms(8) > 28, "two fast rounds discarded the shared price");
+  }
+
   // The cost a miss from few rounds with nearly the same misses. The first 30 rounds and steps of several slots of
   // three requests on prose on two cards, as traced: the 8th and 10th rounds of 7 rows had 503 and 505 CPU experts
   // and took 38.5 and 45.5 ms, which fitted 3.50 ms a miss and priced 3 rows at 893 ms and 8 at 2,381; the 22nd, of
@@ -302,12 +347,11 @@ int main() {
   {
     DraftOdds o;
     for (int i = 0; i < 200; i++) o.layer_round(1, 4);  // 0.5 a draft
-    EXPECT(o.layer_expected(0) == 0, "k 0");
-    EXPECT(std::fabs(o.layer_expected(1) - 0.5) < 1e-6 && std::fabs(o.layer_expected(3) - 0.875) < 1e-6, "k 1, 3: %g %g",
-           o.layer_expected(1), o.layer_expected(3));
+    EXPECT(std::fabs(o.layer_accepted / o.layer_offered - 0.5) < 1e-6, "one accepted out of two checked");
+    EXPECT(o.place_expected(0) == 0, "no drafts requested");
     DraftOdds none;
     for (int i = 0; i < 200; i++) none.layer_round(0, 3);
-    EXPECT(none.layer_expected(3) < 1e-6, "never accepted: %g", none.layer_expected(3));
+    EXPECT(none.place_expected(3) < 1e-6, "never accepted: %g", none.place_expected(3));
     // Each place's own: the first always accepted, the second never; places no round reaches start from the place
     // before.
     EXPECT(std::fabs(o.place_expected(3) - 1) < 1e-6, "places: %g", o.place_expected(3));
@@ -318,25 +362,25 @@ int main() {
     // accepts it; the acceptance a draft does not see the drafts not made.
     DraftOdds short_made;
     for (int i = 0; i < 200; i++) short_made.layer_round(1, 1, 3);
-    EXPECT(std::fabs(short_made.place_expected(3) - 1) < 1e-6 && std::fabs(short_made.place_drafts(3) - 1) < 1e-6 &&
-               std::fabs(short_made.layer_expected(3) - 3) < 1e-6,
-           "asked, not made: %g %g %g", short_made.place_expected(3), short_made.place_drafts(3),
-           short_made.layer_expected(3));
+    EXPECT(std::fabs(short_made.place_expected(3) - 1) < 1e-6 && std::fabs(place_drafts(short_made, 3) - 1) < 1e-6 &&
+               std::fabs(short_made.layer_accepted / short_made.layer_offered - 1) < 1e-6,
+           "asked, not made: %g %g %g", short_made.place_expected(3), place_drafts(short_made, 3),
+           short_made.layer_accepted / short_made.layer_offered);
     // Asked for 2, every draft made and accepted in half the rounds and only the first in the others: 1.5 drafts
     // made and accepted.
     DraftOdds half_made;
     for (int i = 0; i < 200; i++) half_made.layer_round(1 + i % 2, 1 + i % 2, 2);
-    EXPECT(std::fabs(half_made.place_expected(2) - 1.5) < 0.05 && std::fabs(half_made.place_drafts(2) - 1.5) < 0.05,
-           "half made: %g %g", half_made.place_expected(2), half_made.place_drafts(2));
+    EXPECT(std::fabs(half_made.place_expected(2) - 1.5) < 0.05 && std::fabs(place_drafts(half_made, 2) - 1.5) < 0.05,
+           "half made: %g %g", half_made.place_expected(2), place_drafts(half_made, 2));
     // Asked for 2 and made none: nothing made or accepted, the acceptance a draft as it was, the first place tried.
     DraftOdds none_made;
     for (int i = 0; i < 200; i++) none_made.layer_round(0, 0, 2);
-    EXPECT(none_made.place_expected(2) < 1e-6 && none_made.place_drafts(2) < 1e-6 &&
-               std::fabs(none_made.layer_expected(1) - 2.0 / 3) < 1e-6 && none_made.first_checks == 200,
-           "none made: %g %g %g %u", none_made.place_expected(2), none_made.place_drafts(2),
-           none_made.layer_expected(1), none_made.first_checks);
+    EXPECT(none_made.place_expected(2) < 1e-6 && place_drafts(none_made, 2) < 1e-6 &&
+               std::fabs(none_made.layer_accepted / none_made.layer_offered - 2.0 / 3) < 1e-6 && none_made.first_checks == 200,
+           "none made: %g %g %g %u", none_made.place_expected(2), place_drafts(none_made, 2),
+           none_made.layer_accepted / none_made.layer_offered, none_made.first_checks);
     // No round says what it asked for: every draft asked for is made.
-    EXPECT(std::fabs(sure.place_drafts(5) - 5) < 1e-6, "made, not asked: %g", sure.place_drafts(5));
+    EXPECT(std::fabs(place_drafts(sure, 5) - 5) < 1e-6, "made, not asked: %g", place_drafts(sure, 5));
     // A place few rounds reach keeps what they gave: the second place rejected in 50 rounds, then 200 of one draft.
     DraftOdds kept;
     for (int i = 0; i < 50; i++) kept.layer_round(1, 2);
@@ -423,6 +467,39 @@ int main() {
       s.add(7, 0);
     }
     EXPECT(s.choose(weak, empty_width, 4) == 7, "cut with no timed width");
+    // The one-draft width is unsafe on weak, but can show that verification has little room to get faster.
+    auto gated = s;
+    for (double first : {20.0, 19.5, 10.0}) {
+      RoundTimes price;
+      for (int i = 0; i < 2; ++i) price.add(8, 20, 0), price.add(2, first, 0);
+      EXPECT(gated.choose(weak, price, 10) == (first == 10 ? 4u : 7u),
+             "probe gate with a timed unsafe prefix: %g", first);
+    }
+    auto plain = one_width;
+    for (int i = 0; i < 2; ++i) plain.add(1, 30, 0);
+    EXPECT(engine::SingleDrafts{s}.choose(weak, plain, 4) == 4, "plain timing blocked a prefix probe");
+    auto stale = s;
+    auto old = one_width;
+    for (int i = 0; i < 2; ++i) old.add(2, 40, 0);
+    for (uint32_t i = engine::kFirstChecks; i < engine::kSharedCheck; ++i) stale.add(7, 0);
+    EXPECT(stale.choose(weak, old, 4) == 4, "stale narrower price permanently blocked remeasurement");
+    stale.add(7, 7);
+    EXPECT(stale.choose(weak, old, 4) == 7, "ignored a full match when retrying a flat width");
+    // The four-draft check used to cost as much as seven. Only a fresh check can reveal a drop.
+    auto changed = s;
+    auto prices = flat;
+    uint32_t trials = 0;
+    for (int i = 0; i < 32; ++i) {
+      const uint32_t k = changed.choose(weak, prices, 4);
+      EXPECT(k == 7 || k == 4, "retried an unsafe prefix");
+      if (k == 4) {
+        EXPECT(i >= 4, "retried a priced width without eight misses");
+        ++trials;
+      }
+      prices.add_solo(k + 1, k == 4 ? 8 : 20, 0);
+      changed.add(k, 0);
+    }
+    EXPECT(trials > 2, "did not adopt a cheaper prefix after remeasurement");
     auto cold = s;
     EXPECT(cold.choose(strong, one_width, 4) == 7, "cold start cut a confident block");
     EXPECT(cold.choose(weak, one_width, 4) == 4, "cold start did not probe a safe shorter width");
@@ -448,6 +525,244 @@ int main() {
     EXPECT(engine::SingleDrafts{}.choose(weak, w, 4) == 7, "learned from another request");
   }
   {
+    // Four drafts keep the first likely picks. The discarded tail never matches.
+    const double proposal[] = {1, .2, .6, .6, 0, 0, 0};
+    constexpr double block_ms = 2;
+    RoundTimes target;
+    engine::SingleDrafts s;
+    auto prefix_checks = [&](double wide_ms, double prefix_ms) {
+      uint32_t cuts = 0;
+      for (int i = 0; i < 128; ++i) {
+        const uint32_t k = s.choose(proposal, target, block_ms);
+        EXPECT(k == 4 || k == 7, "unexpected verification depth %u", k);
+        cuts += k == 4;
+        const bool cheaper = target.add_solo(k + 1, k > 4 ? wide_ms : prefix_ms, 0);
+        s.add(k, 1, 2, -1, block_ms, cheaper);
+      }
+      return cuts;
+    };
+    EXPECT(prefix_checks(3, 3) < 32, "cut a cheap wide check");
+    EXPECT(prefix_checks(8, 3) > 96, "did not cut after wide checks became expensive");
+    EXPECT(prefix_checks(8, 10) < 32, "kept cutting after prefix checks became expensive");
+  }
+  for (bool wider : {false, true}) {
+    // A wider proposal last seen on different text must not hide a rise at the current width.
+    const double proposal[] = {.95, .02};
+    RoundTimes target;
+    engine::SingleDrafts s;
+    for (int i = 0; i < 64; ++i) {
+      for (uint32_t rows = 2; rows <= (wider ? 4u : 3u); ++rows) target.add_solo(rows, 10, 0);
+      s.add(2, 1);
+    }
+    auto cuts = [&](double price) {
+      uint32_t shorter = 0;
+      for (int i = 0; i < 64; ++i) {
+        const uint32_t k = s.choose(proposal, target, 2);
+        shorter += k == 1;
+        const bool cheaper = target.add_solo(k + 1, k == 2 ? price : 10, 0);
+        s.add(k, 1, 2, k == 1 ? 0 : -1, 2, cheaper);
+      }
+      return shorter;
+    };
+    for (double spike : {18., 200.}) {
+      target.add_solo(3, spike, 0);
+      EXPECT(cuts(10) <= 2, "a single delay bought repeated cuts");
+    }
+    EXPECT(cuts(30) > 40, "an old wider price hid the cost of the current check");
+    EXPECT(cuts(10) < 24, "kept cutting after the current price recovered");
+  }
+  {
+    RoundTimes target;
+    for (int i = 0; i < 64; ++i) {
+      const uint32_t misses = (i % 2) * 4;
+      target.add_solo(3, 10 + misses, misses);
+      target.add_solo(4, 10, 0);
+    }
+    EXPECT(target.miss_ms() > .99 && std::abs(target.cut_ms(3) - target.ms(3)) < 1e-5,
+           "charged the current width twice for its misses: miss %g, cut %g vs fit %g",
+           target.miss_ms(), target.cut_ms(3), target.ms(3));
+  }
+  {
+    // A fitted cost per miss can make a narrower window look cheaper even when its own runs cost more.
+    RoundTimes slow, fast;
+    engine::SingleDrafts s;
+    for (uint32_t i = 0; i < engine::kFirstChecks; ++i) {
+      const uint32_t misses = 1 + i % 3;
+      slow.add(2, 19 + misses, misses);
+      fast.add(2, 1 + misses, misses);
+      slow.add(3, 3 + misses, misses);
+      fast.add(3, 3 + misses, misses);
+      s.add(2, 0);
+    }
+    const double weak[] = {.1, .1};
+    EXPECT(s.choose(weak, fast, 2) == 1, "missed a cheap prefix with expert misses");
+    EXPECT(s.choose(weak, slow, 2) == 2, "a cheaper wider window hid the measured cost of a cut");
+  }
+  {
+    // Declining a nonempty proposal needs a measured plain step. Its bonus still tests the first pick.
+    RoundTimes w;
+    w.add(1, 6, 0);
+    for (int i = 0; i < 2; ++i) w.add(2, 10, 0);
+    engine::SingleDrafts s;
+    for (int i = 0; i < 4; ++i) s.add(1, 0), s.first(false);
+    const double weak[] = {.05}, strong[] = {.95};
+    EXPECT(s.choose(weak, w, 2) == 1, "inferred a cheap direct step");
+    w.add(1, 6, 0);
+    EXPECT(s.choose(weak, w, 2) == 0 && s.choose(strong, w, 2) == 1, "plain step ignored the proposal");
+    s.add(0, 0, 1, 1);
+    s.first(true);
+    EXPECT(s.agreement() == 3.0 / 8 && s.choose(weak, w, 2) == 1, "ignored a matching omitted pick");
+    for (uint32_t i = 0; i < engine::kSharedCheck; ++i) s.add(0, 0, 1, 0), s.first(false);
+    EXPECT(s.agreement() == 2.0 / 11 && s.choose(weak, w, 2) == 0, "never recovered after a cut");
+    RoundTimes jitter;
+    jitter.add(1, 4, 0);
+    jitter.add(1, 40, 0);
+    for (int i = 0; i < 2; ++i) jitter.add(2, 12, 0);
+    EXPECT(s.choose(weak, jitter, 2) == 1, "direct step ignored its observed time");
+    engine::SingleDrafts greedy;
+    for (int i = 0; i < 36; ++i) greedy.add(1, 0), greedy.first(false);
+    EXPECT(greedy.choose(strong, w, 2) == 1, "overruled the score with too few first misses");
+    greedy.add(1, 0);
+    greedy.first(false);
+    EXPECT(greedy.choose(strong, w, 2) == 0, "trusted a confident but persistently wrong first pick");
+    greedy.add(0, 0, 1, 1);
+    greedy.first(true);
+    for (uint32_t i = 0; i < engine::kSharedCheck; ++i) greedy.add(1, 1), greedy.first(true);
+    EXPECT(greedy.choose(weak, w, 2) == 1, "forgot recent first matches");
+  }
+  for (uint32_t keep : {0u, 1u}) {
+    // Only the final pick misses. No longer prefix is available to probe.
+    const double scores[] = {.95, .04};
+    const uint32_t n = keep + 1;
+    const auto proposal = std::span(scores).last(n);
+    for (double price : {0.0, 20.0, 25.2}) {
+      engine::SingleDrafts s;
+      RoundTimes w;
+      auto observe = [&](uint32_t k, double ms) {
+        const bool cheaper = w.add_solo(k + 1, ms, 0);
+        s.add(k, keep, keep + 1, k == keep ? 0 : -1, 2, cheaper);
+        s.first(keep != 0);
+      };
+      for (uint32_t i = 0; i < engine::kSharedCheck; ++i) {
+        if (price > 0) w.add(keep + 1, price, 0);
+        observe(n, 10);
+      }
+      // Every eighth check is a control, leaving 63 eligible choices in nine groups.
+      for (uint32_t i = 0; i < (engine::kSharedCheck + 1) * engine::kSharedCheck; ++i) {
+        EXPECT(s.choose(proposal, w, 2) == n, "retried depth %u too soon at %u", keep, i);
+        observe(n, 10);
+      }
+      if (price != 20) {
+        // At 25.2 the extra cost fits the trial budget only if the lost match is free.
+        EXPECT(s.choose(proposal, w, 2) == n, "retried depth %u at price %g", keep, price);
+        continue;
+      }
+      auto hit = s;
+      hit.add(n + 1, n);
+      hit.first(true);
+      for (uint32_t i = 0; i < engine::kFirstChecks; ++i) hit.add(n, keep), hit.first(keep != 0);
+      EXPECT(hit.choose(proposal, w, 2) == n, "cut despite a recent match past depth %u", keep);
+      EXPECT(s.choose(proposal, w, 2) == keep, "stale price blocked depth %u", keep);
+      observe(keep, 2);
+      EXPECT(s.choose(proposal, w, 2) == keep, "did not confirm a price drop at depth %u", keep);
+      observe(keep, 2);
+      EXPECT(s.choose(proposal, w, 2) == keep, "ignored a cheaper depth %u", keep);
+    }
+  }
+  {
+    // Only an actual recent hit at the default stop can justify an extra row.
+    engine::SingleDrafts s;
+    RoundTimes w;
+    for (int i = 0; i < 4; ++i) s.add(0, 0);
+    for (int i = 0; i < 2; ++i) w.add(1, 10, 0);
+    w.add(2, 11, 0);
+    auto cold = s;
+    cold.boundary(.4, true);
+    EXPECT(cold.choose({}, w, 2, .4) == 0, "promoted at an unmeasured width");
+    w.add(2, 11, 0);
+    EXPECT(s.choose({}, w, 2, .4) == 0, "promoted without a hit");
+    s.boundary(1, true);
+    EXPECT(s.choose({}, w, 2, .104) == 0, "did not charge the margin on the wider round");
+    EXPECT(s.choose({}, w, 2, .4) == 1 && s.choose({}, w, 2, .4, 8) == 0, "ignored confirmation cost");
+    const double unlikely[] = {.1};
+    for (int i = 0; i < 2; ++i) w.add(3, 12, 0);
+    EXPECT(s.choose(unlikely, w, 2, .4) == 1, "priced an unreachable extra pick independently");
+    RoundTimes spike;
+    for (int i = 0; i < 2; ++i) {
+      spike.add(2, 10, 0);
+      spike.add(3, 20, 0);
+      spike.add(4, 11, 0);
+    }
+    const double likely[] = {.9};
+    EXPECT(s.choose(likely, spike, 4, .4) == 1, "a cheaper wider window hid the actual cost of an extra row");
+    for (uint32_t i = 0; i < engine::kSharedCheck; ++i) s.add(0, 0, 1), s.boundary(.4, false);
+    EXPECT(s.choose({}, w, 2, .4) == 0, "kept a stale hit");
+    for (uint32_t i = 0; i < engine::kSharedCheck; ++i) s.add(0, 0, 1), s.boundary(.01, true);
+    EXPECT(s.choose({}, w, 2, .01) == 1, "a low score hid repeated matching bonuses");
+  }
+  {
+    // A stopped pick can keep either verifier width from seeing a lower price.
+    constexpr double block = 2, chance = .4;
+    constexpr uint32_t refresh = engine::kSharedCheck * engine::kSharedCheck;
+    auto observe = [&](engine::SingleDrafts &s, RoundTimes &w, uint32_t depth, double ms) {
+      const bool cheaper = w.add_solo(depth + 1, ms, 0);
+      s.add(depth, depth, depth + 1, -1, block, cheaper);
+      s.boundary(chance, true);
+      return cheaper;
+    };
+    for (const uint32_t normal : {0u, 1u}) {
+      const uint32_t other = 1 - normal;
+      const double before[] = {normal ? 15.0 : 6.0, 16.0};
+      const double lower = other ? 6.5 : 6.0;
+      engine::SingleDrafts s;
+      RoundTimes w;
+      for (uint32_t i = 0; i < 2 * engine::kSharedCheck; ++i) {
+        w.add(1, before[0], 0);
+        w.add(2, before[1], 0);
+      }
+      for (uint32_t i = 0; i < engine::kFirstChecks; ++i) observe(s, w, other, before[other]);
+      for (uint32_t i = 1; i < refresh; ++i) {
+        EXPECT(s.choose({}, w, block, chance) == normal, "rechecked depth %u too early at %u", other, i);
+        observe(s, w, normal, before[normal]);
+      }
+      EXPECT(s.choose({}, w, block, chance) == other, "did not recheck stale depth %u", other);
+
+      auto steady = s;
+      auto same_price = w;
+      observe(steady, same_price, other, before[other]);
+      EXPECT(steady.choose({}, same_price, block, chance) == normal, "repeated an unchanged price at %u", other);
+
+      EXPECT(observe(s, w, other, lower), "did not flag a sharp price drop at %u", other);
+      EXPECT(w.observed_ms(other + 1) > lower, "replaced the price at %u without confirmation", other);
+      EXPECT(s.choose({}, w, block, chance) == other, "did not confirm a lower price at %u", other);
+      EXPECT(!observe(s, w, other, lower), "asked to confirm the price at %u twice", other);
+      for (uint32_t i = 0; i < engine::kSharedCheck; ++i) {
+        EXPECT(s.choose({}, w, block, chance) == other, "did not switch to the cheaper depth %u", other);
+        observe(s, w, other, lower);
+      }
+    }
+  }
+  {
+    // A mismatch at the second draft gives no label for the stop after it.
+    engine::SingleDrafts s;
+    RoundTimes w;
+    for (int i = 0; i < 2; ++i) {
+      w.add(3, 12, 0);
+      w.add(4, 14, 0);
+    }
+    const double likely[] = {.85, .85};
+    for (uint32_t i = 0; i < engine::kFirstChecks; ++i) s.add(2, 2, 3);
+    s.boundary(.39, true);
+    EXPECT(s.choose(likely, w, 5, .39) == 3, "ignored a matching stop");
+    for (uint32_t i = 1; i < engine::kSharedCheck; ++i) s.add(3, 1, 2);
+    EXPECT(s.choose(likely, w, 5, .39) == 3, "counted an earlier mismatch as a failed stop");
+    s.add(3, 1, 2);
+    EXPECT(s.choose(likely, w, 5, .39) == 2, "an unreachable stop kept its old hit");
+    s.add(2, 2, 3);
+    s.boundary(.39, true);
+    EXPECT(s.choose(likely, w, 5, .39) == 3, "a fresh bonus match did not restore the extra row");
+  }
+  {
     // Only the three matches and the first mismatch are evidence, regardless of the remaining width.
     engine::SingleDrafts s;
     s.add(7, 3);
@@ -462,7 +777,7 @@ int main() {
     for (uint32_t i = 0; i < engine::kSharedCheck; i++) s.add(5, 0);
     EXPECT(s.agreement() == 2.0 / 11, "stale agreement");
 
-    // The third pick is the first omitted at depth two. Time depth one as well to exercise the floor.
+    // The third pick is the first omitted at depth two. A weaker proposal can stop at one.
     const double safe[] = {1, 1, .05, .1, .1, .1, .1};
     const double risky[] = {1, 1, .051, .1, .1, .1, .1};
     const double weak[] = {.1, .1, .1, .1, .1, .1, .1};
@@ -475,9 +790,9 @@ int main() {
     steep.add(8, 70, 0);
     EXPECT(s.choose(weak, steep, 4) == 7, "used a single full timing");
     steep.add(8, 70, 0);
-    EXPECT(s.choose(weak, steep, 4) == 2, "cut to one draft");
+    EXPECT(s.choose(weak, steep, 4) == 1, "missed a cheap single draft");
     EXPECT(s.choose(safe, steep, 4) == 2 && s.choose(risky, steep, 4) == 3, "wrong 5%% boundary");
-    EXPECT(s.choose(std::span(weak).first(2), steep, 4) == 2, "shortened a two-draft proposal");
+    EXPECT(s.choose(std::span(weak).first(2), steep, 4) == 1, "kept a weak second draft");
 
     // No expected lost tokens: the complete-round ratio alone must exceed 1.02.
     const double free_tail[] = {1, 1, 0, 0, 0, 0, 0};
@@ -558,8 +873,8 @@ int main() {
       alt.layer_round(0, 0, 7, 0, true);
       alt.layer_round(1, 1, 7, 7, false);
     }
-    EXPECT(alt.place_drafts(1) > 0.45 && alt.place_drafts(1) < 0.55, "biased 1st-draft availability: %g",
-           alt.place_drafts(1));
+    EXPECT(place_drafts(alt, 1) > 0.45 && place_drafts(alt, 1) < 0.55, "biased 1st-draft availability: %g",
+           place_drafts(alt, 1));
     DraftOdds alt2;
     for (int i = 0; i < 64; i++) {
       alt2.layer_round(0, 1, 7, 1, true);   // probability stop after 1st draft

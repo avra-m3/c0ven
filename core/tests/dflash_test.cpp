@@ -1,6 +1,6 @@
 // The DFlash 2 drafter against a float CPU version of the same model, from its
-// model.safetensors: the main model's features of 2,056 positions (a reference prompt, repeated) as context, then a
-// block of 8 rows, each of which sees the last DF_WINDOW positions. Gate: each row's final hidden state within 2%
+// model.safetensors: the main model's features over a full window (a reference prompt, repeated) as context, then a
+// full draft block. Each row sees its own window. Gate: each row's final hidden state within 2%
 // (relative RMS) of the CPU's; the cards keep activations in bf16. Then two slots' blocks in one pass give each slot
 // exactly the candidates it gets alone.
 #include <unistd.h>
@@ -14,49 +14,24 @@
 #include "ggml.h"
 #include "load/gguf.h"
 #ifdef TEST_QWEN4
-#include "models/qwen4/kernel_sizes.h"
 #include "models/qwen4/model.h"
 namespace tested = engine::qwen4;
 #else
-#include "models/qwen4exp/kernel_sizes.h"
-#include "models/qwen4exp/layout.h"
 #include "models/qwen4exp/model.h"
 namespace tested = engine::qwen4exp;
 #endif
+#include "quant_reference.h"
+#include "prompt_fixture.h"
 #include "test_util.h"
 
 using namespace engine;
 
 namespace {
 
-constexpr uint32_t E = Q_EMBD;
-
-std::vector<int32_t> tokens_of(const std::string &line) {
-  std::vector<int32_t> v;
-  size_t p = line.find("\"tokens\":");
-  if (p == std::string::npos) return v;
-  p = line.find('[', p) + 1;
-  while (line[p] != ']') {
-    size_t q;
-    v.push_back(std::stoi(line.substr(p), &q));
-    p += q;
-    if (line[p] == ',') p++;
-    while (line[p] == ' ') p++;
-  }
-  return v;
-}
-
-float bf16f(uint16_t h) {
-  uint32_t u = (uint32_t)h << 16;
-  float f;
-  std::memcpy(&f, &u, 4);
-  return f;
-}
-
 std::vector<float> tensor(const std::string &dir, const std::string &name, size_t n) {
-  const std::vector<uint16_t> h = tested::read_df_tensor(dir, name, n);
+  const std::vector<uint16_t> h = qwen_family::read_df_tensor(dir, name, n);
   std::vector<float> v(n);
-  for (size_t i = 0; i < n; i++) v[i] = bf16f(h[i]);
+  for (size_t i = 0; i < n; i++) v[i] = test::from_bf16(h[i]);
   return v;
 }
 
@@ -82,32 +57,33 @@ std::vector<float> matvec(const std::vector<float> &W, const float *x, size_t ro
   return y;
 }
 
-void rms_norm(float *x, const float *w, size_t n) {
+void rms_norm(const shared::DflashShape &ds, float *x, const float *w, size_t n) {
   double ss = 0;
   for (size_t i = 0; i < n; i++) ss += (double)x[i] * x[i];
-  const float rs = 1.0f / std::sqrt((float)(ss / n) + DF_EPS);
+  const float rs = 1.0f / std::sqrt((float)(ss / n) + ds.rms_norm_eps);
   for (size_t i = 0; i < n; i++) x[i] = x[i] * rs * w[i];
 }
 
-void rope(float *x, uint32_t pos) {
-  for (uint32_t i = 0; i < DF_D / 2; i++) {
-    const double th = pos * std::pow((double)DF_ROPE_BASE, -2.0 * i / DF_D);
-    const float c = (float)std::cos(th), s = (float)std::sin(th), a = x[i], b = x[i + DF_D / 2];
+void rope(const shared::DflashShape &ds, float *x, uint32_t pos) {
+  for (uint32_t i = 0; i < ds.head_dim / 2; i++) {
+    const double th = pos * std::pow((double)ds.rope_base, -2.0 * i / ds.head_dim);
+    const float c = (float)std::cos(th), s = (float)std::sin(th), a = x[i], b = x[i + ds.head_dim / 2];
     x[i] = a * c - b * s;
-    x[i + DF_D / 2] = a * s + b * c;
+    x[i + ds.head_dim / 2] = a * s + b * c;
   }
 }
 
-// The convolution's set (0 before a sublayer, 1 after it) over a block's rows x[t][E], dyn rows of DF_KP.
-std::vector<float> conv(const std::vector<float> &x, const std::vector<float> &dyn, const std::vector<float> &base,
-                        uint32_t set, uint32_t n) {
+// The convolution's set (0 before a sublayer, 1 after it) over a block's rows x[t][E], dyn rows of ds.kp_dim().
+std::vector<float> conv(const shared::DflashShape &ds, const std::vector<float> &x, const std::vector<float> &dyn,
+                        const std::vector<float> &base, uint32_t set, uint32_t n) {
+  const uint32_t E = ds.embd;
   std::vector<float> y((size_t)n * E);
   for (uint32_t t = 0; t < n; t++)
     for (uint32_t ch = 0; ch < E; ch++) {
-      const float *d = &dyn[(size_t)t * DF_KP + set * (DF_KP / 2)];
-      const uint32_t g = ch / DF_GROUP;
+      const float *d = &dyn[(size_t)t * ds.kp_dim() + set * (ds.kp_dim() / 2)];
+      const uint32_t g = ch / ds.conv_group_size;
       float v = (base[(2 * set) * E + ch] + d[g]) * x[(size_t)t * E + ch];
-      if (t > 0) v += (base[(2 * set + 1) * E + ch] + d[DF_KP / 4 + g]) * x[(size_t)(t - 1) * E + ch];
+      if (t > 0) v += (base[(2 * set + 1) * E + ch] + d[ds.kp_dim() / 4 + g]) * x[(size_t)(t - 1) * E + ch];
       y[(size_t)t * E + ch] = v;
     }
   return y;
@@ -116,55 +92,57 @@ std::vector<float> conv(const std::vector<float> &x, const std::vector<float> &d
 // The CPU's final hidden rows of a block of n rows at positions pos0.., embedded as emb, over the context's features
 // feat (positions 0 .. feat.size() - 1).
 std::vector<float> reference(const std::string &dir, const std::vector<std::vector<float>> &feat,
-                             std::vector<float> h, uint32_t pos0, uint32_t n, bool causal) {
-  const size_t nc = feat.size(), kvd = (size_t)DF_KV * DF_D, qd = (size_t)DF_H * DF_D;
-  auto fc = tensor(dir, "fc.weight", (size_t)E * DF_FEAT);
+                             std::vector<float> h, uint32_t pos0, uint32_t n, bool causal,
+                             const shared::DflashShape &ds) {
+  const uint32_t E = ds.embd;
+  const size_t nc = feat.size(), kvd = (size_t)ds.kv_heads * ds.head_dim, qd = (size_t)ds.heads * ds.head_dim;
+  auto fc = tensor(dir, "fc.weight", (size_t)E * ds.feat_dim());
   auto hnorm = tensor(dir, "hidden_norm.weight", E);
   std::vector<std::vector<float>> ctx(nc);
   each(nc, [&](size_t p) {
-    ctx[p] = matvec(fc, feat[p].data(), E, DF_FEAT);
-    rms_norm(ctx[p].data(), hnorm.data(), E);
+    ctx[p] = matvec(fc, feat[p].data(), E, ds.feat_dim());
+    rms_norm(ds, ctx[p].data(), hnorm.data(), E);
   });
   fc.clear();
-  for (uint32_t l = 0; l < DF_LAYERS; l++) {
+  for (uint32_t l = 0; l < ds.layers; l++) {
     const std::string p = "layers." + std::to_string(l) + ".";
     auto in_norm = tensor(dir, p + "input_layernorm.weight", E), post_norm = tensor(dir, p + "post_attention_layernorm.weight", E);
-    auto qn = tensor(dir, p + "self_attn.q_norm.weight", DF_D), kn = tensor(dir, p + "self_attn.k_norm.weight", DF_D);
+    auto qn = tensor(dir, p + "self_attn.q_norm.weight", ds.head_dim), kn = tensor(dir, p + "self_attn.k_norm.weight", ds.head_dim);
     auto q = tensor(dir, p + "self_attn.q_proj.weight", qd * E), k = tensor(dir, p + "self_attn.k_proj.weight", kvd * E);
     auto v = tensor(dir, p + "self_attn.v_proj.weight", kvd * E), o = tensor(dir, p + "self_attn.o_proj.weight", E * qd);
     auto abase = tensor(dir, p + "attention_conv.base_kernel", 4 * E);
-    auto akp = tensor(dir, p + "attention_conv.kernel_projection.weight", (size_t)DF_KP * E);
+    auto akp = tensor(dir, p + "attention_conv.kernel_projection.weight", (size_t)ds.kp_dim() * E);
     auto mbase = tensor(dir, p + "mlp_conv.base_kernel", 4 * E);
-    auto mkp = tensor(dir, p + "mlp_conv.kernel_projection.weight", (size_t)DF_KP * E);
-    auto gate = tensor(dir, p + "mlp.gate_proj.weight", (size_t)DF_FF * E);
-    auto up = tensor(dir, p + "mlp.up_proj.weight", (size_t)DF_FF * E);
-    auto down = tensor(dir, p + "mlp.down_proj.weight", (size_t)E * DF_FF);
+    auto mkp = tensor(dir, p + "mlp_conv.kernel_projection.weight", (size_t)ds.kp_dim() * E);
+    auto gate = tensor(dir, p + "mlp.gate_proj.weight", (size_t)ds.ff * E);
+    auto up = tensor(dir, p + "mlp.up_proj.weight", (size_t)ds.ff * E);
+    auto down = tensor(dir, p + "mlp.down_proj.weight", (size_t)E * ds.ff);
     // Keys and values: the context's (positions 0 ..), then the block's.
     std::vector<std::vector<float>> K(nc + n), V(nc + n);
     auto keys = [&](size_t j, const float *x, uint32_t pos) {
       auto kk = matvec(k, x, kvd, E);
-      for (uint32_t hh = 0; hh < DF_KV; hh++) {
-        rms_norm(&kk[hh * DF_D], kn.data(), DF_D);
-        rope(&kk[hh * DF_D], pos);
+      for (uint32_t hh = 0; hh < ds.kv_heads; hh++) {
+        rms_norm(ds, &kk[hh * ds.head_dim], kn.data(), ds.head_dim);
+        rope(ds, &kk[hh * ds.head_dim], pos);
       }
       K[j] = kk;
       V[j] = matvec(v, x, kvd, E);
     };
     each(nc, [&](size_t c) { keys(c, ctx[c].data(), (uint32_t)c); });
     // Attention.
-    std::vector<float> x = h, dyn((size_t)n * DF_KP);
+    std::vector<float> x = h, dyn((size_t)n * ds.kp_dim());
     for (uint32_t t = 0; t < n; t++) {
-      rms_norm(&x[(size_t)t * E], in_norm.data(), E);
-      auto d = matvec(akp, &x[(size_t)t * E], DF_KP, E);
-      std::copy(d.begin(), d.end(), dyn.begin() + (size_t)t * DF_KP);
+      rms_norm(ds, &x[(size_t)t * E], in_norm.data(), E);
+      auto d = matvec(akp, &x[(size_t)t * E], ds.kp_dim(), E);
+      std::copy(d.begin(), d.end(), dyn.begin() + (size_t)t * ds.kp_dim());
     }
-    auto xc = conv(x, dyn, abase, 0, n);
+    auto xc = conv(ds, x, dyn, abase, 0, n);
     std::vector<std::vector<float>> Q;
     for (uint32_t t = 0; t < n; t++) {
       auto qq = matvec(q, &xc[(size_t)t * E], qd, E);
-      for (uint32_t hh = 0; hh < DF_H; hh++) {
-        rms_norm(&qq[hh * DF_D], qn.data(), DF_D);
-        rope(&qq[hh * DF_D], pos0 + t);
+      for (uint32_t hh = 0; hh < ds.heads; hh++) {
+        rms_norm(ds, &qq[hh * ds.head_dim], qn.data(), ds.head_dim);
+        rope(ds, &qq[hh * ds.head_dim], pos0 + t);
       }
       Q.push_back(qq);
       keys(nc + t, &xc[(size_t)t * E], pos0 + t);
@@ -172,60 +150,53 @@ std::vector<float> reference(const std::string &dir, const std::vector<std::vect
     std::vector<float> a((size_t)n * E);
     for (uint32_t t = 0; t < n; t++) {
       std::vector<float> att(qd);
-      for (uint32_t hh = 0; hh < DF_H; hh++) {
-        const uint32_t kh = hh / (DF_H / DF_KV);
-        // The row sees positions within DF_WINDOW of its own (the context's index is its position).
-        const size_t lo = pos0 + t + 1 > DF_WINDOW ? pos0 + t + 1 - DF_WINDOW : 0;
+      for (uint32_t hh = 0; hh < ds.heads; hh++) {
+        const uint32_t kh = hh / (ds.heads / ds.kv_heads);
+        // The row sees positions within ds.sliding_window of its own (the context's index is its position).
+        const size_t lo = pos0 + t + 1 > ds.sliding_window ? pos0 + t + 1 - ds.sliding_window : 0;
         const size_t end = causal ? nc + t + 1 : K.size();
         std::vector<double> s(end, -1e300);
         double mx = -1e30, sum = 0;
         for (size_t j = lo; j < end; j++) {
           double dt = 0;
-          for (uint32_t d = 0; d < DF_D; d++) dt += (double)Q[t][hh * DF_D + d] * K[j][kh * DF_D + d];
-          s[j] = dt / std::sqrt((double)DF_D);
+          for (uint32_t d = 0; d < ds.head_dim; d++) dt += (double)Q[t][hh * ds.head_dim + d] * K[j][kh * ds.head_dim + d];
+          s[j] = dt / std::sqrt((double)ds.head_dim);
           mx = std::max(mx, s[j]);
         }
         for (auto &e : s) sum += (e = std::exp(e - mx));
-        for (uint32_t d = 0; d < DF_D; d++) {
+        for (uint32_t d = 0; d < ds.head_dim; d++) {
           double acc = 0;
-          for (size_t j = lo; j < end; j++) acc += s[j] * V[j][kh * DF_D + d];
-          att[hh * DF_D + d] = (float)(acc / sum);
+          for (size_t j = lo; j < end; j++) acc += s[j] * V[j][kh * ds.head_dim + d];
+          att[hh * ds.head_dim + d] = (float)(acc / sum);
         }
       }
       auto y = matvec(o, att.data(), E, qd);
       std::copy(y.begin(), y.end(), a.begin() + (size_t)t * E);
     }
-    auto y = conv(a, dyn, abase, 1, n);
+    auto y = conv(ds, a, dyn, abase, 1, n);
     for (size_t i = 0; i < h.size(); i++) h[i] += y[i];
     // The MLP.
     x = h;
     for (uint32_t t = 0; t < n; t++) {
-      rms_norm(&x[(size_t)t * E], post_norm.data(), E);
-      auto d = matvec(mkp, &x[(size_t)t * E], DF_KP, E);
-      std::copy(d.begin(), d.end(), dyn.begin() + (size_t)t * DF_KP);
+      rms_norm(ds, &x[(size_t)t * E], post_norm.data(), E);
+      auto d = matvec(mkp, &x[(size_t)t * E], ds.kp_dim(), E);
+      std::copy(d.begin(), d.end(), dyn.begin() + (size_t)t * ds.kp_dim());
     }
-    xc = conv(x, dyn, mbase, 0, n);
+    xc = conv(ds, x, dyn, mbase, 0, n);
     std::vector<float> m((size_t)n * E);
     for (uint32_t t = 0; t < n; t++) {
-      auto g = matvec(gate, &xc[(size_t)t * E], DF_FF, E), u = matvec(up, &xc[(size_t)t * E], DF_FF, E);
-      for (uint32_t i = 0; i < DF_FF; i++) g[i] = g[i] / (1.0f + std::exp(-g[i])) * u[i];
-      auto r = matvec(down, g.data(), E, DF_FF);
+      auto g = matvec(gate, &xc[(size_t)t * E], ds.ff, E), u = matvec(up, &xc[(size_t)t * E], ds.ff, E);
+      for (uint32_t i = 0; i < ds.ff; i++) g[i] = g[i] / (1.0f + std::exp(-g[i])) * u[i];
+      auto r = matvec(down, g.data(), E, ds.ff);
       std::copy(r.begin(), r.end(), m.begin() + (size_t)t * E);
     }
-    y = conv(m, dyn, mbase, 1, n);
+    y = conv(ds, m, dyn, mbase, 1, n);
     for (size_t i = 0; i < h.size(); i++) h[i] += y[i];
     // The context's keys stay; the block's are made again from the next layer's input.
   }
   auto norm = tensor(dir, "norm.weight", E);
-  for (uint32_t t = 0; t < n; t++) rms_norm(&h[(size_t)t * E], norm.data(), E);
+  for (uint32_t t = 0; t < n; t++) rms_norm(ds, &h[(size_t)t * E], norm.data(), E);
   return h;
-}
-
-bool same(const std::vector<tested::Candidate> &a, const std::vector<tested::Candidate> &b) {
-  if (a.size() != b.size()) return false;
-  for (size_t i = 0; i < a.size(); i++)
-    if (a[i].token != b[i].token || std::memcmp(&a[i].logit, &b[i].logit, 4) != 0) return false;
-  return true;
 }
 
 }  // namespace
@@ -242,56 +213,53 @@ int main(int argc, char **argv) {
   const char *dd = std::getenv("FLASH_DFLASH_DIR");
 #endif
   const std::string dir = dd ? dd : "/models/dflash";
-  if (!tested::is_dflash_dir(dir)) return test::skip("no DFlash 2 files in " + dir);
+  if (!shared::is_dflash_dir(dir)) return test::skip("no DFlash 2 files in " + dir);
   const auto config = tested::read_df_config(dir);
+  const auto &ds = config.shape;
   const int32_t mask = config.mask_token;
-#ifdef TEST_QWEN4
   const bool causal = config.is_causal;
-#else
-  constexpr bool causal = false;
-#endif
   EXPECT(argc >= 2, "usage: dflash_test <reference dir>");
-  const uint32_t N = DF_WINDOW + 8, B = 8;
+  const uint32_t E = ds.embd, B = STEP_MAX_RUN, N = (ds.sliding_window / B + 1) * B;
   std::vector<int32_t> toks;
   {
     std::ifstream pf(std::string(argv[1]) + "/prompts.jsonl");
     std::string line;
-    while (toks.size() < 64 && std::getline(pf, line)) toks = tokens_of(line);
+    while (toks.size() < 64 && std::getline(pf, line)) toks = test::tokens_of(line);
   }
   EXPECT(toks.size() >= 64, "no reference prompt of 64 tokens");
   for (size_t i = toks.size(); i <= N; i++) toks.push_back(toks[i % 64]);
-  tested::Options opt;
+  Options opt;
   opt.hugetlb_arena = true;
   opt.slots = 2;
-  opt.max_ctx = 4096;
+  opt.max_ctx = std::max(4096u, N + B);
   opt.prompt_chunk = 0;
   opt.draft_dir = dir;
   tested::Model model(path, opt);
   EXPECT(model.drafter() && model.drafter()->proposes_from_history(), "the drafter is not DFlash 2");
 
-  // The prompt in steps of 8 rows, each step's features as the context, for both slots.
+  // The prompt in whole steps, each step's features as the context, for both slots.
   std::vector<std::vector<float>> feat;
   for (uint32_t s = 0; s < 2; s++) {
     model.reset_slot(s);
     model.df_start(s, 0);
-    for (uint32_t i = 0; i < N; i += 8) {
-      std::vector<tested::StepIn> rows;
-      for (uint32_t k = i; k < i + 8; k++)
-        rows.push_back({s, k, toks[k], k ? toks[k - 1] : tested::kNoToken, k > 1 ? toks[k - 2] : tested::kNoToken});
-      model.step(rows.data(), 8);
-      model.df_pass(rows.data(), 8, nullptr, 0);
-      for (uint32_t r = 0; s == 0 && r < 8; r++) {
+    for (uint32_t i = 0; i < N; i += B) {
+      std::vector<StepIn> rows;
+      for (uint32_t k = i; k < i + B; k++)
+        rows.push_back({s, k, toks[k], k ? toks[k - 1] : kNoToken, k > 1 ? toks[k - 2] : kNoToken});
+      model.step(rows.data(), B);
+      model.df_pass(rows.data(), B, nullptr, 0);
+      for (uint32_t r = 0; s == 0 && r < B; r++) {
         auto f = model.df_features(r);
         feat.emplace_back(f.size());
-        for (size_t j = 0; j < f.size(); j++) feat.back()[j] = bf16f(f[j]);
+        for (size_t j = 0; j < f.size(); j++) feat.back()[j] = test::from_bf16(f[j]);
       }
     }
   }
 
-  // One block of 8 on slot 0 against the CPU.
-  tested::DfBlock blk{0, N, toks[N], B};
-  auto alone8 = model.df_pass(nullptr, 0, &blk, 1);
-  EXPECT(alone8.size() == 1 && alone8[0].size() == B - 1, "a block of 8 gives 7 drafts' candidates");
+  // A full block on slot 0 against the CPU.
+  shared::DfBlock blk{0, N, toks[N], B};
+  auto alone = model.df_pass(nullptr, 0, &blk, 1);
+  EXPECT(alone.size() == 1 && alone[0].size() == B - 1, "one head row per mask token");
   auto hid = model.df_hidden();
   std::vector<float> emb((size_t)B * E);
   {
@@ -301,7 +269,7 @@ int main(int argc, char **argv) {
     for (uint32_t t = 0; t < B; t++)
       to_float(te.data + (uint64_t)(t ? mask : toks[N]) * te.row_bytes(), &emb[(size_t)t * E], E);
   }
-  auto ref = reference(dir, feat, emb, N, B, causal);
+  auto ref = reference(dir, feat, emb, N, B, causal, ds);
   int failures = 0;
   // The head reads the block's rows after its first, so they are the ones normed.
   for (uint32_t t = 1; t < B; t++) {
@@ -317,12 +285,12 @@ int main(int argc, char **argv) {
   }
 
   // Two slots' blocks of 4 in one pass, against each alone.
-  tested::DfBlock b0{0, N, toks[N], 4}, b1{1, N, toks[N - 1], 4};
+  shared::DfBlock b0{0, N, toks[N], 4}, b1{1, N, toks[N - 1], 4};
   auto a0 = model.df_pass(nullptr, 0, &b0, 1), a1 = model.df_pass(nullptr, 0, &b1, 1);
-  tested::DfBlock both[2] = {b0, b1};
+  shared::DfBlock both[2] = {b0, b1};
   auto ab = model.df_pass(nullptr, 0, both, 2);
   uint32_t bad = 0;
-  for (uint32_t k = 0; k < 3; k++) bad += !same(ab[0][k], a0[0][k]) + !same(ab[1][k], a1[0][k]);
+  for (uint32_t k = 0; k < 3; k++) bad += !test::same_candidates(ab[0][k], a0[0][k]) + !test::same_candidates(ab[1][k], a1[0][k]);
   std::printf("two slots in one pass: %u of 6 drafts' candidates differ from alone\n", bad);
   failures += bad != 0;
   return failures ? 1 : 0;

@@ -18,22 +18,52 @@ add_library(engine_core STATIC
   load/mxfp8.cpp
   load/runs.cpp
   load/safetensors.cpp
+  load/weight_layout.cpp
   models/open.cpp
-  models/shared/qwen-family/dflash_drafter.cpp
-  models/shared/qwen-family/groups.cpp
-  models/shared/qwen-family/mtp_drafter.cpp
+  models/shared/dflash_drafter.cpp
+  models/shared/dflash_loader.cpp
+  models/shared/dflash_record.cpp
+  models/shared/dflash_runtime.cpp
+  models/shared/expert_movement.cpp
+  models/shared/routing_profile.cpp
+  models/shared/expert_residency.cpp
+  models/shared/mtp_drafter.cpp
+  models/shared/groups.cpp
+  models/shared/reshard.cpp
+  models/shared/drain.cpp
+  models/shared/kv_stream.cpp
+  models/shared/qwen-family/dflash.cpp
+  models/shared/qwen-family/expert_load.cpp
+  models/shared/qwen-family/expert_reshard.cpp
+  models/shared/qwen-family/images.cpp
+  models/shared/qwen-family/kv_share.cpp
+  models/shared/qwen-family/kv_stream.cpp
+  models/shared/qwen-family/migration.cpp
+  models/shared/qwen-family/mtp.cpp
   models/shared/qwen-family/mtp_shape.cpp
+  models/shared/qwen-family/mtp_weights.cpp
   models/shared/qwen-family/ngram.cpp
-  models/shared/qwen-family/swap_reads.cpp
+  models/shared/qwen-family/placement.cpp
+  models/shared/qwen-family/prompt.cpp
+  models/shared/qwen-family/prompt_attention.cpp
+  models/shared/qwen-family/prompt_products.cpp
+  models/shared/qwen-family/record.cpp
+  models/shared/qwen-family/runtime.cpp
+  models/shared/qwen-family/shape.cpp
+  models/shared/qwen-family/state.cpp
+  models/shared/qwen-family/swap.cpp
+  models/shared/qwen-family/vision.cpp
+  models/shared/qwen-family/weights.cpp
   util/host_pool.cpp
   util/json.cpp
   util/parallel.cpp
+  ze/arch.cpp
   ze/ze.cpp)
-option(ENGINE_TERMINAL_FORK "Try a same-page terminal sibling for greedy Qwen4 DFlash verification" OFF)
-add_library(engine_core_build INTERFACE)
-if(ENGINE_TERMINAL_FORK)
-  target_compile_definitions(engine_core_build INTERFACE ENGINE_TERMINAL_FORK)
+option(ENGINE_STREAM_VISION_WEIGHTS "Stage image weights from spare reserved pages" OFF)
+if(ENGINE_STREAM_VISION_WEIGHTS)
+  target_compile_definitions(engine_core PRIVATE ENGINE_STREAM_VISION_WEIGHTS)
 endif()
+add_library(engine_core_build INTERFACE)
 target_include_directories(engine_core_build INTERFACE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/shared
                            ${CMAKE_SOURCE_DIR}/include)
 target_include_directories(engine_core_build SYSTEM INTERFACE ${ENGINE_GGML_INCLUDE_DIR})
@@ -42,29 +72,13 @@ target_include_directories(engine_core PRIVATE ${ENGINE_GGML_SRC_DIR})
 target_link_libraries(engine_core_build INTERFACE PkgConfig::LEVEL_ZERO Threads::Threads)
 target_link_libraries(engine_core PUBLIC engine_core_build PRIVATE engine_warnings)
 target_compile_options(engine_core_build INTERFACE "-ffile-prefix-map=${CMAKE_SOURCE_DIR}=.")
-target_compile_definitions(engine_core_build INTERFACE ENGINE_KERNEL_DIR="kernels"
-                           ENGINE_KERNEL_SPIRV_DIR="${ENGINE_KERNEL_SPIRV_IP}"
-                           ENGINE_KERNEL_HPG_SPIRV_DIR="${ENGINE_KERNEL_HPG_SPIRV_IP}")
+target_compile_definitions(engine_core_build INTERFACE ENGINE_KERNEL_DIR="kernels")
 target_link_libraries(engine_core PRIVATE ${CMAKE_DL_LIBS})
 # A command list called from a second thread while one is inside it throws (ze/ze.h, List). On in builds without NDEBUG.
 option(ENGINE_CHECK_LISTS "Check that one thread at a time calls each command list" OFF)
 
-# The same host methods compile against each model's private class and card layout.
-foreach(model qwen4exp qwen4)
-  add_library(${model}_cache OBJECT
-    models/shared/qwen-family/kv_share.cpp
-    models/shared/qwen-family/mtp_weights.cpp
-    models/shared/qwen-family/state.cpp
-    models/shared/qwen-family/swap.cpp)
-  target_link_libraries(${model}_cache PRIVATE engine_core_build engine_warnings)
-  target_include_directories(${model}_cache PRIVATE models/${model})
-  target_compile_definitions(${model}_cache PRIVATE QWEN_MODEL=${model})
-  target_sources(engine_core PRIVATE $<TARGET_OBJECTS:${model}_cache>)
-endforeach()
 if(ENGINE_CHECK_LISTS)
-  foreach(target engine_core qwen4exp_cache qwen4_cache)
-    target_compile_definitions(${target} PRIVATE ENGINE_CHECK_LISTS)
-  endforeach()
+  target_compile_definitions(engine_core PRIVATE ENGINE_CHECK_LISTS)
 endif()
 
 # Each model adds its own sources; models/open.cpp selects by the file's header or params.json.
@@ -72,10 +86,9 @@ add_subdirectory(models/nemochonk)
 add_subdirectory(models/qwen4exp)
 add_subdirectory(models/qwen4)
 
-# The multi-row dots copy ggml's AVX2 paths; multirow.cpp checks the CPU before using them.
-set_source_files_properties(cpu/multirow.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
-
-add_subdirectory(tests)
+if(BUILD_TESTING)
+  add_subdirectory(tests)
+endif()
 
 # The libraries the control plane loads (ctypes): the C ABI over the core, one for each CPU level, libengine-<level>.so.
 # libengine.so links to the first level's; the control plane loads, from beside it, the first level the CPU has

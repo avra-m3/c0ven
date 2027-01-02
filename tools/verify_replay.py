@@ -80,32 +80,6 @@ class Replay:
     turns: tuple[TurnRecord, ...]
 
     @property
-    def cold(self) -> tuple[TurnRecord, ...]:
-        """Turns observed with no cached prompt tokens."""
-        return tuple(turn for turn in self.turns if turn.cold is True)
-
-    @property
-    def follow_ups(self) -> tuple[TurnRecord, ...]:
-        """Turns observed with reused prompt tokens."""
-        return tuple(turn for turn in self.turns if turn.cold is False)
-
-    @property
-    def unknown_cache(self) -> tuple[TurnRecord, ...]:
-        """Turns whose cached token count was unavailable, so cold or follow-up stays unknown."""
-        return tuple(turn for turn in self.turns if turn.cold is None)
-
-    @property
-    def injected_wait_ns(self) -> int:
-        """Total injected delay or tool wait, kept separate from engine response time."""
-        return sum(turn.injected_wait_ns for turn in self.turns)
-
-    @property
-    def engine_ns(self) -> int | None:
-        """Total engine response time, or None when any turn lacked a clock."""
-        values = [turn.engine_ns for turn in self.turns]
-        return None if any(value is None for value in values) else sum(cast(list[int], values))
-
-    @property
     def prefix_breaks(self) -> tuple[int, ...]:
         """Indices where the generated answer did not match the recorded next history."""
         return tuple(turn.index for turn in self.turns if turn.prefix_break is True)
@@ -357,22 +331,15 @@ def run_closed_loop(
             record = _turn(index, Assistant(), reply, engine_ns=after - before, injected_wait_ns=0, prefix_break=None)
             records.append(replace(record, error=str(exc)))
             return Replay("closed-loop", "incorrect", str(exc), tuple(records))
-        wait_ns = 0
+        records.append(_turn(index, assistant, reply, engine_ns=after - before, injected_wait_ns=0, prefix_break=None))
+        finish_problem = _finish_problem(reply, expects_calls=bool(assistant.calls))
+        if finish_problem is not None:
+            return Replay("closed-loop", finish_problem[0], finish_problem[1], tuple(records))
         if assistant.calls:
-            failure: Literal["incorrect", "unsupported"] | None = None
-            reason: str | None = None
             for call in assistant.calls:
                 failure, reason = check_call(fixture, call)
                 if failure is not None:
-                    break
-            records.append(
-                _turn(index, assistant, reply, engine_ns=after - before, injected_wait_ns=wait_ns, prefix_break=None)
-            )
-            finish_problem = _finish_problem(reply, expects_calls=True)
-            if finish_problem is not None:
-                return Replay("closed-loop", finish_problem[0], finish_problem[1], tuple(records))
-            if failure is not None:
-                return Replay("closed-loop", failure, reason, tuple(records))
+                    return Replay("closed-loop", failure, reason, tuple(records))
             _tool_messages(fixture, assistant, messages, list(assistant.calls))
             oracle_turns.append(
                 {
@@ -385,30 +352,9 @@ def run_closed_loop(
             )
             wait_ns = _wait_ns(wait, tool_delay_s, clock)
             if wait_ns:
-                last = records[-1]
-                records[-1] = TurnRecord(
-                    last.index,
-                    last.cold,
-                    last.engine_ns,
-                    last.ttft_ns,
-                    last.decode_tps,
-                    last.prompt_tokens,
-                    last.completion_tokens,
-                    last.cached_tokens,
-                    wait_ns,
-                    last.finish,
-                    last.prefix_break,
-                    last.assistant,
-                    last.error,
-                )
+                records[-1] = replace(records[-1], injected_wait_ns=wait_ns)
             continue
         oracle_turns.append({"content": assistant.content})
-        records.append(
-            _turn(index, assistant, reply, engine_ns=after - before, injected_wait_ns=wait_ns, prefix_break=None)
-        )
-        finish_problem = _finish_problem(reply, expects_calls=False)
-        if finish_problem is not None:
-            return Replay("closed-loop", finish_problem[0], finish_problem[1], tuple(records))
         outcome = replay(fixture, oracle_turns)
         return Replay("closed-loop", cast(Status, outcome.status), outcome.reason, tuple(records))
     return Replay("closed-loop", "truncated", "turn limit reached before a final answer", tuple(records))

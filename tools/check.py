@@ -39,7 +39,8 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools import check_cases, check_child, check_ctest, check_long, fixtures, verify_judge
-from tools.verify_files import draft_cache
+from tools.verify_files import draft_cache, git_output, meminfo, swap_pages
+from tools.verify_files import file_digest as sha256
 from tools.verify_files import files as _files
 from tools.verify_files import files_digest as _files_digest
 
@@ -283,16 +284,23 @@ def quick_requests(
     return mode, [(pid, reference_body(messages, pid, name, limit or 512)) for pid in ids]
 
 
-def scenario_requests(name: str, messages: dict[str, Rec], ref_dir: Path) -> tuple[tuple[str, str, Body], ...]:
+def scenario_requests(
+    name: str, messages: dict[str, Rec], ref_dir: Path, *, limit: int | None = None
+) -> tuple[tuple[str, str, Body], ...]:
     """Return `(mode, id, body)` for every request run_scenario sends for `name`, in send order.
-    A concurrent group shares one mode. The long scenarios read `ref_dir`; missing files raise OSError.
+    `messages` holds the reference rows or the checked control body. `limit` caps output tokens for STANDARD.
+    Long prompts come from `ref_dir`. Raise ValueError for unknown scenarios, KeyError for missing rows
+    and OSError for missing files.
     """
 
     def ref(pid: str, tag: str = name, max_tokens: int = 512) -> tuple[str, Body]:
         return pid, reference_body(messages, pid, tag, max_tokens)
 
+    if name == CONTROL:
+        control = messages[name]
+        return (("alone", control["id"], control["body"]),)
     if name in STANDARD:
-        mode, requests = quick_requests(name, messages)
+        mode, requests = quick_requests(name, messages, limit=limit)
         return tuple((mode, pid, body) for pid, body in requests)
     if name == "long":
         row: Rec = json.loads((ref_dir / LONG_FILES[name][0]).read_text())
@@ -381,13 +389,18 @@ def _snapshot(raw: Rec) -> vm.Snapshot:
 
 
 @dataclass
-class _Response:
+class Response:
+    """One chat exchange: result row, client times in ns, usage or None, request bytes, output deltas,
+    request ID and whether the stream reached [DONE]. The caller owns the records, including private text.
+    """
+
     row: Rec
     stream: vm.ClientStream
     usage: Rec | None
     request: bytes
     deltas: list[Rec]
     request_id: str
+    done: bool
 
 
 class PortBusy(OSError):
@@ -444,7 +457,7 @@ class Client:
         self.listener: tuple[Path, int] | None = None
         self.emit = emit
         self.save_metrics = save_metrics
-        self.pending: list[_Response] = []
+        self.pending: list[Response] = []
         self.lock = threading.Lock()
         self._request_ids = itertools.count(1)
         self.last_raw: Rec | None = None
@@ -495,6 +508,23 @@ class Client:
 
     def send(self, scenario: str, mode: str, pid: str, body: Body, first: threading.Event | None = None) -> Rec:
         """Buffer one greedy stream until flush. Signal first on output or an empty stream's end."""
+        response = self.exchange(scenario, mode, pid, body, first)
+        rec = response.row
+        with self.lock:
+            if scenario != "warm-up":
+                self.run.requests.append(rec)
+            label = scenario if scenario == "warm-up" else f"{scenario} {pid}"
+            self.run.failures.extend(f"{label}: {x}" for x in rec["bad"])
+            self.pending.append(response)
+        return rec
+
+    def exchange(
+        self, scenario: str, mode: str, pid: str, body: Body, first: threading.Event | None = None
+    ) -> Response:
+        """Stream one greedy chat body without logging. Scenario, mode and prompt ID label the request.
+        Signal first on output or stream end. Transport and response errors appear in row['bad'];
+        request encoding errors and PortBusy propagate.
+        """
         request = request_bytes(body)
         with self.lock:
             request_id = f"{self.run.n}:{scenario}:{pid}:{mode}:{next(self._request_ids)}"
@@ -503,6 +533,7 @@ class Client:
         deltas: list[Rec] = []
         usage: Rec | None = None
         finish, status, err = None, None, None
+        done = False
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=900)
         sent = time.monotonic_ns()
         try:
@@ -525,6 +556,7 @@ class Client:
                         continue
                     data = line[5:].strip()
                     if data == b"[DONE]":
+                        done = True
                         break
                     arrived = time.monotonic_ns()
                     chunk: Rec = json.loads(data)
@@ -589,13 +621,7 @@ class Client:
         if gap is not None and gap > GAP_S * 1e9:
             bad.append(f"no token for {gap / 1e9:.0f} s")
         rec["bad"] = bad
-        with self.lock:
-            if scenario != "warm-up":
-                self.run.requests.append(rec)
-            label = scenario if scenario == "warm-up" else f"{scenario} {pid}"
-            self.run.failures.extend(f"{label}: {x}" for x in bad)
-            self.pending.append(_Response(rec, stream, usage, request, deltas, request_id))
-        return rec
+        return Response(rec, stream, usage, request, deltas, request_id, done)
 
     def flush(self, recent: Sequence[Rec] = ()) -> vm.Group:
         """After all streams finish, write private evidence and the legacy rows. Return group timing."""
@@ -706,36 +732,21 @@ def draft_acceptance(work: vm.Work) -> Rec | None:
 def run_scenario(
     name: str, client: Client, messages: dict[str, Rec], ref_dir: Path, *, limit: int | None = None
 ) -> None:
-    def ref(pid: str, tag: str = name, max_tokens: int = 512) -> tuple[str, Body]:
-        return pid, reference_body(messages, pid, tag, max_tokens)
-
+    plan = scenario_requests(name, messages, ref_dir, limit=limit)
     raw_before, before = client.snapshot()
     notes: list[Rec] = []
-    if name == CONTROL:
-        row = messages[CONTROL]
-        client.send(name, "alone", row["id"], row["body"])
-    elif name in STANDARD:
-        mode, requests = quick_requests(name, messages, limit=limit)
-        if name in ("short", "fixed"):
-            client.send(name, mode, *requests[0])
-        elif name == "four":
-            client.together(name, mode, requests)
+    recs: list[Rec] = []
+    for mode, batch in itertools.groupby(plan, key=lambda row: row[0]):
+        requests = [(pid, body) for _, pid, body in batch]
+        if mode == "alone":
+            recs.extend(client.send(name, mode, pid, body) for pid, body in requests)
+        elif mode == "at once":
+            recs.extend(client.together(name, mode, requests))
+        elif mode in ("writers then one", "together"):
+            recs.extend(client.after_first(name, mode, requests[:-1], requests[-1]))
         else:
-            client.after_first(name, mode, requests[:-1], requests[-1])
-    elif name == "long":
-        row: Rec = json.loads((ref_dir / LONG_FILES[name][0]).read_text())
-        client.send(name, "alone", str(row["id"]), file_body(row, 256))
-    elif name == "long-two":
-        rows: list[Rec] = json.loads((ref_dir / LONG_FILES[name][0]).read_text())
-        client.together(name, "at once", [(str(r["id"]), file_body(r, 512)) for r in rows])
-    elif name == "one-card":
-        client.send(name, "alone", *ref("gpqa-1", f"{name}-a"))
-        client.together(name, "at once", [ref("gpqa-1", f"{name}-b"), ref("edit-py")])
-    elif name == "same-tokens":
-        g, e = ref("gpqa-1"), ref("edit-py")
-        recs = [client.send(name, "alone", *g), client.send(name, "alone", *e)]
-        recs += client.after_first(name, "together", [g], e)
-        recs += client.together(name, "at once", [g, e])
+            raise ValueError(f"unknown scheduling mode {mode}")
+    if name == "same-tokens":
         for pid in ("gpqa-1", "edit-py"):
             shas = {r["mode"]: r["sha"] for r in recs if r["id"] == pid}
             # Expected for now, so noted and not failed (TESTING.md, same-tokens): the experts the cards hold depend on
@@ -743,8 +754,6 @@ def run_scenario(
             if len(set(shas.values())) != 1:
                 say(f"  note: same-tokens {pid}: different text {shas}, expected for now")
                 notes.append({"note": "same-tokens", "id": pid, "text": shas})
-    else:
-        raise ValueError(f"unknown scenario {name}")
     raw_after, after = client.snapshot()
     if client.save_metrics:
         client.save_metrics(name, raw_before, raw_after)
@@ -802,10 +811,7 @@ def utc() -> str:
 
 
 def meminfo_gib(key: str = "MemAvailable") -> float:
-    for line in Path("/proc/meminfo").read_text().splitlines():
-        if line.startswith(key + ":"):
-            return int(line.split()[1]) / (1 << 20)
-    return 0.0
+    return meminfo().get(key, 0) / (1 << 20)
 
 
 def cpu_busy(seconds: float) -> float:
@@ -822,10 +828,7 @@ def cpu_busy(seconds: float) -> float:
 
 
 def swapped_out() -> int:
-    for line in Path("/proc/vmstat").read_text().splitlines():
-        if line.startswith("pswpout "):
-            return int(line.split()[1])
-    return 0
+    return swap_pages() or 0
 
 
 def descendants(pid: int) -> list[int]:
@@ -870,29 +873,12 @@ def stop_tree(proc: subprocess.Popen[bytes]) -> None:
         os.kill(p, signal.SIGKILL)
 
 
-def sha256(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        while block := f.read(1 << 20):
-            h.update(block)
-    return h.hexdigest()
-
-
 def git(checkout: Path, *args: str) -> str:
-    out = subprocess.run(
-        ["git", "-c", "safe.directory=*", "-C", str(checkout), *args], check=False, capture_output=True, text=True
-    )
-    return out.stdout.strip()
+    return git_output(checkout, *args, mounted=True).strip()
 
 
 def head(checkout: Path) -> str:
-    out = subprocess.run(
-        ["git", "-c", "safe.directory=*", "-C", str(checkout), "log", "--oneline", "-1"],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    return out.stdout.strip()
+    return git(checkout, "log", "--oneline", "-1")
 
 
 # The sequence.
@@ -957,12 +943,13 @@ def _model(label: str, path: Path, profile: str, digests: fixtures.Digests) -> N
         family = select.family(arch, width)
     except (OSError, ValueError, IndexError) as exc:
         raise Stop(f"{label}: cannot read GGUF {path}: {exc}") from exc
-    expected = ("qwen4", 2048) if profile == "qwen4" else ("qwen4exp", 2560)
+    spec = check_cases.profile_for(profile)
+    expected = (spec.implementation, spec.width)
     if (family, width) != expected:
         raise Stop(f"{label}: expected {profile} at {path}, got {arch} with embedding length {width}")
     if not table.shard_paths or path != table.shard_paths[0]:
         raise Stop(f"{label}: expected the first GGUF shard at {path}")
-    prefix = "qwen4/" if profile == "qwen4" else ""
+    prefix = spec.prefix
     files = fixtures.downloads()["files"]
     for shard in table.shard_paths:
         entry = files.get(prefix + shard.name)
@@ -973,14 +960,14 @@ def _model(label: str, path: Path, profile: str, digests: fixtures.Digests) -> N
 
 def _quantization(profile: str, model: Path) -> str:
     """The pinned check quantization named by the selected model's published shard."""
-    if profile == "flash-next":
-        if "IQ3_S" not in model.name:
-            raise Stop(f"unsupported check model: {profile} {model.name}")
-        return "IQ3_S"
-    for quant in ("UD-Q4_K_XL", "UD-Q6_K_XL"):
-        if quant in model.name:
-            return quant
-    raise Stop(f"unsupported check model: {profile} {model.name}")
+    try:
+        spec = check_cases.profile_for(profile)
+    except ValueError as exc:
+        raise Stop(str(exc)) from exc
+    matches = [quant for quant in spec.quants if quant in model.name]
+    if len(matches) != 1:
+        raise Stop(f"unsupported check model: {profile} {model.name}")
+    return matches[0]
 
 
 def check_blockers(profile: str, quantization: str, *, no_served: bool = False) -> list[str]:
@@ -996,7 +983,7 @@ def _draft_pins(profile: str, kind: str) -> dict[str, tuple[int, str]]:
     data = fixtures.downloads()
     if kind == "mtp":
         return fixtures.mtp_pins(data["mtp"][profile])
-    prefix = "qwen4/" if profile == "qwen4" else ""
+    prefix = check_cases.profile_for(profile).prefix
     files = data["files"]
     if kind == "dflash":
         prefix += "dflash/"
@@ -1019,7 +1006,7 @@ def _drafter(label: str, directory: Path, profile: str, digests: fixtures.Digest
     if kind == "dflash" or (kind is None and weights.is_file()):
         _file(label, weights)
         _file(label, directory / "config.json")
-        if profile == "qwen4" and (directory / "draft-vocab.u32").exists():
+        if (directory / "draft-vocab.u32").exists():
             raise Stop(f"{label}: unpinned drafter vocabulary: {directory}/draft-vocab.u32")
         for name, pin in _draft_pins(profile, "dflash").items():
             _verify_model_file(directory / name, pin, digests)
@@ -1099,7 +1086,7 @@ def _control_pattern(run: Run) -> Rec:
     )
     if run.drafter != "off" or run.configured != "off" or any(pattern[k] for k in drafting):
         raise Blocked("drafting active or unverified")
-    if any(pattern[k] for k in ("swap_rounds", "swaps", "checkpoints_taken", "restores")):
+    if any(pattern[k] for k in ("swap_rounds", "swap_rounds_skipped", "swaps", "checkpoints_taken", "restores")):
         raise Blocked("placement or checkpoint activity during the control")
     if pattern["tokens"] != CONTROL_TOKENS or pattern["finish"] != "length":
         raise Blocked("controlled continuation ended early")
@@ -1243,15 +1230,17 @@ class Check:
             digests = digests or fixtures.Digests(self.args.identities)
             self._test_inputs(digests)
             quant = _quantization(self.args.test_profile, self.args.model)
+            if self.qwen4:
+                self.test_env["QWEN4_API_QUANT"] = quant
             if blockers := check_blockers(self.args.test_profile, quant, no_served=self.args.no_served):
                 raise Stop("; ".join(blockers))
             repo = self.b / "reference"
             names = ["kl-set.jsonl", "prompts.jsonl", "messages.jsonl"]
-            if self.qwen4:
-                names.append("qwen4-kl-base-bf16.bin")
+            spec = check_cases.profile_for(self.args.test_profile, quant)
+            if spec.bundled:
+                names.append(spec.kl_base)
             else:
-                name = "kl-base-bf16.bin"
-                fixtures.verify(self.ref_dir, digests, pins={name: PINS[name]})
+                fixtures.verify(self.ref_dir, digests, pins={spec.kl_base: PINS[spec.kl_base]})
             fixtures.verify(repo, digests, pins={name: PINS[name] for name in names})
             long_root = self.ref_dir / "long"
             if (long_root / "long-set.jsonl").exists() or (
@@ -1337,7 +1326,7 @@ class Check:
                 _drafter(key, directory, args.test_profile, digests, kind)
                 self.test_env[key] = str(directory)
 
-    def _served_inputs(self, digests: fixtures.Digests, listed: set[Path]) -> None:
+    def _served_model(self, digests: fixtures.Digests) -> argparse.Namespace:
         from engine import process  # noqa: PLC0415
         from engine.models import qwen_family  # noqa: PLC0415
 
@@ -1360,11 +1349,11 @@ class Check:
             elif path.is_file():
                 try:
                     qwen_family.read_draft_shapes(path, engine.model, engine.table_cache)
-                    shards = qwen_family.file_table(engine.model, engine.table_cache).shard_paths
-                    pins = _draft_pins(args.test_profile, "embedded")
+                    shards = qwen_family.file_table(path, engine.table_cache).shard_paths
+                    pins = _draft_pins(args.test_profile, "gguf")
                     for shard in shards:
                         if shard.name not in pins:
-                            raise Stop(f"--draft-dir: unpinned embedded MTP shard: {shard}")
+                            raise Stop(f"--draft-dir: unpinned MTP GGUF shard: {shard}")
                         _verify_model_file(shard, pins[shard.name], digests)
                 except (OSError, ValueError) as exc:
                     raise Stop(f"--draft-dir: {path}: {exc}") from exc
@@ -1377,6 +1366,13 @@ class Check:
                 "configuration_source": "served preflight",
             }
 
+        return engine
+
+    def _served_inputs(self, digests: fixtures.Digests, listed: set[Path]) -> None:
+        from engine.models import qwen_family  # noqa: PLC0415
+
+        args = self.args
+        engine = self._served_model(digests)
         claim = {"prompt": "long", "near-full": "long-two"}.get(args.claim)
         pins = {p: (size, h) for s, (p, size, h) in LONG_FILES.items() if s == claim or not self.skip.get(s)}
         fixtures.verify(self.ref_dir, digests, pins=pins)
@@ -1415,7 +1411,7 @@ class Check:
         self.test_env["ENGINE_ENCODER_REF_DIR"] = str(vision)
 
     def fingerprint(self) -> Rec:
-        info = {x.split(":")[0]: int(x.split()[1]) for x in Path("/proc/meminfo").read_text().splitlines()}
+        info = meminfo()
         gov = Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
         host: Rec = {
             "mem_avail_gib": round(info["MemAvailable"] / (1 << 20), 1),
@@ -1939,7 +1935,8 @@ class Check:
         model_var = "QWEN4_35B_GGUF" if self.qwen4 else "FLASH_MODEL"
         env = self._gpu_env() | {model_var: str(self.args.model)}
         test = "qwen4_kl_test" if self.qwen4 else "kl_test"
-        base = self.b / "reference/qwen4-kl-base-bf16.bin" if self.qwen4 else self.ref_dir / "kl-base-bf16.bin"
+        spec = check_cases.profile_for(self.args.test_profile)
+        base = (self.b / "reference" if spec.bundled else self.ref_dir) / spec.kl_base
         root = self.out.parent if self.pieces else self.out
         dumps = {arm: root / f"{prefix}-{arm}.bin" for arm in "AB"}
         for arm, dump in dumps.items():
@@ -2064,13 +2061,11 @@ class Check:
             raise Blocked("use an empty output directory for the control")
         try:
             pid, body = _control_request(source, self.b / "reference")
-            _model("--model", self.args.model, self.args.test_profile, fixtures.Digests(self.args.identities))
+            self._served_model(fixtures.Digests(self.args.identities))
         except (OSError, ValueError) as exc:
             raise Blocked(f"control preflight: {exc}") from exc
         self.messages[CONTROL] = {"id": pid, "body": body}
         self._plan_id = hashlib.sha256(self._plan_id.encode() + request_bytes(body)).hexdigest()
-        self._requested = "off"
-        self._configured = {tree: {"configured_drafter": "off"} for tree in (self.a, self.b)}
         self._seed_files = {}
         if self.args.preflight_only:
             say(f"control preflight passed: {pid}")
@@ -2214,7 +2209,7 @@ def main() -> None:
     p.add_argument("--identities", type=Path, help="trusted cache from tools.check_fetch or tools.fixtures verify")
     p.add_argument("--out", type=Path, required=True, help="directory for results.jsonl, summary.md and the logs")
     p.add_argument(
-        "--test-profile", choices=("flash-next", "qwen4"), default="flash-next", help="which model tests to run"
+        "--test-profile", choices=tuple(check_cases.PROFILES), default="flash-next", help="which model tests to run"
     )
     p.add_argument("--qwen4-dflash-dir", type=Path, help="DFlash directory for Qwen4 CTests (QWEN4_DFLASH_DIR)")
     p.add_argument("--qwen4-mtp-dir", type=Path, help="flat MTP directory for Qwen4 CTests (QWEN4_MTP_DIR)")

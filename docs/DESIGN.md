@@ -48,8 +48,8 @@ flowchart TB
 
     subgraph gpus["ARC PRO B60 × 2"]
         direction LR
-        card0["CARD 0<br/>half of every layer"]
-        card1["CARD 1<br/>half of every layer"]
+        card0["CARD 0<br/>its share of each layer"]
+        card1["CARD 1<br/>its share of each layer"]
         card0 <-. " exchanges " .-> card1
     end
 
@@ -83,7 +83,7 @@ flowchart TB
 | Front end | A Python process: the service that clients and llama-swap talk to | The HTTP APIs, the chat template, tokenizing and detokenizing, stop strings, splitting reasoning, content and tool calls, JSON output, turning images and video into patches, sleep and wake | `frontend/` |
 | Engine process, Python side | The front end's child process | The scheduler, admission, the page table, checkpoints, the memory plan, the cost model | `engine/` |
 | Engine process, C++ core | A library the Python side loads with `ctypes` | Level Zero, every allocation on the cards and in pinned host memory, the recorded command lists, sampling, drafting, swaps, the image encoder | `core/`, `kernels/`, `shared/` |
-| The cards | One or two Intel Arc cards (Battlemage or Alchemist) | Half of every layer each on two cards (section 5) | |
+| The cards | Intel Arc cards (Battlemage or Alchemist) | [Card groups](OPTIONS.md#card-groups) (section 5) | |
 | CPU workers | Threads of the core | The experts the cards do not hold (section 9) | `core/cpu/` |
 
 The front end starts the engine process as its child and talks to it in token ids, one line per message over a pipe
@@ -107,7 +107,7 @@ Inside the engine process, Python decides what runs and the C++ core runs it. Th
 The front end can put the engine to sleep, so that llama-swap can give the cards to other models. Asleep, the engine
 frees its memory on the cards and keeps its RAM, and the front end stays up and answers every request with 503 until a
 wake ([ADR-0032](adr/0032-sleep-the-front-end-stays-the-engine-keeps-the-arena.md);
-[the README](../README.md#sharing-the-cards-with-other-models)).
+[the guide](guides/share-the-cards.md)).
 
 ## 2. A request, end to end
 
@@ -177,7 +177,7 @@ sequenceDiagram
 
 ## 3. The C ABI between Python and C++
 
-[`include/engine_api.h`](../include/engine_api.h), version 9, is the one boundary between the Python side and the
+[`include/engine_api.h`](../include/engine_api.h), version 33, is the one boundary between the Python side and the
 core ([ADR-0022](adr/0022-two-processes-python-and-cpp.md)). Python loads the core with `ctypes`
 (`engine/api/native.py`). `engine/api/abi.py` mirrors the header by hand, and a test checks every size and offset
 against the built library.
@@ -193,6 +193,7 @@ against the built library.
 | `engine_checkpoint`, `engine_restore`, `engine_drop` | Copies a slot's fixed state to or from a checkpoint (section 4) |
 | `engine_save_pages`, `engine_load_pages`, `engine_save_checkpoint`, `engine_load_checkpoint` | Writes KV pages or a checkpoint to a file the caller names, or reads one back, for the disk tier ([CACHING.md](CACHING.md#the-disk-tier)) |
 | `engine_read_timing` | Takes out timing records (section 7) |
+| `engine_reshard` | Drains queued work, changes device and page ownership and returns the placement and migration counters. Leaves the old model active on a recoverable failure |
 | `engine_sleep`, `engine_wake` | Frees, then loads again, everything the engine holds on the cards |
 | `engine_last_error`, `engine_close`, `engine_abi_layout` | The last error's text; freeing everything; the layout table the ABI test reads |
 
@@ -226,14 +227,14 @@ layers, whose state has a fixed size.
 
 | State of one sequence | Size | How it is kept |
 | --- | ---: | --- |
-| K, V and indexer keys of the 12 attention layers, 8-bit ([ADR-0008](adr/0008-kv-cache.md)) | 14,688 B per token ([measurements/MEMORY_BUDGET.md](measurements/MEMORY_BUDGET.md#kv-computed)) | In pages of 4 cells. K and V in pinned host memory, with a resident copy of the pages the steps read in VRAM; the indexer keys in VRAM. Grows with the context. Can be shared with another request that starts the same way |
+| K, V and indexer keys of the 12 attention layers, 8-bit ([ADR-0008](adr/0008-kv-cache.md)) | 14,688 B per token ([measurements/MEMORY_BUDGET.md](measurements/MEMORY_BUDGET.md#kv-computed)) | In pages of 4 cells. All in VRAM when the [whole pool fits](adr/0132-streamed-kv.md). Otherwise K and V in host memory with hot pages in VRAM; the indexer keys stay in VRAM. Grows with the context. Can be shared with another request that starts the same way |
 | The 36 DeltaNet layers' state and the n-gram embedding's history ([MODEL_LAYER.md, 2.7](spec/MODEL_LAYER.md#27-state-per-sequence)) | 118,038,528 B | Fixed size, overwritten by every token. Copied only into a checkpoint |
 | The draft layer's KV | [measurements/MEMORY_BUDGET.md](measurements/MEMORY_BUDGET.md#state-and-the-rest-computed) | Each slot's own run of cells, not paged ([ADR-0033](adr/0033-paged-kv-kept-by-python.md), item 8) |
 
 | Part | What it does | Code |
 | --- | --- | --- |
 | Bookkeeping, in Python | Slots, the page table, reference counts, reservations, the checkpoint pool, finding a shared prefix. It handles only integers | `engine/seqstate/` |
-| Layout, one header | A page is 4 cells (`KV_PAGE_CELLS`, `shared/step.h`), one indexer block. Where each cell's K, V and indexer key sit. The kernels and the C++ code include the same header | `core/models/qwen4exp/layout.h` |
+| Layout, one header | A page is 4 cells (`KV_PAGE_CELLS`, `shared/step.h`), one indexer block. Where each cell's K, V and indexer key sit. The kernels and the C++ code include the same header | [`shared/qwen-family/index_layout.h`](../shared/qwen-family/index_layout.h) |
 | Bytes, in the core | Applies a plan's page changes, writes each slot's row of the page table to both cards, copies partial pages, saves and restores the fixed state | `core/models/shared/qwen-family/state.cpp`, `core/api/engine_api.cpp` |
 
 The rules ([ADR-0033](adr/0033-paged-kv-kept-by-python.md)):
@@ -284,28 +285,45 @@ room for about 209 experts ([ADR-0033](adr/0033-paged-kv-kept-by-python.md), opt
 
 ## 5. Two cards: every layer split across both
 
-Each card holds and computes half of every layer
-([ADR-0023](adr/0023-two-cards-tensor-split.md), which replaces [ADR-0009](adr/0009-two-cards.md)). Nothing a card
-owns is copied to the other. Only the exchanges and the CPU's answers cross.
+Both cards in a [pair](adr/0118-qwen-card-groups.md) compute each layer the group owns.
+Each sharded element has one owner. The [cut](adr/0140-live-card-placement.md) can differ
+by tensor. Both Qwen decoders have two KV heads, one per rank, with their associated queries.
+Their recurrent key groups move with the matching value groups, convolution history and state.
+The vocabulary head can have unequal row ranges. Nano divides the routed projection on hidden
+channels, including the matching scale planes. Its multi-query attention shares a KV head.
+
+For the Qwen decoders:
 
 | Tensors | How they are split |
 | --- | --- |
-| Projections into heads or channels: attention's q, k, v and gate, DeltaNet's, the hyper-connections', the shared expert's gate and up, the vocabulary head | By output rows. Each card computes half the heads or values |
+| Projections into heads or channels: attention's q, k, v and gate, DeltaNet's, the hyper-connections', the shared expert's gate and up, the vocabulary head | By output rows, keeping each head or channel group together |
 | Projections out of them: attention's and DeltaNet's output, the shared expert's down | By input columns. Each card gives a partial sum, and an exchange adds the two |
-| Cached experts | By rows. Both cards hold the same experts and work on every expert of a token at once |
+| Cached experts | Gate and up by output rows; down by the same input columns. Both ranks cache the same expert IDs |
 | The router, the norms, the indexer's projections | Whole on both cards |
-| The token embedding | Half of every row on each card |
-| Experts no card caches | Whole, in the host's expert arena, computed by the CPU |
+| The token embedding | In host memory for lookup |
+| Experts no card caches | In the host arena or on disk. In RAM the down projection packs each rank's columns together |
 
-The rule for each tensor is in `engine/models/qwen4exp/split.py`.
+[The Qwen placement rules](../engine/models/qwen_family.py) first try to use spare memory for
+experts and the vocabulary head while keeping recurrent work even. If that buys no more residency
+or leaves KV in host memory, the planner also tries moving recurrent groups.
+
+In a prompt, both Qwen ranks have every routed input. The rank with more channels of each cached
+expert takes fewer channels of each uncached one. It stages the other rank's slice from the arena
+or disk and uses that slice's offsets and product widths. The two ranks still compute each channel
+once. Cached and staged products run in sequence and share scratch sized for the wider slice.
+Each staging slot uses its own rank's staged width. With equal widths neither rank switches slices.
+
+For a split residual, the outputs of attention, DeltaNet and the experts write the peer's rows only
+to its exchange buffer. Each rank adds the two contributions in rank order. Before the residual
+splits or without peer access, both ranks need every row.
 
 ```mermaid
 %%{init: {"theme": "base", "themeVariables": {"fontSize": "14px", "lineColor": "#8b5cf6", "textColor": "#ffffff", "titleColor": "#8b5cf6", "clusterBkg": "transparent", "clusterBorder": "#8b5cf6", "edgeLabelBackground": "#6d28d9"}, "flowchart": {"curve": "basis", "nodeSpacing": 40, "rankSpacing": 44, "padding": 16}}}%%
 flowchart TB
     subgraph gpus["ARC PRO B60 × 2"]
         direction LR
-        card0["CARD 0<br/>half of every layer<br/>posts the misses"]
-        card1["CARD 1<br/>half of every layer"]
+        card0["CARD 0<br/>its share of each layer<br/>posts the misses"]
+        card1["CARD 1<br/>its share of each layer"]
         card0 <-- " exchanges · twice a layer " --> card1
     end
 
@@ -358,23 +376,46 @@ answer, the step plan, the token ids. What those cost is time spent waiting for 
 No card is kept busy to hold its clock up. In decode both cards stay at 2,400 MHz in 99.74-100% of samples
 ([the record](measurements/MEASUREMENTS.md#2026-10-16-gpu-clock-in-decode)).
 
+### Live placement
+
+The [admin request](API.md#change-the-active-cards) names the whole next set of cards.
+A worker sizes it while the protocol reader continues to accept requests and cancellations.
+The worker runs only for the plan. Only the scheduler can map the current page references
+into the new pool. It assigns one destination to each live page, including
+shared prefixes, and preserves each slot's unused reservation. Index keys move by physical
+page class. A streamed KV ring starts cold on its new owners; the host pages are authoritative.
+
+A change stops submissions while the engine finishes the last plans, draft commits and expert
+moves. The engine keeps the sampled token, token history, request queues and pending events.
+The [replacement](adr/0140-live-card-placement.md) binds the tensors, lists and page tables
+in the new context before the engine publishes it. The new graph starts at the next unfed
+position. A failure before publication restores the old graph. There is no warm-up prompt
+during a change.
+
 ## 6. Memory
 
 | Where | What it holds |
 | --- | --- |
-| Each card's VRAM (`zeMemAllocDevice`) | The card's half of every layer's weights and of each cached expert, its KV pages, draft KV and state heads, its buffers and recorded lists |
-| Pinned host memory (`zeMemAllocHost`) | Each card's streamed target K and V (or small staging buffers when streamed KV lives in reserved huge pages), checkpoints (or a single bounce buffer when checkpoints live in reserved huge pages), what both cards or the CPU read (step plans, the misses' jobs and answers, one-row exchanges and multi-row/prompt/vision exchanges without peer access, [ADR-0080](adr/0080-peer-exchanges-fall-back-to-host-memory.md), the step's n-gram rows, the cards' candidates), and the image encoder's weights (two stages with [ADR-0099](adr/0099-vision-in-spare-pages.md)) |
-| Reserved huge pages (`HostPool`, `--hugepages`) | One pool owns every `MAP_HUGETLB` slab in priority order: the expert arena ([ADR-0066](adr/0066-the-arena-may-take-reserved-huge-pages.md)), the n-gram table or row cache ([ADR-0070](adr/0070-the-ngram-table-takes-the-huge-pages-the-arena-leaves.md)), target streamed KV, conversation checkpoints ([ADR-0093](adr/0093-hugetlb-host-pool.md)), then optional Qwen4 image weights. KV, checkpoint and image slabs are never imported into Level Zero; they stream through small `zeMemAllocHost` staging and bounce buffers |
-| The expert arena: the engine's own memory, from `mmap` in 1 GiB pieces, in huge pages while the host keeps free 2 MiB blocks; with `--hugepages`, in the host's reserved huge pages while they last ([ADR-0066](adr/0066-the-arena-may-take-reserved-huge-pages.md)) | Every expert no card caches, each in one place. The CPU reads it for misses and copies from it for short prompt chunks, and the copy engines read it in place for longer chunks and swaps. The driver cannot move this memory under the host's reclaim, and it counts against the engine's cgroup ([ADR-0035](adr/0035-the-arena-in-the-engines-own-memory.md); [known limits](../README.md#known-limits)) |
+| Each card's VRAM (device allocations and mapped physical blocks) | The card's share of its layers' weights and of each cached expert, its KV pages, draft KV and state heads, its buffers and recorded lists |
+| Pinned host memory (`zeMemAllocHost`) | Each card's streamed target K and V (or small staging buffers when streamed KV lives in reserved huge pages), checkpoints (or one slot-sized bounce buffer when checkpoints live in reserved huge pages), what both cards or the CPU read (step plans, the misses' jobs and answers, one-row exchanges and multi-row/prompt/vision exchanges without peer access, [ADR-0080](adr/0080-peer-exchanges-fall-back-to-host-memory.md), the step's n-gram rows, the cards' candidates), and the Qwen image encoder's weights (two stages with [ADR-0099](adr/0099-vision-in-spare-pages.md)) |
+| Reserved huge pages (`HostPool`, `--hugepages`) | Host pools own the `MAP_HUGETLB` slabs, in priority order: the expert arena ([ADR-0066](adr/0066-the-arena-may-take-reserved-huge-pages.md)), the n-gram table or row cache ([ADR-0070](adr/0070-the-ngram-table-takes-the-huge-pages-the-arena-leaves.md)), target streamed KV, conversation checkpoints ([ADR-0093](adr/0093-hugetlb-host-pool.md)), then optional image weights. KV, checkpoint and image slabs are never imported into Level Zero; they stream through small `zeMemAllocHost` staging and bounce buffers |
+| The expert arena: the engine's own memory, from `mmap` in 1 GiB pieces, in huge pages while the host keeps free 2 MiB blocks; with `--hugepages`, in the host's reserved huge pages while they last ([ADR-0066](adr/0066-the-arena-may-take-reserved-huge-pages.md)) | Every expert no card caches, each in one place. The CPU reads it for misses and copies from it for short prompt chunks, and the copy engines read it in place for longer chunks and swaps. The driver cannot move this memory under the host's reclaim, and it counts against the engine's cgroup ([ADR-0035](adr/0035-the-arena-in-the-engines-own-memory.md); [Quick start](../README.md#4-start-the-server)) |
 | RAM | The n-gram rows already read, in a cache of 1,048,576 rows; or the whole n-gram table, when the host has room for it ([ADR-0057](adr/0057-the-engine-reads-the-host-it-runs-on.md)). With `--hugepages` and `--ngram-ram auto`, the reserved huge pages the arena leaves at its largest hold the table, its first part when the rest fits the host's memory, or else a cache of as many rows as they hold ([ADR-0070](adr/0070-the-ngram-table-takes-the-huge-pages-the-arena-leaves.md)) |
 | The SSD | The n-gram table, 28.8 GB, read with `O_DIRECT` past the page cache ([ADR-0015](adr/0015-ngram-table-on-the-ssd.md)), unless it is in RAM |
 
 The engine never uses shared memory (`zeMemAllocShared`), because the driver moves its pages without the engine
 knowing.
 
-With `--hugepages` and the CMake option `ENGINE_STREAM_VISION_WEIGHTS=ON`, Qwen4 can keep packed
+With `--hugepages` and the CMake option `ENGINE_STREAM_VISION_WEIGHTS=ON`, both Qwen models can keep packed
 image matrices in up to one spare GiB after all other reservations. Two pinned slots feed all cards.
 The default build, or a load without enough spare pages, pins all stages. Both paths pack once at load.
+
+[Nano's encoder](adr/0135-streamed-pixtral.md) streams Pixtral weights from driver memory or, with
+the same switches, up to four spare GiB of huge pages. The first group's first card holds two stages
+at a time and releases them after each image. The CPU takes the image when staging does not fit.
+The plan allows 4 GiB of host memory even
+with reserved pages: an *estimate* from the [BF16 tensor inventory](model/nemochonk_inventory.md) plus
+one image's intermediate matrices and the pinned prompt rows.
 
 Everything on the cards and in pinned host memory is allocated when the engine loads or wakes. A request takes only a
 slot, pages and checkpoints from pools that already exist. Python's memory plan (`engine/memory_plan.py`) checks
@@ -408,8 +449,13 @@ A change waits on the engine thread only for the copies of the experts that stay
 move on a thread beside the next steps, since no list reads them
 ([ADR-0048](adr/0048-the-kv-splits-blocks-move-beside-the-steps.md)).
 
-A swap copies the expert leaving the cards into the arena place of the one coming in. Every staging slot of the
-prompt path keeps its arena piece, so its copy list, recorded once at load, stays valid
+In an ordinary Qwen cache swap, the expert leaving the cards takes the arena place of the one coming in.
+The swap workers read its matrices through the original `O_DIRECT` handles, with at most one staging
+slot per worker. These slots last one round. A model with a disk tier uses its own promotion slot instead.
+A [change of cards](adr/0140-live-card-placement.md) first joins the workers, then moves resident experts
+from their current locations without reading those matrices from the file.
+
+Each prompt staging slot keeps its arena piece, so its copy list, recorded once at load, stays valid
 ([the record](measurements/MEASUREMENTS.md#2026-10-17-swaps-keep-the-copies)). That copy runs on a thread of its own behind the
 next steps, and until it ends the CPU reads the leaving expert from the spare piece the swap thread filled; a prompt
 chunk waits for it. When the pool and the cache share the cards, the staged set grows and shrinks with the cache: the
@@ -423,7 +469,7 @@ host memory — or, with `--hugepages` when reserved huge pages remain after the
 — and a ring of resident pages a layer in VRAM, up to 32,768 cells a slot. The prompt path writes the host
 copy and the resident copy where a page has one. Before a decode step's attention, `kvs_claim` gives every page the
 rows read a slot in the ring (by CLOCK: a slot read this step is never taken), and `kvs_gather` copies the missed
-pages in from host memory (via the host poll thread's staging doorbell when the KV slab is in reserved huge pages). A slot whose pages are claimed through its position skips both, through a second recorded
+pages in from host memory (via [host staging](adr/0132-streamed-kv.md) for a huge-page slab). A slot whose pages are claimed through its position skips both, through a second recorded
 list. The ring is backed as the slots need it and shares the cards with the expert cache like the pool. A slot no plan
 has computed for 5 minutes leaves the ring.
 
@@ -437,14 +483,16 @@ weights in RAM, so a wake reads only the cards' part of the model again
 
 The core keeps its last 4,096 timing records, one for each prompt piece, decode step or draft round, with its rows
 and the experts the CPU computed, and one for the draft pass after a plan's step or round (rows 0). `engine_read_timing` takes them out. The core stores only these small binary
-records. Python adds them up and formats them.
+records. Python adds the times for each queued plan and keeps a bounded history for tools
+([ADR-0147](adr/0147-drain-timing.md)).
 
 The core also keeps counters since open, `engine_stats` in [`include/engine_api.h`](../include/engine_api.h): plans
 and the engine thread's time in them; prompt chunks and windowed pieces with their rows and time; decode steps that
 verified no drafts, with their rows, time, the experts the CPU computed and the layers that missed; draft rounds the
-same; the steps whose rows all wrote and had no drafts, and of those and of the rounds, the ones run while another slot
-read its prompt; and each slot's run in a round by the source of its drafts, the draft layer or the slot's own tokens, with the
-drafts verified and accepted and the rounds' time; swap rounds run and skipped, experts swapped and time in rounds; stalls,
+same; plain steps with drafting on and all rows writing, including steps that decline a proposal; of those and of
+the rounds, the ones run while another slot read its prompt; and each slot's run in a round by the source of its
+drafts, with drafts verified and accepted and the rounds' time; swap rounds run and skipped, experts swapped and time
+in rounds; stalls,
 checkpoints and restores; the n-gram table's rows, cache hits and SSD reads; and the experts cached per layer at the
 last plan's end, beside the fewest the load keeps room for (ADR-0045). Each counter is one addition where the timing record is already written, so the step pays nothing
 that a measurement could see.
@@ -453,13 +501,16 @@ Further counters say where the decode time goes ([ADR-0075](adr/0075-counters-fo
 `draft_passes` and `draft_ns` sum the `ENGINE_TIMING_DRAFT` records: the sampling and the draft layer's pass after a
 step or round. For the draft layer's drafts, `layer_drafts_1` to `_7` count the drafts verified at each position of a
 slot's run and `layer_accepted_1` to `_7` those accepted there, so `layer_accepted_n / layer_drafts_n` is the share of
-runs that verified n drafts whose first n were all accepted. `layer_stop_max`, `layer_stop_share`, `layer_stop_p` and
-`layer_stop_choice` count, of the same runs, those whose drafting reached `draft_max`, those that reached the fewer
-drafts the round's share gave the slot (or whose window held fewer rows than its drafts), those that stopped at a draft
-below `draft_min_p`, and those that reached the shorter length the core chose below the slot's share and `draft_max`.
-The rest stopped at the context's end or the slot's pages. A run of drafts from the slot's own tokens
-counts in none of these. `engine_read_stats` copies them out, awake or asleep; `engine_read_slot_stats` gives one
-admitted slot's: its steps, rounds, drafts and the accepted ones, and the part from its own tokens
+runs that verified at least n drafts whose first n were all accepted. These counters reflect what the verifier
+checked, including a below-floor pick if verified, and can count matches past the last emitted token.
+The `layer_stop_*` counters classify layer runs by what limited verification: the effective `draft_max`,
+the slot's share of the window, the probability floor, or a shorter limit chosen by the core.
+An added below-floor pick counts as `layer_stop_max` if it reaches the effective limit and as
+`layer_stop_choice` otherwise. A run cut by the context or mapped pages has no stop reason unless sharing
+the window shortens it further. Each slot in a shared round counts as a run, even if it verifies no
+drafts. Plain steps and lookup runs do not count.
+`engine_read_stats` copies the counters out, awake or asleep. `engine_read_slot_stats` gives one admitted slot's
+steps, rounds, drafts and accepted drafts, including the part from its own tokens
 ([ADR-0049](adr/0049-counters-in-the-core-read-by-a-snapshot-call.md)).
 
 The engine process answers `STATS` with the core's counters, the scheduler's (the requests waiting, reading and
@@ -519,9 +570,6 @@ estimates. The protocol's
 
 `Options::trace` in the core times every kernel of a prompt chunk's or a decode step's lists, for tests and tools.
 
-`tools/attach.py` reads a shared timing region that no backend provides yet, so it cannot attach to a running engine
-([ADR-0027](adr/0027-the-c-abi-as-the-core-was-optimised.md), item 10).
-
 In a container, `gdb` can debug the engine only when it starts it, unless the container has `CAP_SYS_PTRACE` or
 `ptrace_scope` is 0. Debugging kernels on the card, with Intel's GDB through Level Zero's debug API, needs the
 driver's debug switch on the host.
@@ -530,13 +578,14 @@ driver's debug switch on the host.
 
 ## 8. Compared with other engines
 
-C0ven runs one model on one kind of machine. llama.cpp and vLLM run many models on many kinds of hardware.
+Each C0ven server runs one [model](MODEL_FILES.md) at a time. The [single-user benchmarks](BENCHMARKS.md#one-or-two-b60s)
+cover all three models on one and two Intel Arc Pro B60 cards.
 
 | | C0ven | llama.cpp | vLLM |
 | --- | --- | --- | --- |
-| Made for | One model on two Intel Arc Pro B60 cards | Many models on almost any computer | Many users at once on data-centre GPUs |
+| Made for | Local use on [one to eight Intel Arc cards](OPTIONS.md#card-groups) | Many models on almost any computer | Many users at once on data-centre GPUs |
 | Requests at once | One person, or a few | A few | Many |
-| Two cards | One process drives both. Each card does half of every layer, at the same time | By default each card holds some of the layers, and the cards take turns ([`--split-mode`][l-split]) | One process per card, with the model split between them ([architecture][v-arch]) |
+| Two cards | One process drives both. By default the cards split each layer and work on it at the same time | By default each card holds some of the layers, and the cards take turns ([`--split-mode`][l-split]) | One process per card, with the model split between them ([architecture][v-arch]) |
 | A model too big for the cards | The experts used most stay on the cards, and the CPU computes the rest. Which experts stay follows what you ask | You choose which layers' experts stay on the CPU when you start it ([`--n-cpu-moe`][l-split]) | Part of the weights can stay in RAM, read over PCIe on every step ([`cpu_offload_gb`][v-offload]) |
 | The web server | Its own process. It stays up if the engine crashes, and starts it again | In the same process as the model ([server queue][l-queue]) | Its own process ([architecture][v-arch]) |
 | How it reaches the GPU | Level Zero, Intel's lowest-level GPU interface | SYCL, on Intel cards | PyTorch |
@@ -639,9 +688,9 @@ share of the prompt steps' time, so a round gives them more tokens in the same t
 ([ADR-0071](adr/0071-writers-draft-while-a-slot-reads-its-prompt.md), `core/api/draft_gate.h`). A step whose rows
 include a prompt token, and a writer's row in a prompt chunk, run no drafts. A draft is accepted while it
 equals what the main model samples at its place, and the main model samples one more token after the accepted ones. The
-accepted rows are committed, and the draft layer reads them and drafts again. Drafting stops at a draft whose
-probability under the request's sampler is below 0.5. Drafts never change the tokens, because the main model samples
-every one.
+accepted rows are committed, and the draft layer reads them and drafts again. The draft layer stops at
+the first pick below its probability floor under the request's sampler. The main model samples every
+token, including any pick the verifier checks at that boundary.
 
 With the default DFlash 2 depth, each writer count has its own target and drafter times. A shared
 window counts each CPU expert once per layer when estimating cost, even when several rows use it.
@@ -658,19 +707,35 @@ exceed 75% of any timed width's mean duration. The plain-step guard uses the unc
 `DraftOdds::layer_round` tracks requested, generated, verified and accepted drafts separately.
 A probability stop before the first draft counts as a failed attempt. A verification cut does not.
 
-By default a lone writer asks DFlash 2 for seven predictions unless lookup supplies them first.
-The mask rows attend to each other, so removing the last rows before drafting can change even
-the first prediction. After the probability cutoff the core keeps the proposal intact until it
-knows that the slot still writes alone and will use the proposal rather than a lookup.
-The core does not shorten the prefix with an explicit
-`engine_config.draft_max`, in fixed-work checks or with the experimental terminal fork below.
+#### One writer
+
+At default DFlash 2 depth, a lone writer requests seven predictions unless
+[lookup](#lookup) supplies them first. The drafter stops its proposal at the probability floor.
+The core keeps the proposal intact until lookup declines and the writer still runs alone. It can
+then change how many predictions the target checks ([ADR-0143](adr/0143-adapt-verification-for-one-writer.md)).
+
+An explicit `engine_config.draft_max` or a fixed-work check disables adaptive verification. So do
+sampling penalties with `penalty_last_n` above zero and a nonneutral repeat, frequency or presence
+setting. The policy needs a decode pass with no other active slot. If another writer joins,
+the shared window uses the drafts already made and supplies no solo verification timing.
+Changing the active cards clears the solo times and history, shared window prices and trials.
+
+The core times the seven-prediction block separately after a plain step and after a window.
+Both times include confirmation of the preceding rows. Only a window has a pending commit.
+The target has its own times by rows verified, adjusted for distinct CPU expert misses.
+Two consecutive samples reset a price to the second sample if each took less than two thirds
+of its then-current mean time with at least its mean misses. A draft pass counts zero misses.
+
+Changing the verification depth needs room for the whole block in the mapped context and for
+the proposal and its bonus in the output. Adding a pick takes one more output token of room.
 
 For a request without penalties, `match_chance` estimates the chance of a match if the target
 reaches that prediction. The inputs are the gap between the two highest logits (at most six,
 six for a single candidate), the entropy in nats of the returned candidates before sampling,
 whether the pick repeats the preceding pick in this block and the request's recent agreement.
-`SingleDrafts` keeps the last eight nonempty solo blocks. Only emitted matches and the first
-emitted mismatch count as checks. Agreement is `(matches + 2) / (checks + 3)`.
+`SingleDrafts` keeps the last eight solo blocks with known outcomes. Only emitted matches and the
+first emitted mismatch count. A bonus can test the first omitted pick even when no draft was
+verified. Agreement is `(matches + 2) / (checks + 3)`.
 Timing estimates are shared across requests; agreement is not.
 
 The coefficients in `sampling.cpp` are a logistic fit, shared across models. To reproduce it,
@@ -682,29 +747,73 @@ coefficient norm excluding the intercept. Round to three decimal places. The fit
 and top-p 0.95 for `long-gen`, `code-cbug` and `tool-result`, greedy for the others. A different
 model file or expert placement can change the labels.
 
-Multiplying these chances through each position gives the chance of accepting that whole prefix.
-One plus the sum of the prefix chances gives the expected tokens delivered. For a prefix of `k`
-drafts, divide that expectation by the full draft pass time plus the time to verify `k + 1` rows,
-including the anchor. The core chooses the fastest measured prefix only if it beats full verification
-by more than 2%. Both verification widths and the draft pass need at least two timings each.
+Multiplying the chances through position `i` gives the chance `P[i]` of accepting that whole prefix.
+Verifying `k` drafts takes `k + 1` target rows and delivers an expected `1 + sum(P[1..k])` tokens.
+The block is already paid for. A cut must save the time to replace the expected lost tokens, plus
+2% of the combined block and shorter target time. The replacement cost per token is the total estimated cost
+of up to eight recent passes, empty proposals included, divided by the sum of one token plus
+accepted matches per pass. A match counts only if its token was emitted.
+The draft pass and both target widths need two timings each for a cost comparison. Charge a
+different target width at least its observed mean time, even if the miss adjustment predicts less.
 
-Every cut retains at least two drafts. The estimated chance of accepting through the first omitted
-draft must be at most 5%. The core checks the first four eligible nonempty proposals and every eighth
-in full. It does not cut unless the requested block fits the mapped context and the output budget
-can hold the generated proposal plus its bonus.
+Each new timing gives earlier samples for the same cost estimate 15/16 of their weight.
+The fitted target price of a width cannot exceed that of a wider one. A wider check last
+seen on other text can therefore hide a rise in the cost of checking the current proposal.
 
-If no shorter prefix of at least two drafts has two timings, the core can probe a shorter width under
-the same confidence and capacity limits. It finishes a partial timing first, otherwise it tries the
-shortest safe prefix. Each attempt counts even if the timing is lost. After a pair of attempts the
-next 30 eligible checks cannot probe. Once a shorter width is measured, only the rate comparison
-can shorten verification.
+Only when pricing the uncut check against a cut, `RoundTimes::cut_ms` allows for this difference.
+Once the sample weights sum to at least four, take the mean time after clipping spikes and
+subtracting the cost of each sample's misses. Subtract the weighted standard deviation of
+those times divided by the square root of the weight sum minus one, `σ / √(W − 1)`.
+If all earlier times are equal, this cancels the increase from one slow sample. Restore the
+expected miss cost. A price above the fit cannot exceed the observed mean at this width.
+The price of an alternative still includes its observed delays.
 
-With the experimental CMake option `ENGINE_TERMINAL_FORK=ON`, a lone greedy Qwen4 writer without penalties
-can replace the last draft with a second candidate at an earlier position
-([ADR-0095](adr/0095-terminal-sibling.md)). After a probability stop it can also keep the primary path
-and use the first spare row for a runner-up ([ADR-0096](adr/0096-spare-terminal-row.md)). Both choices
-require the full DFlash vocabulary and a scratch cell in the candidate's KV page. The target still chooses
-every token. Both alternatives count as drafts at their shared depth.
+The chance of matching through the first omitted pick must be at most 5%. The core does not cut
+the first four checks with known outcomes or every eighth such check. A matching omitted pick
+keeps the next eight attempts at the proposed depth.
+The core can try a prefix of at least two drafts if no safe shorter width has two timings.
+It avoids a trial if even a narrower timed verification would miss the 2% margin at the fitted
+prices. A measured or inferred price can go stale. If no cut pays and the last eight attempts
+each verified at least the current proposal length and accepted fewer than the trial length,
+the core can retry that prefix. It finishes a partial timing first. Otherwise it tries the
+shortest eligible prefix. Attempts count even when their timings are lost. After a pair,
+the next 30 checks cannot probe.
+
+A plain step is also a candidate after four consecutive first misses. For this comparison alone,
+the first match estimate is at most `2 / (3 + misses)`, with the count capped at 64. The same
+factor reduces the expected matches lost further down the block. Only known outcomes of first
+picks at or above the floor count.
+
+The core never tries a plain step or a one-draft cut without a measured price. If neither a
+cut nor a longer probe pays, it can retime one of those two widths after eight known mismatches
+at or before the first omitted pick. If both trials are due, try the shorter first. Its estimated loss,
+including replacement tokens, must be below 64 times the 2% margin on the uncut pass.
+
+With `draft_min_p` set to zero and a full-vocabulary DFlash provider whose default floor is 0.5,
+the verifier can also check the pick that stopped the proposal. This takes no second draft pass.
+A below-floor pick must have matched in the last eight attempts. The target's bonus gives the label
+if it reaches an unchecked pick. An earlier mismatch ages the last hit but gives no label.
+The extra pick does not count as a proposal in `DraftOdds`, which also prices shared windows.
+
+The extra pick starts at the geometric mean of its sampler probability and conditional match score.
+Add the mean error on reached stops (match minus score) and clamp to the unit interval.
+Two observations at zero error temper the estimate. Earlier samples have weight 0.9 per
+observation. Multiply by the chance of reaching the pick. The expected time
+saved must cover the extra target time plus 2% of the combined block and wider target time.
+When the extra pick turns a plain step into a window, also charge the measured extra cost of
+confirmation after a window if both full-pass times are known.
+
+The two shortest cuts and both widths at a probability stop share a retiming rule. On the
+64th eligible choice that would pass over the same width, the core tries that width instead.
+A check of that width for any reason resets its count. If the trial reports a sharp price
+drop, the next eligible choice can confirm it once.
+At a probability stop the floor and recent-hit requirements still apply. If the extra pick wins,
+the core can retime the original width instead. Otherwise it considers a cut before trying the
+extra pick. To try it, its expected value must clear the margin if the target costs the same
+at both widths. Its estimated extra cost, including confirmation, must be below 64 times
+the margin on the unextended window. This limits the price of a trial, not its actual time.
+
+#### Lookup
 
 A lone writer can use up to seven tokens that followed an earlier match of at least 12 tokens.
 With lookup a round can emit 8 tokens even when `engine_config.draft_max` limits the draft layer to fewer than 7
@@ -718,24 +827,24 @@ the same seven tokens. Before drafting, the core does not know where DFlash woul
 must therefore win the same comparison for every possible proposal length, from zero to seven.
 DFlash still receives confirmed rows and the target verifies the seven tokens as usual.
 This shortcut requires default depth, room for the full round and no other active slot.
-Sampling penalties, a terminal fork or a fixed-work check disable it. If a second writer
+Sampling penalties or a fixed-work check disable it. If a second writer
 joins the round before verification, the core drops the lookup.
 
 The target binds a drafter from the [selected files](MODEL_FILES.md#pointing-the-engine-at-the-files), or none.
 The scheduler gives it confirmed target rows and a proposal budget through the
 [bound drafter interface](adr/0085-the-target-binds-its-drafter.md).
 
-DFlash 2 is five dense layers, split across the cards by heads and MLP rows, with two exchanges a
-layer (card to card with peer access, else through host memory). On Flash-Next it reads the mean residual after
-layers 5, 15, 25, 35 and 45. [Qwen4's drafter](MODEL_FILES.md#qwen4-35b-a3b) reads the normalized attention
-input of the block after each configured layer. Each decode step and prompt chunk keeps the selected rows.
-A pass first adds the last step's rows to each slot's context: their hidden states become each layer's keys and values, in a ring of the slot's last 2,112
-positions. Then each drafting slot's block, its token sampled last followed by mask tokens, attends to the ring and to
-itself, and the main model's head gives the candidates of each row after the block's first: one pass gives all of a
-slot's drafts. Flash-Next starts from the last chunk's final 8 rows ([ADR-0050](adr/0050-dflash-2-drafts.md)).
-Qwen4 projects each chunk's part of the last 2,048 prompt rows into the ring, starting no earlier than a
-checkpoint restore. A piece read as decode steps supplies its own rows once. Writers in a chunk append one row
-each ([ADR-0102](adr/0102-qwen4-dflash-prompt-window.md)).
+[DFlash 2](MODEL_FILES.md#the-dflash-2-drafter) splits its dense layers across the last group's cards
+by heads and MLP rows. Each layer has two exchanges, card to card with peer access, else through host
+memory. Flash-Next supplies the mean residual after each selected layer. Qwen4 uses the normalized
+attention input of the next block. Nano reads normalized mixer inputs and the input of the output head.
+
+Each target projects the part of each prompt chunk inside the [draft window](adr/0131-dflash-window.md)
+into a per-slot FP16 ring, starting no earlier than a checkpoint restore. Prompt tokens read as decode
+steps enter once. Each writer appends the last step's confirmed rows. The block starts with the token
+sampled last, followed by mask tokens. All rows attend to the ring. Within the block a row sees either
+all rows or only itself and earlier ones, as set by the drafter. The target head scores the rows after
+the first, over the full vocabulary or a [subset](MODEL_FILES.md#a-smaller-dflash-output-vocabulary).
 
 The MTP layer is split across the cards as an attention layer is. A split prompt shares only the last
 `STEP_MAX_RUN` residual rows of each run between cards. MTP rejects a prompt row outside that tail before
@@ -743,11 +852,17 @@ copying it. All its experts sit on the cards, so a draft never waits for the CPU
 
 ### Swaps
 
+Each [group](OPTIONS.md#card-groups) keeps a cache on the cards. The remaining experts occupy
+an arena of locked or reserved host pages, then [checkpoint files](adr/0133-expert-tiers.md).
+Workers read cold experts into bounded staging slots. A promotion from disk into RAM leaves
+the displaced expert on disk. A promotion onto the cards frees a place in RAM only if the
+expert was there before the swap.
+
 The core counts which experts the requests route to. Between plans it lets the uncached experts used most replace the
 cached ones used least, up to 64 in a round, shared out among the slots that wrote in the plan before (32 for two, 16
 for four). A round is due after a plan that ends a prompt, and otherwise once the cost of the CPU's misses since the
 last completed round reaches that round's time, at least 4 plans and at most 16 after it
-(`core/models/shared/qwen-family/swap.cpp`, `core/api/swap_cadence.h`). While a slot reads its prompt and no slot writes, no
+([expert movement](../core/models/shared/expert_movement.h), [cadence](../core/api/swap_cadence.h)). While a slot reads its prompt and no slot writes, no
 round runs; while any slot writes, rounds keep this cadence beside the prompt, and the prompt's routing stays out of
 the counts ([ADR-0074](adr/0074-swap-rounds-beside-a-prompt.md)). A missed layer's cost is a line through the decode steps'
 times against their missed layers, for each step width. Until a round is timed and a cost is fitted, a round is due
@@ -758,13 +873,16 @@ exactly from run to run only with `--deterministic`, which turns swaps off
 ([ADR-0029](adr/0029-the-engine-process-drafts-and-swaps.md)), and the CPU's part in a short chunk
 ([ADR-0072](adr/0072-on-one-card-the-cpu-computes-a-short-chunks-rarest-experts.md)).
 
-The swap thread chooses the next round's swaps and packs the incoming experts from the arena. It reads the outgoing
-experts directly from the GGUF, up to two matrices at a time. Before each read it yields to any outstanding decode
-n-gram misses ([ADR-0109](adr/0109-direct-expert-reads.md)). If a due exchange is still busy, the engine keeps the
-current placement. It retries at the next eligible plan without resetting the cadence or decaying the counts.
-Only a completed exchange can change the maps. The engine waits for refills, evictions, a short KV margin and
-every scheduled round in `--fixed-work` mode ([ADR-0108](adr/0108-skip-busy-exchanges.md)).
-`swap_rounds_skipped` counts deferred attempts, separately from `swap_rounds` and `swap_ns`.
+The engine checks every group before it [publishes a map](adr/0137-expert-lifetimes.md). If an exchange
+is still busy, all groups keep their placement and routing counts. The next eligible plan retries the round.
+A refill, an eviction or a short KV margin in any group makes the whole round wait. Fixed-work and idle
+rounds also wait ([ADR-0108](adr/0108-skip-busy-exchanges.md)). `swap_rounds_skipped` counts deferred
+attempts, separately from `swap_rounds` and `swap_ns`.
+
+Qwen packs resident experts while [background readers](../core/models/shared/swap_reads.h) fill spare
+pieces. Each matrix read yields to outstanding decode n-gram misses ([ADR-0109](adr/0109-direct-expert-reads.md)).
+The [promotion ring](adr/0133-expert-tiers.md) limits concurrency further when the checkpoint holds cold experts.
+Nano can copy a displaced expert from the cards. Each model supplies its own packing rules.
 
 Once no plan has come for 100 ms, the engine thread keeps running rounds on the counts as they stand, without decaying
 them, one each time the swap thread is done, until a round chooses nothing: the cache catches up with the routing,
@@ -781,9 +899,9 @@ arena, two layers ahead. That streaming is most of a short chunk's time, and pro
 ([ADR-0017](adr/0017-scheduling-several-requests.md), item 2). On one card, in a chunk of 1,024 rows or fewer, the CPU
 computes the uncached experts that three rows or fewer picked, in place of copying them
 ([ADR-0072](adr/0072-on-one-card-the-cpu-computes-a-short-chunks-rarest-experts.md)); otherwise it computes nothing for a
-prompt. An image's encoder
-runs just before the chunk that holds the image's tokens. Its weights stream through the prompt path's staging slots,
-so it holds no VRAM of its own ([ADR-0031](adr/0031-images-through-the-prompt-path.md)).
+prompt. The Qwen image encoder
+runs just before the chunk that holds the image's tokens. Its matrices stream through the prompt path's
+staging slots if they fit, or through two slots of their own ([ADR-0120](adr/0120-qwen-projector-geometry.md)).
 [DEVELOPING.md](DEVELOPING.md#how-a-prompt-chunk-runs) gives the kernels.
 
 ### The CPU side
@@ -802,8 +920,9 @@ A job is one layer's misses for all the step's rows, and each missed expert's we
 The workers compute each missed expert whole, from its place in the arena, with ggml's kernels for its type
 ([ADR-0004](adr/0004-write-or-reuse.md)). As the reference does, the activation is first converted to the type's
 dot-product type ([MODEL_LAYER.md, section 6](spec/MODEL_LAYER.md#6-numerics-on-llamacpps-cpu-backend)).
-For IQ2_S, IQ3_XXS, IQ3_S and IQ4_NL, a weight row that several rows need is decoded once for up to four of them,
-in ggml's AVX2 steps, so each sum keeps ggml's bits ([ADR-0040](adr/0040-multi-row-dots-for-the-cpus-misses.md)).
+With an AVX2 build of ggml and AVX2, FMA and F16C on the host, the CPU decodes an IQ2_S, IQ3_XXS, IQ3_S,
+IQ4_XS, IQ4_NL or Q2_0 weight row once for up to four rows. Each sum keeps ggml's bits
+([ADR-0040](adr/0040-multi-row-dots-for-the-cpus-misses.md)). Other builds use ggml's own dot for each row.
 One job runs gate, up, h and down when h's tasks hold whole blocks of the down type's dot-product type: 32 rows, or
 that type's block when it is larger, and K of down is a whole number of them. A down stored in two equal parts takes
 one dot per part. A down stored in parts of unequal width takes one dot over each row's parts joined again, so it has

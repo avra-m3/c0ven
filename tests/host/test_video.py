@@ -21,7 +21,7 @@ from starlette.testclient import TestClient
 from tokenizers import Tokenizer
 
 import protocol
-from engine.api.interface import IMAGE_PATCH_BYTES, Image, prefix_key
+from engine.api.interface import Image, prefix_key
 from engine.process import read_image
 from frontend import images, video
 from frontend.app import create_app
@@ -73,6 +73,12 @@ def test_smart_resize(frames: int, hw: tuple[int, int], max_tokens: int, want: t
     assert (h // 32) * (w // 32) <= min(max_tokens, video.FRAME_TOKENS)
 
 
+@pytest.mark.parametrize("limit", [0, -1])
+def test_a_video_needs_a_positive_limit(limit: int):
+    with pytest.raises(images.ImageError, match="positive"):
+        video.smart_resize(2, 64, 64, limit)
+
+
 def test_a_one_frame_video_is_refused():
     with pytest.raises(images.ImageError, match="2 frames"):
         video.smart_resize(1, 64, 64, 4096)
@@ -83,7 +89,7 @@ def test_a_pairs_patches_hold_both_frames_in_the_encoders_order():
     first, second = (rng.integers(0, 256, (64, 96, 3), dtype=np.uint8) for _ in range(2))
     data = video.pair_patches(first, second)
     gh, gw = 4, 6
-    assert len(data) == gh * gw * 2 * IMAGE_PATCH_BYTES
+    assert len(data) == gh * gw * 2 * protocol.IMAGE_LAYOUT.patch_bytes
     one, two = images.patches(first), images.patches(second)
     for n in range(gh * gw):
         patch = data[n * 1536 : (n + 1) * 1536]
@@ -215,3 +221,17 @@ def test_frame_pairs_go_to_the_core_with_their_frames(monkeypatch: pytest.Monkey
     assert run.tokens(1) == expected(prompt, 3)
     (got,) = seen
     assert [(im.first, im.frames) for im in got] == [(10, 2), (16, 2)]
+
+
+def test_video_uses_the_loaded_projector_windows():
+    layout = protocol.ImageLayout(side=14, merge=3)
+    pairs = video.prepare(mp4(210, 210, 4), 25, layout)
+    assert pairs
+    for p in pairs:
+        assert (p.grid_h, p.grid_w) == (15, 15)
+        assert len(p.pixels) == 15 * 15 * 2 * 588
+    first = np.arange(42 * 84 * 3, dtype=np.uint8).reshape((42, 84, 3))
+    both = video.pair_patches(first, 255 - first, layout)
+    frame = np.frombuffer(both, dtype=np.uint8).reshape(-1, 2, 588)
+    assert frame[:, 0].tobytes() == images.patches(first, 14, 3)
+    assert frame[:, 1].tobytes() == images.patches(255 - first, 14, 3)

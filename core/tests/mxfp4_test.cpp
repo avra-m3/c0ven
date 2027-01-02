@@ -1,4 +1,5 @@
-// GPU + CPU unit test for MXFP4 expert kernels, including small E8M0 scales (e < 113) that would underflow FP16.
+// Nano MXFP4 prompt activation and scatter against scalar products, including scales outside FP16.
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -6,7 +7,7 @@
 #include <stdexcept>
 #include <vector>
 
-#include "cpu/mxfp4.h"
+#include "ggml.h"
 #include "moe_tile.h"
 #include "test_util.h"
 #include "ze/library.h"
@@ -15,27 +16,6 @@
 namespace {
 
 constexpr float kE2M1[16] = {0, 0.5f, 1, 1.5f, 2, 3, 4, 6, -0.0f, -0.5f, -1, -1.5f, -2, -3, -4, -6};
-
-uint16_t f32_to_f16(float f) {
-  uint32_t u;
-  std::memcpy(&u, &f, 4);
-  uint32_t sign = (u >> 16) & 0x8000u;
-  int32_t exp = int32_t((u >> 23) & 0xffu) - 127 + 15;
-  uint32_t mant = u & 0x7fffffu;
-  if (exp <= 0) return uint16_t(sign);
-  if (exp >= 31) return uint16_t(sign | 0x7c00u);
-  return uint16_t(sign | (uint32_t(exp) << 10) | (mant >> 13));
-}
-
-float f16_to_f32(uint16_t h) {
-  uint32_t sign = uint32_t(h & 0x8000u) << 16;
-  uint32_t exp = (h >> 10) & 0x1fu;
-  uint32_t mant = h & 0x3ffu;
-  uint32_t u = (exp == 0) ? sign : (sign | ((exp + 112u) << 23) | (mant << 13));
-  float f;
-  std::memcpy(&f, &u, 4);
-  return f;
-}
 
 float scale_f32(uint8_t e) {
   uint32_t u = (e == 255) ? 0x7fc00000u : (uint32_t(e) << 23);
@@ -47,7 +27,8 @@ float scale_f32(uint8_t e) {
 }  // namespace
 
 int main() try {
-  constexpr uint32_t N = 128, K = 128, T = 40;
+  if (test::gpus() == 0) return test::no_gpu();
+  constexpr uint32_t N = 128, K = 128, T = 41;
   constexpr uint64_t code_bytes = uint64_t(N) * K / 2;
   constexpr uint64_t scale_bytes = uint64_t(N) * (K / 32);
   constexpr uint64_t slot_bytes = code_bytes + scale_bytes;
@@ -61,64 +42,53 @@ int main() try {
         uint8_t hi = uint8_t((r * 3 + u + i + 5) & 15u);
         slot[16 * b + i] = uint8_t(lo | (hi << 4));
       }
-      // Mix normal scales (e=125..129) with small scales (e=100, 2^-27) that would underflow FP16.
-      slot[code_bytes + b] = (u == 0) ? 100u : uint8_t(125u + (r + u) % 5u);
+      // One DPAS must handle adjacent columns on opposite sides of the FP16 scale range.
+      const uint8_t scale = uint8_t(125u + (r + u) % 5u);
+      slot[code_bytes + b] = (r < 16 && r % 2 == 0) ? (r % 4 == 0 ? 100u : 141u) : scale;
     }
   }
-  std::vector<uint16_t> xh(T * K);
+  std::vector<ggml_fp16_t> xh(T * K);
   std::vector<float> xf(T * K);
   for (uint32_t t = 0; t < T; ++t) {
     for (uint32_t k = 0; k < K; ++k) {
       float v = 0.25f * float(int((t * 7 + k * 3) % 17) - 8);
-      xh[t * K + k] = f32_to_f16(v);
-      xf[t * K + k] = f16_to_f32(xh[t * K + k]);
+      // The last row gives a normal FP16 activation even in columns with exponent 100.
+      if (t == T - 1) v = k % 32 < 16 ? 32768.f : -32768.f;
+      xh[t * K + k] = ggml_fp32_to_fp16(v);
+      xf[t * K + k] = ggml_fp16_to_fp32(xh[t * K + k]);
     }
   }
 
-  std::vector<double> ref(T * N, 0.0);
-  for (uint32_t t = 0; t < T; ++t) {
-    for (uint32_t r = 0; r < N; ++r) {
-      double acc = 0.0;
-      for (uint32_t u = 0; u < K / 32; ++u) {
-        const uint32_t b = r * (K / 32) + u;
-        const double sc = scale_f32(slot[code_bytes + b]);
-        for (uint32_t i = 0; i < 16; ++i) {
-          uint8_t byte = slot[16 * b + i];
-          acc += double(xf[t * K + 32 * u + 2 * i]) * (double(kE2M1[byte & 15u]) * sc);
-          acc += double(xf[t * K + 32 * u + 2 * i + 1]) * (double(kE2M1[byte >> 4]) * sc);
-        }
-      }
-      ref[t * N + r] = acc;
-    }
-  }
-
-  // Test small-scale-only matrix (all e=100) to guarantee non-zero exact output when FP16 would underflow to 0.
+  // With only small scales, underflow cannot hide behind the contributions of larger scales.
   std::vector<uint8_t> tiny_slot = slot;
   std::fill(tiny_slot.begin() + code_bytes, tiny_slot.end(), uint8_t(100));
-  std::vector<double> tiny_ref(T * N, 0.0);
-  for (uint32_t t = 0; t < T; ++t)
-    for (uint32_t r = 0; r < N; ++r) {
-      double acc = 0.0;
-      const double sc = scale_f32(100);
-      for (uint32_t u = 0; u < K / 32; ++u) {
-        const uint32_t b = r * (K / 32) + u;
-        for (uint32_t i = 0; i < 16; ++i) {
-          uint8_t byte = tiny_slot[16 * b + i];
-          acc += double(xf[t * K + 32 * u + 2 * i]) * (double(kE2M1[byte & 15u]) * sc);
-          acc += double(xf[t * K + 32 * u + 2 * i + 1]) * (double(kE2M1[byte >> 4]) * sc);
-        }
-      }
-      tiny_ref[t * N + r] = acc;
-    }
 
-  if (test::gpus() == 0) return test::no_gpu();
+  auto reference = [&](const std::vector<uint8_t> &weights) {
+    std::vector<double> ref(T * N);
+    for (uint32_t t = 0; t < T; ++t)
+      for (uint32_t r = 0; r < N; ++r) {
+        double acc = 0.0;
+        for (uint32_t u = 0; u < K / 32; ++u) {
+          const uint32_t b = r * (K / 32) + u;
+          const double sc = scale_f32(weights[code_bytes + b]);
+          for (uint32_t i = 0; i < 16; ++i) {
+            uint8_t byte = weights[16 * b + i];
+            acc += double(xf[t * K + 32 * u + 2 * i]) * (double(kE2M1[byte & 15u]) * sc);
+            acc += double(xf[t * K + 32 * u + 2 * i + 1]) * (double(kE2M1[byte >> 4]) * sc);
+          }
+        }
+        ref[t * N + r] = acc;
+      }
+    return ref;
+  };
+
   engine::ze::Runtime rt;
-  if (rt.cards()[0].ip_version < (20u << 22)) return test::skip("MXFP4 kernels require Xe2 or later");
   engine::ze::Library lib(rt);
   engine::ze::List L(rt, 0, engine::ze::List::immediate);
 
   auto *d_cache = static_cast<uint8_t *>(rt.alloc_device(0, 2 * slot_bytes));
   auto *d_x = static_cast<uint16_t *>(rt.alloc_device(0, xh.size() * 2));
+  auto *d_h = static_cast<ggml_fp16_t *>(rt.alloc_host(T * N * sizeof(ggml_fp16_t)));
   auto *d_y = static_cast<float *>(rt.alloc_host(T * N * 4));
   auto *d_asg = static_cast<uint32_t *>(rt.alloc_host(T * 4));
   auto *d_tiles = static_cast<MoeTile *>(rt.alloc_host(sizeof(MoeTile)));
@@ -131,29 +101,46 @@ int main() try {
 
   auto check_case = [&](uint32_t slot_id, const std::vector<double> &expected, const char *label) {
     *d_tiles = MoeTile{0, slot_id, 0, T};
+    std::fill_n(d_h, T * N, 0xffff);
+    L.launch(lib.get(0, "moe_mxfp4", "moe_mxfp4_w1_act"),
+             {d_cache, slot_bytes, uint64_t(0), d_tiles, d_ntiles, N, K, d_x, d_h},
+             N / 128, 1, 1, 128);
     std::fill(d_y, d_y + T * N, NAN);
     L.launch(lib.get(0, "moe_mxfp4", "moe_mxfp4_w2_scatter"),
              {d_cache, slot_bytes, uint64_t(0), d_tiles, d_ntiles, N, K, d_x, d_asg, d_y},
              N / 128, 1, 1, 128);
     L.synchronize();
+    int max_ulp = 0;
     double maxerr = 0.0, maxref = 0.0;
     for (size_t i = 0; i < expected.size(); ++i) {
+      const double z = 16 * std::tanh(std::max(0.0, expected[i]) / 16);
+      const auto want = ggml_fp32_to_fp16(float(z * z));
+      // Nonnegative FP16 codes are ordered. Allow the device tanh to move the final rounding by one step.
+      const int ulp = std::abs(int(d_h[i]) - int(want));
+      EXPECT(ulp <= (want ? 1 : 0), "mxfp4_test %s W1: [%zu] %04x vs %04x", label, i, unsigned(d_h[i]),
+             unsigned(want));
+      max_ulp = std::max(max_ulp, ulp);
+      const double err = std::fabs(double(d_y[i]) - expected[i]);
+      EXPECT(std::isfinite(err), "mxfp4_test %s: non-finite error at %zu", label, i);
+      EXPECT(err <= 1e-3 * std::fabs(expected[i]), "mxfp4_test %s: [%zu] %.7g vs %.7g",
+             label, i, double(d_y[i]), expected[i]);
       maxref = std::max(maxref, std::fabs(expected[i]));
-      maxerr = std::max(maxerr, std::fabs(double(d_y[i]) - expected[i]));
+      maxerr = std::max(maxerr, err);
     }
     if (!(maxref > 0.0) || maxerr / maxref > 1e-3) {
       std::fprintf(stderr, "mxfp4_test %s FAIL: maxerr=%.3e maxref=%.3e rel=%.3e\n",
                    label, maxerr, maxref, maxerr / maxref);
       throw std::runtime_error("mxfp4_test mismatch");
     }
-    std::printf("mxfp4_test %s: rel=%.2e PASS\n", label, maxerr / maxref);
+    std::printf("mxfp4_test %s: W1 %d ULP, W2 rel=%.2e PASS\n", label, max_ulp, maxerr / maxref);
   };
 
-  check_case(0, ref, "mixed-scales");
-  check_case(1, tiny_ref, "small-scale-e100");
+  check_case(0, reference(slot), "mixed-scales");
+  check_case(1, reference(tiny_slot), "small-scale-e100");
 
   rt.free(d_cache);
   rt.free(d_x);
+  rt.free(d_h);
   rt.free(d_y);
   rt.free(d_asg);
   rt.free(d_tiles);

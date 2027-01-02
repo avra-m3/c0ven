@@ -7,13 +7,14 @@
 #include <string>
 
 #include "load/gguf.h"
+#include "models/shared/align.h"
 #include "moe_tile.h"
 #include "quant.h"
 
 namespace engine::model_ops {
 
 inline uint64_t a8_bytes(uint64_t K) { return K + K / 8; }
-inline uint64_t align256(uint64_t x) { return (x + 255) & ~255ull; }
+using shared::align256;
 
 inline bool is_raw(uint32_t type) { return type == QT_F32 || type == QT_F16 || type == QT_BF16; }
 
@@ -36,34 +37,18 @@ inline uint16_t bf16_bits(float f) {
 // Lanes per row for matvec_bf16 (common.cl): 8 values per lane per read, so short rows share a sub-group.
 inline uint32_t bf16_lanes(uint32_t K) { return K >= 1024 ? 16 : K >= 256 ? 4 : 2; }
 
-// kernels/quant/matvec.cl's module for a weight type and lanes per row, for up to ntok tokens a weight read: 8, or 16
-// (the _t16 modules) past 8.
-inline std::string mv_module(uint32_t type, uint32_t lanes, uint32_t ntok = 1) {
-  std::string s = std::string("matvec_") + ggml_type_label(type) + "_l" + std::to_string(lanes);
-  if (ntok > 8) s += "_t16";
-  for (auto &c : s) c = (char)std::tolower(c);
+inline std::string lower_label(uint32_t type) {
+  std::string s = ggml_type_label(type);
+  for (char &ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
   return s;
 }
 
-struct MvEntry {
-  std::string name;
-  uint32_t token_tiles = 0;  // Nonzero for compact Q8_0 entries: groups in y, at most eight tokens each.
-};
-
-inline const char *mv_ks_entry(uint32_t type, uint32_t width, bool hpg) {
-  return hpg && width == 1 && MATVEC_STEP_MODULE(type, 8) ? "matvec_ks_1" : "matvec_ks";
+inline std::string qgemm_module(uint32_t type, bool file = false) {
+  return "qgemm_" + lower_label(type) + (file ? "_file" : "");
 }
 
-inline MvEntry mv_entry(uint32_t type, uint32_t lanes, uint32_t K, uint32_t rows, uint32_t width, bool hpg = false) {
-  if (hpg && width == 1 && MATVEC_HPG_SHORT(type, lanes)) return {"matvec_step_1"};
-  // The Q8_0 entry has a fixed inner loop and writes whole groups of four rows.
-  if (type == QT_Q8_0 && (K != 2048 || rows % 4)) return {"matvec"};
-  // Both tiles read the weights. Keep large matrices, including the vocabulary head, on one read.
-  if (type == QT_Q8_0 && lanes == 16 && rows <= 4096 && (width == 12 || width == 16))
-    return {"matvec_step_" + std::to_string(width), 2};
-  if (MATVEC_STEP_MODULE(type, lanes) && ((width >= 1 && width <= 4) || width == 6 || width == 8))
-    return {"matvec_step_" + std::to_string(width), type == QT_Q8_0 ? 1u : 0u};
-  return {"matvec"};
+inline std::string mv_module(uint32_t type, uint32_t lanes, uint32_t ntok = 1) {
+  return "matvec_" + lower_label(type) + "_l" + std::to_string(lanes) + (ntok > 8 ? "_t16" : "");
 }
 
 // The most assignments a group of a step of W rows holds (layer.cl's group_slots): W, at most MOE_GROUP_MAX.
@@ -77,9 +62,7 @@ inline std::string moe_module(uint32_t type, uint32_t W, bool down) {
                         type == QT_IQ2_XXS || type == QT_IQ2_XS || type == QT_IQ1_S || type == QT_IQ1_M ||
                         type == QT_Q2_K;
   if (!has) return "";
-  std::string s = std::string("moe_") + ggml_type_label(type) + "_g" + std::to_string(W);
-  for (auto &c : s) c = (char)std::tolower(c);
-  return s;
+  return "moe_" + lower_label(type) + "_g" + std::to_string(W);
 }
 
 inline std::string blk(uint32_t l, const char *name) { return "blk." + std::to_string(l) + "." + name; }

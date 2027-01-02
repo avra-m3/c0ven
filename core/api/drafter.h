@@ -3,9 +3,9 @@
 
 #include <algorithm>
 #include <span>
+#include <stdexcept>
 
 #include "api/model.h"
-#include "api/terminal_fork.h"
 
 namespace engine {
 
@@ -37,14 +37,12 @@ struct DraftRequest {
   uint32_t anchor_pos;
   int32_t anchor;
   uint32_t max_tokens;  // new tokens only; the engine owns the reason for this limit
-  bool allow_sibling = false;  // full-vocabulary greedy picks without penalties
 };
 
 enum class ProposalStop { unavailable, budget, probability };
 struct Proposal {
   std::vector<int32_t> tokens;
   ProposalStop stop = ProposalStop::unavailable;
-  std::optional<TerminalFork> sibling = {};
 };
 
 // Each request has its own sampler history, initially through its anchor. pick samples at the absolute position,
@@ -65,6 +63,12 @@ struct DraftInputs {
 class Drafter {
  public:
   virtual ~Drafter() = default;
+  // Only committed sequence metadata crosses a cutover. The provider binds its own new execution lists.
+  void inherit(const Drafter &source) {
+    if (max_ctx_ != source.max_ctx_ || vocab_ != source.vocab_ || slots_.size() != source.slots_.size())
+      throw std::logic_error("incompatible draft sequences");
+    slots_ = source.slots_;
+  }
   virtual DraftInputs inputs() const = 0;
   // Can ingest a final row before its successor is known and later propose from the sampled anchor alone.
   virtual bool proposes_from_history() const { return false; }
@@ -79,6 +83,8 @@ class Drafter {
   virtual uint32_t max_tokens() const = 0;
   // A block pass pays for every position requested, even when the sampler stops early.
   virtual bool adaptive_block_depth() const { return false; }
+  // A full-vocabulary block can expose the first pick at its default stop to the solo verifier.
+  virtual bool adaptive_stop() const { return false; }
   virtual double default_min_p() const { return 0.5; }
   void reset(DraftSequence sequence, uint32_t first_valid_position);
   void release(DraftSequence sequence);

@@ -7,7 +7,6 @@ from collections import Counter
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from typing import cast
 
 from tools.check_coverage import Coverage, read_coverage, read_summary
@@ -16,6 +15,7 @@ from tools.check_evidence import Record, Source, read_evidence
 from tools.check_metrics import Comparison, Group, Metrics, Output, Population, Range, request_comparisons, summarize
 from tools.check_pr import render
 from tools.check_public import PublicCheck, public_check
+from tools.verify_files import write_report
 
 type Inventory = dict[str, list[str]]
 _METRICS = (("decode", "decode"), ("first_token", "TTFT"), ("seconds", "total"))
@@ -90,7 +90,7 @@ def _coverage(summary: _Summary, label: str, coverage: Coverage) -> None:
         detail = ", ".join(f"{n} {status}" for status, n in sorted(counts.items()))
         summary.suites.append(f"{label} {step}: {suite.status}" + (f" ({detail})" if detail else ""))
         for name, test in suite.tests.items():
-            if test.status != "passed":
+            if test.status not in ("passed", "not_applicable"):
                 reason = f": {test.reason}" if test.reason else ""
                 summary.gaps.append(f"{label} {step}: {test.status} {name}{reason}")
         if suite.status not in ("passed", "not_applicable"):
@@ -383,14 +383,6 @@ def _inventory(path: Path) -> Inventory:
     raise ValueError("inventory must map CTest steps to ordered lists of test names")
 
 
-def _write(path: Path, text: str) -> None:
-    # Replace the directory entry rather than following a link into an archive.
-    with NamedTemporaryFile(dir=path.parent, delete_on_close=False) as stream:
-        stream.write(text.encode())
-        stream.close()
-        Path(stream.name).replace(path)
-
-
 def main(argv: Sequence[str] | None = None) -> None:
     """Write report.json, summary.md and public pr.md or print the latter alone with --format pr.
     Parse argv (default: command line); exit on input or I/O errors.
@@ -440,9 +432,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         }
         text = json.dumps(report, sort_keys=True, indent=2, allow_nan=False)
         out.mkdir(parents=True, exist_ok=True)
-        _write(out / "report.json", text + "\n")
-        _write(out / "summary.md", summary.markdown())
-        _write(out / "pr.md", markdown)
+        write_report(out / "report.json", (text + "\n").encode())
+        write_report(out / "summary.md", summary.markdown().encode())
+        write_report(out / "pr.md", markdown.encode())
     except (ValueError, OSError) as error:
         parser.error(str(error))
 

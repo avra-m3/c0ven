@@ -3,7 +3,9 @@
 #include "cpu/arena.h"
 
 #include <sys/mman.h>
+#include <unistd.h>
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <stdexcept>
@@ -18,22 +20,28 @@ namespace {
 struct FakeAllocator {
   size_t map_calls = 0;
   size_t unmap_calls = 0;
+  size_t reserved = 0;
+  size_t released = 0;
   bool fail_hugetlb = false;
+  bool fail_tail = false;
 
   HostPool::Hooks hooks(size_t page_size) {
     return HostPool::Hooks{
         .huge_page_size = page_size,
         .map = [this](void *addr, size_t len, int /*prot*/, int flags) -> void * {
           ++map_calls;
-          if (fail_hugetlb && (flags & MAP_HUGETLB)) {
+          if ((fail_hugetlb && (flags & MAP_HUGETLB)) ||
+              (fail_tail && (flags & MAP_FIXED) && !(flags & MAP_HUGETLB))) {
             errno = ENOMEM;
             return MAP_FAILED;
           }
+          if (!(flags & MAP_FIXED)) reserved += len;
           // Exercise real address ranges without committing gigabytes in the CPU suite.
           return mmap(addr, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | (flags & MAP_FIXED), -1, 0);
         },
         .unmap = [this](void *addr, size_t len) -> int {
           ++unmap_calls;
+          released += len;
           const int rc = munmap(addr, len);
           EXPECT(rc == 0, "unmap failed");
           return rc;
@@ -41,6 +49,31 @@ struct FakeAllocator {
     };
   }
 };
+
+void test_borrowed_piece() {
+  constexpr size_t page = 2 << 20;
+  FakeAllocator fake;
+  {
+    HostPool kept(fake.hooks(page));
+    cpu::Arena output(page, cpu::Arena::Policy::ordinary, 0, &kept);
+    {
+      HostPool original(fake.hooks(page));
+      cpu::Arena input(page, cpu::Arena::Policy::ordinary, page, &original);
+      auto *at = input.allocate(page);
+      {
+        HostPool scratch(fake.hooks(page));
+        cpu::Arena aborted(page, cpu::Arena::Policy::ordinary, 0, &scratch);
+        (void)aborted.borrow(input, 0);
+        EXPECT(aborted.allocate(page) == at, "new mapping for a borrowed piece");
+      }
+      EXPECT(fake.unmap_calls == 0, "aborted loan unmapped live bytes");
+      output.borrow(input, 0)();
+      EXPECT(output.allocate(page) == at, "committed loan changed the address");
+    }
+    EXPECT(!fake.unmap_calls && kept.mapped_bytes(HostPoolTag::arena) == page, "caller lost the adopted piece");
+  }
+  EXPECT(fake.map_calls == 1 && fake.unmap_calls == 1, "shared piece lifetime");
+}
 
 void test_kv_cache_line_packing() {
   FakeAllocator fake;
@@ -126,6 +159,23 @@ void test_padding() {
   EXPECT(pool.total_mapped_bytes() == 2 * page, "no extra pages");
 }
 
+void test_failed_ngram_tail() {
+  constexpr size_t huge = 2 << 20;
+  const size_t ordinary = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  FakeAllocator fake{.fail_tail = true};
+  HostPool pool(fake.hooks(huge));
+  bool threw = false;
+  try {
+    pool.map_ngram_ram(huge + ordinary, huge);
+  } catch (const std::runtime_error &) {
+    threw = true;
+  }
+  EXPECT(threw && fake.map_calls == 3, "the failed ordinary tail map must throw");
+  EXPECT(fake.released == fake.reserved, "returned %zu of %zu bytes reserved for the table", fake.released,
+         fake.reserved);
+  EXPECT(pool.mapped_bytes(HostPoolTag::ngram) == 0, "a failed table map must not leave a pool entry");
+}
+
 void test_budget_and_fallback() {
   FakeAllocator fake;
   constexpr size_t k2M = 2ull << 20;
@@ -172,7 +222,18 @@ void test_lookup_during_arena_growth() {
   std::jthread swaps([&] {
     for (size_t i = 0; i < 256; i++) EXPECT(pool.alloc_arena_piece(4096, i), "arena growth failed");
   });
-  for (int i = 0; i < 4096; i++) EXPECT(pool.contains(checkpoint->base()), "lost checkpoint during arena growth");
+  for (int i = 0; i < 4096; i++) {
+    EXPECT(pool.contains(checkpoint->base()), "lost checkpoint during arena growth");
+    if (i % 64 == 0) {
+      EXPECT(pool.alloc_slab(HostPoolTag::kv, 4096, 4096), "KV slab allocation failed");
+      pool.release_slab(HostPoolTag::kv);
+    }
+  }
+  try {
+    pool.alloc_slab(HostPoolTag::kv, SIZE_MAX, SIZE_MAX);
+    EXPECT(false, "accepted overflowing slab size");
+  } catch (const std::overflow_error &) {
+  }
 }
 
 void test_budgeted_arena() {
@@ -231,8 +292,10 @@ void test_multi_tag_accounting() {
 }  // namespace
 
 int main() {
+  test_borrowed_piece();
   test_kv_cache_line_packing();
   test_padding();
+  test_failed_ngram_tail();
   test_slab_rounding_and_carve(2ull << 20);
   test_slab_rounding_and_carve(1ull << 30);
   test_budget_and_fallback();

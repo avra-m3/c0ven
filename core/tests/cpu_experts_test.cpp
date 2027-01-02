@@ -1,5 +1,5 @@
 // CpuExperts on random blocks. compute_many keeps its one pool job (h_rows not 0) for every down type of the
-// deepseek41 Unsloth file and of the Flash-Next files, and gives each token the bits compute gives it. Against ggml's
+// deepseek41 Unsloth file and of the Flash-Next files, and gives each token its single-token result. Against ggml's
 // dots taken row by row, bit for bit: whole down, down in unequal parts, down in equal parts and a run repeated, with
 // compute_many's pool jobs counted to show which path it took. No card; skips (77) on a CPU without the features the
 // tests' ggml build uses (cmake/ggml.cmake).
@@ -8,6 +8,7 @@
 #include <functional>
 #include <iterator>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -115,41 +116,42 @@ std::vector<float> reference(const ExpertShape &s, const std::vector<Expert> &ex
 // compute_many on the experts with down replaced by `downs`, in `parts` parts of the given widths.
 std::vector<float> run_many(CpuExperts &cpu, const ExpertShape &s, const std::vector<Expert> &experts,
                             const std::vector<std::vector<uint8_t>> &downs, uint32_t parts, uint16_t first, uint16_t second,
-                            const std::vector<float> &w, const std::vector<float> &x) {
+                            const std::vector<float> &w, const std::vector<float> &x, bool disk = false) {
   std::vector<CpuExperts::Job> jobs;
   size_t j = 0;
   for (const auto &job : kJobs) {
     const Expert &e = experts[job.expert];
     ExpertWeights ew{e.gate.data(), e.up.data(), downs[job.expert].data(), parts};
+    ew.row_major_down = disk;
     ew.down_blocks[0] = first;
     ew.down_blocks[1] = second;
     jobs.push_back({ew, job.tok, w[j++]});
   }
   std::vector<float> y((size_t)kTokens * s.n_embd);
-  cpu.compute_many(s, jobs, kTokens, x.data(), s.n_embd, y.data(), s.n_embd);
+  const CpuProduct product(ExpertProduct::swiglu(s));
+  cpu.compute_many(product, jobs, kTokens, x.data(), s.n_embd, y.data(), s.n_embd);
   return y;
 }
 
-// compute on token 0's experts, whose y is that token's in compute_many.
+// Repeat token 0 alone, with the same order of experts.
 std::vector<float> run_one(CpuExperts &cpu, const ExpertShape &s, const std::vector<Expert> &experts,
                            const std::vector<std::vector<uint8_t>> &downs, uint32_t parts, uint16_t first, uint16_t second,
-                           const std::vector<float> &w, const std::vector<float> &x) {
-  std::vector<ExpertWeights> ews;
-  std::vector<float> ws;
+                           const std::vector<float> &w, const std::vector<float> &x, bool disk = false) {
+  std::vector<CpuExperts::Job> jobs;
   size_t j = 0;
   for (const auto &job : kJobs) {
     if (job.tok == 0) {
       const Expert &e = experts[job.expert];
       ExpertWeights ew{e.gate.data(), e.up.data(), downs[job.expert].data(), parts};
+      ew.row_major_down = disk;
       ew.down_blocks[0] = first;
       ew.down_blocks[1] = second;
-      ews.push_back(ew);
-      ws.push_back(w[j]);
+      jobs.push_back({ew, 0, w[j]});
     }
     j++;
   }
   std::vector<float> y(s.n_embd);
-  cpu.compute(s, ews, ws, x.data(), y.data());
+  cpu.compute_many(s, jobs, 1, x.data(), s.n_embd, y.data(), s.n_embd);
   return y;
 }
 
@@ -194,7 +196,7 @@ void check_shape(CpuExperts &cpu, Pool &pool, ggml_type gate_type, ggml_type dow
   const std::vector<float> again = run_many(cpu, s, experts, whole, 1, 0, 0, w, x);
   EXPECT(differing(again, y) == 0, "%s: a repeated run differs in %u sums", name, differing(again, y));
   const std::vector<float> one = run_one(cpu, s, experts, whole, 1, 0, 0, w, x);
-  EXPECT(std::memcmp(one.data(), ref.data(), E * 4) == 0, "%s: compute differs from ggml's dots", name);
+  EXPECT(std::memcmp(one.data(), ref.data(), E * 4) == 0, "%s: single token differs from ggml's dots", name);
 
   const size_t drow = ggml_row_size(down_type, F), hblock = ggml_type_size(dt->vec_dot_type);
   if (unequal) {
@@ -204,7 +206,7 @@ void check_shape(CpuExperts &cpu, Pool &pool, ggml_type gate_type, ggml_type dow
     const std::vector<float> yp = run_many(cpu, s, experts, parts, 2, kFirstPart, kSecondPart, w, x);
     EXPECT(differing(yp, ref) == 0, "%s: down in 5 and 4 blocks differs from whole in %u sums", name, differing(yp, ref));
     const std::vector<float> onep = run_one(cpu, s, experts, parts, 2, kFirstPart, kSecondPart, w, x);
-    EXPECT(std::memcmp(onep.data(), ref.data(), E * 4) == 0, "%s: compute on parts differs from whole", name);
+    EXPECT(std::memcmp(onep.data(), ref.data(), E * 4) == 0, "%s: single token on parts differs from whole", name);
     // Why the parts are joined: one dot per part rounds differently from one dot over the row.
     const int Fb = (int)(kFirstPart * ggml_blck_size(down_type)), Fs = (int)F - Fb;
     const std::vector<float> added = reference(s, experts, w, x, [&](const uint8_t *row, const uint8_t *hq) {
@@ -230,14 +232,18 @@ void check_shape(CpuExperts &cpu, Pool &pool, ggml_type gate_type, ggml_type dow
     });
     const std::vector<float> yp = run_many(cpu, s, experts, parts, 2, 0, 0, w, x);
     EXPECT(differing(yp, want) == 0, "%s: equal parts differ from a dot per part in %u sums", name, differing(yp, want));
+    const auto disk = run_many(cpu, s, experts, whole, 2, 0, 0, w, x, true);
+    EXPECT(differing(yp, disk) == 0, "%s: cold expert changed equal-part dot order", name);
+    const auto single = run_one(cpu, s, experts, whole, 2, 0, 0, w, x, true);
+    EXPECT(std::memcmp(single.data(), want.data(), E * 4) == 0, "%s: cold single-row result differs", name);
     const std::vector<float> onep = run_one(cpu, s, experts, parts, 2, 0, 0, w, x);
-    EXPECT(std::memcmp(onep.data(), want.data(), E * 4) == 0, "%s: compute on equal parts differs", name);
+    EXPECT(std::memcmp(onep.data(), want.data(), E * 4) == 0, "%s: single token on equal parts differs", name);
   }
   std::printf("%s, %u x %u: %llu pool jobs, %u rows of h at a time, same bits\n", name, E, F, (unsigned long long)want_jobs,
               want_h_rows);
 }
 
-// compute_many against compute at the files' down types, with an expert two tokens share.
+// Single tokens against batches at the files' down types, with an expert two tokens share.
 void check_file_down_types(CpuExperts &cpu) {
   const uint32_t E = 256, n_exp = 3, ntok = 2;
   for (const auto &c : kFileDownTypes) {
@@ -265,13 +271,109 @@ void check_file_down_types(CpuExperts &cpu) {
     EXPECT(cpu.compute_many(s, jobs, ntok, x.data(), E, got.data(), E) == n_exp, "shared expert counted twice");
     for (uint32_t t = 0; t < ntok; t++) {
       std::vector<float> want(E);
-      cpu.compute(s, {ew[pick[t][0]], ew[pick[t][1]]}, {w[t][0], w[t][1]}, x.data() + (size_t)t * E, want.data());
+      cpu.compute_many(s, {{ew[pick[t][0]], 0, w[t][0]}, {ew[pick[t][1]], 0, w[t][1]}},
+                       1, x.data() + (size_t)t * E, E, want.data(), E);
       EXPECT(std::memcmp(want.data(), got.data() + (size_t)t * E, E * sizeof(float)) == 0,
-             "%s down: compute_many's token %u differs from compute's", ggml_type_label(c.down_type), t);
+             "%s down: compute_many's token %u differs from a single token", ggml_type_label(c.down_type), t);
     }
-    std::printf("%-8s down, n_ff %u: %u rows of h at a time, compute_many equals compute bit for bit\n",
+    std::printf("%-8s down, n_ff %u: %u rows of h at a time, batches match single tokens bit for bit\n",
                 ggml_type_label(c.down_type), F, CpuExperts::h_rows(s));
   }
+}
+
+// Cross a 16-input tile with a second expert interleaved. Padding, row order and unused output rows matter.
+void check_job_tiles(CpuExperts &cpu) {
+  constexpr uint32_t E = 256, F = 640, n = 19, xs = E + 3, ys = E + 7;
+  std::vector<float> x(n * xs), got(n * ys, -1), want = got;
+  for (auto &v : x) v = normal(rng);
+  const ExpertShape shape{QT_IQ2_S, QT_Q2_0, E, F};
+  BlockPool gates(GGML_TYPE_IQ2_S), downs(GGML_TYPE_Q2_0);
+  const auto gate = gates.matrix(F, E), up = gates.matrix(F, E), down = downs.matrix(E, F);
+  const ExpertWeights ew{gate.data(), up.data(), down.data()};
+  std::vector<CpuExperts::Job> jobs;
+  for (uint32_t t = 0; t < n; ++t) {
+    jobs.push_back({ew, t, 0.75f});
+    cpu.compute_many(shape, {{ew, 0, 0.75f}}, 1, x.data() + t * xs, xs, want.data() + t * ys, ys);
+  }
+  cpu.compute_many(shape, jobs, n, x.data(), xs, got.data(), ys);
+  EXPECT(differing(got, want) == 0, "strided tile or its tail changed a sum");
+
+  const ExpertShape mx{QT_MXFP4, QT_MXFP4, E, F};
+  std::vector<uint8_t> codes(2 * E * F), scales(2 * E * F / 16);
+  for (auto &v : codes) v = uint8_t(rng());
+  for (auto &v : scales) v = uint8_t(116 + rng() % 6);
+  std::vector<size_t> scatter;
+  want.assign(2 * n * ys, -1);
+  got = want;
+  for (uint32_t t = 0; t < n; ++t) {
+    const size_t offset = t == 4 ? E * F : 0;
+    const auto *w = codes.data() + offset, *d = scales.data() + offset / 16;
+    ExpertWeights packed{w, nullptr, w + E * F / 2, 1, {}, d, d + E * F / 32};
+    jobs[t] = {packed, t, 0.25f};
+    scatter.push_back(2 * (n - t) - 1);
+    const size_t first = 0;
+    cpu.compute_many(mx, {{packed, 0, 1}}, 1, x.data() + t * xs, xs, want.data() + scatter.back() * ys,
+                     ys, {&first, 1});
+  }
+  const CpuProduct product(ExpertProduct::relu2(E, F, ExpertOutput::rank_scatter));
+  EXPECT(cpu.compute_many(product, jobs, n, x.data(), xs, got.data(), ys, scatter) == 2, "lost a scatter group");
+  EXPECT(differing(got, want) == 0, "scatter changed a product or wrote outside its rows");
+}
+
+void check_bindings(CpuExperts &cpu, Pool &pool) {
+  auto reject = [](auto fn) {
+    try {
+      fn();
+      EXPECT(false, "accepted an unsupported expert product");
+    } catch (const std::invalid_argument &) {
+    }
+  };
+  const auto before = pool.runs_started();
+  auto gated = ExpertProduct::swiglu({QT_Q4_K, QT_Q6_K, 2048, 512});
+  const CpuProduct q(gated);
+  EXPECT(q.bytes().gate == 144 * 8 * 512 && q.bytes().gate == q.bytes().up && q.bytes().down == 210 * 2 * 2048,
+         "gated matrix extents");
+  auto bad = gated;
+  bad.gate_type = bad.down_type = QT_MXFP4;
+  reject([&] { (void)CpuProduct(bad); });
+  bad = gated;
+  bad.output = ExpertOutput::rank_scatter;
+  reject([&] { (void)CpuProduct(bad); });
+  bad = gated;
+  bad.outputs = 1024;
+  reject([&] { (void)CpuProduct(bad); });
+  bad = gated;
+  bad.inputs = 2047;
+  bad.outputs = 2047;
+  reject([&] { (void)CpuProduct(bad); });
+  bad = gated;
+  bad.down_type = UINT32_MAX;
+  reject([&] { (void)CpuProduct(bad); });
+  auto planes = ExpertProduct::relu2(768, 4096, ExpertOutput::rank_scatter);
+  const CpuProduct nano(planes);
+  EXPECT(nano.bytes().gate == 1572864 && !nano.bytes().up && nano.bytes().down_scales == 98304,
+         "separate code and scale extents");
+  planes.limit = 0;
+  reject([&] { (void)CpuProduct(planes); });
+  uint8_t bytes[4]{};
+  ExpertWeights view{bytes, bytes + 1, bytes + 2, 2};
+  q.validate(view);
+  view.down_blocks[0] = 2;
+  reject([&] { q.validate(view); });
+  view.down_parts = 1;
+  view.down_blocks[0] = 0;
+  view.up = nullptr;
+  reject([&] { q.validate(view); });
+  view.gate_scales = bytes + 1;
+  reject([&] { nano.validate(view); });
+  view.down_scales = bytes + 3;
+  nano.validate(view);
+  float x[768]{}, y[768]{};
+  const size_t row = 0;
+  reject([&] { cpu.compute_many(nano, {{view, 0}}, 1, x, 768, y, 768); });
+  reject([&] { cpu.compute_many(nano, {{view, 1}}, 1, x, 768, y, 768, {&row, 1}); });
+  reject([&] { cpu.compute_many(nano, {{view, 0}}, 1, x, 768, y, 767, {&row, 1}); });
+  EXPECT(pool.runs_started() == before, "an invalid product reached the pool");
 }
 
 }  // namespace
@@ -288,6 +390,7 @@ int main() {
   ggml_cpu_init();
   Pool pool(7);
   CpuExperts cpu(pool);
+  check_bindings(cpu, pool);
   check_file_down_types(cpu);
   for (const ggml_type t : kBlockTypes) {
     check_shape(cpu, pool, t, t, 5120, 2304, 256, true, false);
@@ -299,6 +402,7 @@ int main() {
   check_shape(cpu, pool, GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_0, 2560, 640, 32, false, true);
   // A K that is no whole number of h's tasks takes the three jobs.
   check_shape(cpu, pool, GGML_TYPE_Q8_0, GGML_TYPE_F32, 256, 100, 0, false, true);
+  check_job_tiles(cpu);
   ggml_quantize_free();
   std::printf("cpu_experts_test: ok\n");
   return 0;

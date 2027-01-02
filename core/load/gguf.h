@@ -5,11 +5,15 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <variant>
 #include <vector>
 
 namespace engine {
+
+// GGML puts the scale first, then 16 pairs of values from opposite halves of a block.
+inline constexpr uint32_t kGgufMxfp4 = 39;
 
 struct GgufTensor {
   std::string name;
@@ -31,9 +35,10 @@ using GgufValue = std::variant<int64_t, double, bool, std::string, std::vector<i
 
 class GgufModel {
  public:
+  // Type 39 requires repacking before a kernel can read it. Readers opt in.
+  enum class Mxfp4 { reject, allow };
   // Opens the file, and its other shards if its name has the "-00001-of-0000N.gguf" form.
-  explicit GgufModel(const std::string &path);
-  ~GgufModel();
+  explicit GgufModel(const std::string &path, Mxfp4 mxfp4 = Mxfp4::reject);
   GgufModel(const GgufModel &) = delete;
   GgufModel &operator=(const GgufModel &) = delete;
 
@@ -57,9 +62,13 @@ class GgufModel {
   void release(const GgufTensor &t, uint64_t off, uint64_t bytes) const;
 
  private:
-  void open_shard(const std::string &path, uint32_t shard);
+  void open_shard(const std::string &path, uint32_t shard, Mxfp4 mxfp4);
 
   struct Map {
+    Map() = default;
+    Map(const Map &) = delete;
+    Map &operator=(const Map &) = delete;
+    ~Map();
     int fd = -1;
     void *base = nullptr;
     uint64_t size = 0;
@@ -79,6 +88,10 @@ struct GgufIdentity {
 // a non-integer is an error. Neither the tensor table nor the other shards are opened.
 GgufIdentity gguf_identity(const std::string &path, const std::string &width_family = {});
 inline std::string gguf_architecture(const std::string &path) { return gguf_identity(path).architecture; }
+
+// Replace 17-byte ggml MXFP4 blocks in place with adjacent code pairs followed by one scale per block.
+// Throws std::invalid_argument on a partial block.
+void unpack_gguf_mxfp4(std::span<uint8_t> matrix);
 
 // Bytes a tensor of this type and element count takes; throws for a type the engine does not read.
 uint64_t ggml_type_bytes(uint32_t type, uint64_t elements);

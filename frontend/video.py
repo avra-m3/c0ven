@@ -20,7 +20,8 @@ import numpy as np
 from av.error import FFmpegError
 from PIL import Image as PILImage
 
-from frontend.images import FACTOR, MAX_SOURCE_PIXELS, PATCH, ImageError, decode_data_url
+import protocol
+from frontend.images import FACTOR, MAX_SOURCE_PIXELS, ImageError, decode_data_url
 
 FPS = 2.0
 """Frames sampled per second of video (`Qwen3VLVideoProcessor.fps`)."""
@@ -44,7 +45,7 @@ TEMPLATE_ITEM = VISION_START + VIDEO_PAD + VISION_END
 @dataclass(frozen=True, slots=True)
 class FramePair:
     """Two consecutive sampled frames: their time in seconds, their grid in patches and their pixels, grid_h x grid_w
-    patches of two frames' 768 bytes each, in the encoder's order."""
+    patches of two frames each, in the encoder's order."""
 
     seconds: float
     grid_h: int
@@ -64,34 +65,36 @@ def sample(total: int, fps: float) -> list[int]:
     return [int(i) for i in np.linspace(0, total - 1, n).round().astype(int)]
 
 
-def smart_resize(frames: int, height: int, width: int, max_tokens: int) -> tuple[int, int]:
-    """The size every frame takes: the video processor's rule with its per-frame cap, factor 32 and temporal factor 2
+def smart_resize(frames: int, height: int, width: int, max_tokens: int, factor: int = FACTOR) -> tuple[int, int]:
+    """The size every frame takes: the video processor's rule with its per-frame cap, `factor` pixels per merged side
     (spec/MODEL_VISION.md, section 6), then shrunk until a pair has at most `max_tokens` tokens."""
+    if max_tokens < 1:
+        raise ImageError("a video needs a positive token limit")
     if frames < 2:
         raise ImageError("a video needs at least 2 frames")
-    per_frame = max(min(FRAME_TOKENS * FACTOR * FACTOR, MAX_PIXELS // frames), int(MIN_PIXELS * 1.05))
+    per_frame = max(min(FRAME_TOKENS * factor * factor, MAX_PIXELS // frames), int(MIN_PIXELS * 1.05))
     max_pixels = per_frame * frames
-    if height < FACTOR or width < FACTOR:
-        scale = max(FACTOR / height, FACTOR / width)
+    if height < factor or width < factor:
+        scale = max(factor / height, factor / width)
         height, width = int(height * scale), int(width * scale)
     if max(height, width) / min(height, width) > 200:
         raise ImageError(f"a video's sides may differ at most 200 times, not {height} x {width}")
-    h = round(height / FACTOR) * FACTOR
-    w = round(width / FACTOR) * FACTOR
+    h = round(height / factor) * factor
+    w = round(width / factor) * factor
     t = round(frames / 2) * 2
     if t * h * w > max_pixels:
         beta = math.sqrt(frames * height * width / max_pixels)
-        h = max(FACTOR, math.floor(height / beta / FACTOR) * FACTOR)
-        w = max(FACTOR, math.floor(width / beta / FACTOR) * FACTOR)
+        h = max(factor, math.floor(height / beta / factor) * factor)
+        w = max(factor, math.floor(width / beta / factor) * factor)
     elif t * h * w < MIN_PIXELS:
         beta = math.sqrt(MIN_PIXELS / (frames * height * width))
-        h = math.ceil(height * beta / FACTOR) * FACTOR
-        w = math.ceil(width * beta / FACTOR) * FACTOR
-    while (h // FACTOR) * (w // FACTOR) > max_tokens:
+        h = math.ceil(height * beta / factor) * factor
+        w = math.ceil(width * beta / factor) * factor
+    while (h // factor) * (w // factor) > max_tokens:
         if h >= w:
-            h -= FACTOR
+            h -= factor
         else:
-            w -= FACTOR
+            w -= factor
     return h, w
 
 
@@ -103,12 +106,13 @@ def timestamps(indices: list[int], fps: float) -> list[float]:
     return [(times[i] + times[i + 1]) / 2 for i in range(0, len(times), 2)]
 
 
-def pair_patches(first: np.ndarray, second: np.ndarray) -> bytes:
-    """Two H x W x 3 uint8 frames, both sides multiples of 32, as patches in the encoder's order, each patch the first
-    frame's 768 bytes and then the second's, each frame channel, row, column (spec/MODEL_VISION.md, section 6)."""
+def pair_patches(first: np.ndarray, second: np.ndarray, layout: protocol.ImageLayout = protocol.IMAGE_LAYOUT) -> bytes:
+    """Two RGB byte frames with sides divisible by `layout.factor`. Each patch holds the first frame's bytes
+    then the second's, each frame channel, row, column."""
     height, width, _ = first.shape
-    gh, gw = height // PATCH, width // PATCH
-    both = np.stack([first, second]).reshape(2, gh // 2, 2, PATCH, gw // 2, 2, PATCH, 3)  # f, R, dr, y, C, dc, x, ch
+    side, m = layout.side, layout.merge
+    gh, gw = height // side, width // side
+    both = np.stack([first, second]).reshape(2, gh // m, m, side, gw // m, m, side, 3)
     return np.ascontiguousarray(both.transpose(1, 4, 2, 5, 0, 7, 3, 6)).tobytes()
 
 
@@ -144,13 +148,13 @@ def _decode(raw: bytes) -> tuple[list[np.ndarray], list[int], float]:
     return [frames.get(i, last) for i in kept], kept, fps
 
 
-def prepare(raw: bytes, max_tokens: int) -> list[FramePair]:
-    """A video's frame pairs, each of at most `max_tokens` tokens."""
+def prepare(raw: bytes, max_tokens: int, layout: protocol.ImageLayout = protocol.IMAGE_LAYOUT) -> list[FramePair]:
+    """Decode `raw` to frame pairs of at most `max_tokens` tokens each, using `layout` patches."""
     frames, indices, fps = _decode(raw)
     height, width, _ = frames[0].shape
     if any(f.shape != frames[0].shape for f in frames):
         raise ImageError("the video's frames change size")
-    h, w = smart_resize(len(frames), height, width, max_tokens)
+    h, w = smart_resize(len(frames), height, width, max_tokens, layout.factor)
     if (height, width) != (h, w):
         frames = [
             np.asarray(PILImage.fromarray(f).resize((w, h), PILImage.Resampling.BICUBIC), dtype=np.uint8)
@@ -159,7 +163,7 @@ def prepare(raw: bytes, max_tokens: int) -> list[FramePair]:
     if len(frames) % 2:
         frames.append(frames[-1])
     return [
-        FramePair(t, h // PATCH, w // PATCH, pair_patches(frames[2 * k], frames[2 * k + 1]))
+        FramePair(t, h // layout.side, w // layout.side, pair_patches(frames[2 * k], frames[2 * k + 1], layout))
         for k, t in enumerate(timestamps(indices, fps))
     ]
 

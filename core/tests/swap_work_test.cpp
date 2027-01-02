@@ -1,4 +1,4 @@
-// A stalled exchange across several decode plans, with the Qwen workers and a host model in place of the cards.
+// A stalled exchange across several decode plans, with shared expert movement and a host model in place of the cards.
 #include <chrono>
 #include <future>
 #include <stdexcept>
@@ -7,28 +7,33 @@
 #include "cpu/features.h"
 #include "draft_plan.h"
 #include "fake_model.h"
-#include "models/shared/qwen-family/swap_work.h"
+#include "models/shared/expert_movement.h"
 
 namespace {
 
 using namespace engine;
 using namespace std::chrono_literals;
-using qwen_family::SwapWork;
+using shared::ExpertMovement;
+using shared::SwapGate;
+using shared::SwapKind;
 
 struct ExchangeModel : test::FakeModel {
   using FakeModel::FakeModel;
-  SwapWork work;
   std::promise<void> release;
+  ExpertMovement work;
   uint32_t plan = 0;
   bool started = false;
 
   bool swaps_ready() const override { return work.ready(); }
-  bool swaps_settled() const override { return plan == 0; }
+  bool swaps_settled() const override { return work.succeeded() && plan == 0; }
   std::optional<uint32_t> swap_round(uint32_t, SwapMode mode) override {
-    if (!work.join_round(mode, false)) return std::nullopt;
+    SwapGate gate;
+    gate.include(work, false);
+    if (gate.defer(mode)) return std::nullopt;
+    work.join_swap();
     if (!started && mode == SwapMode::adaptive) {
       started = true;
-      work.prepare(true, [this] {
+      work.start_swap(SwapKind::exchange, [this] {
         EXPECT(release.get_future().wait_for(10s) == std::future_status::ready, "decode waited for the exchange");
         plan = 7;
       });
@@ -74,58 +79,70 @@ void decode() {
 }
 
 void failed_read() {
-  SwapWork work;
-  work.prepare(true, [] { throw std::runtime_error("read failed"); });
+  ExpertMovement work;
+  work.start_swap(SwapKind::exchange, [] { throw std::runtime_error("read failed"); });
   while (!work.ready()) std::this_thread::yield();
-  EXPECT(work.failed(), "a failed exchange looked settled");
+  EXPECT(!work.succeeded(), "a failed exchange looked settled");
   try {
-    work.join_round(SwapMode::adaptive, false);
+    work.join_swap();
     EXPECT(false, "applied a failed exchange");
   } catch (const std::runtime_error &) {
   }
-  work.discard();
-  work.prepare(true, [] {});
-  work.join();
-  EXPECT(!work.failed(), "wake kept the previous read error");
+  work.drain();
+  work.start_swap(SwapKind::exchange, [] {});
+  work.join_swap();
+  EXPECT(work.succeeded(), "wake kept the previous read error");
 }
 
-void must_wait(SwapMode mode, bool kv_short, bool exchange, bool shutdown) {
-  SwapWork work;
+void groups() {
   std::promise<void> release;
-  auto gate = release.get_future().share();
-  bool moved = false, prepared = false;
-  work.move([&] {
-    gate.wait();
-    moved = true;
-  });
-  work.prepare(exchange, [&] {
-    gate.wait();
-    prepared = true;
-  });
-  std::promise<void> entering;
-  auto joined = std::async(std::launch::async, [&] {
-    entering.set_value();
-    if (shutdown)
-      work.join();  // the sleep and destructor path
-    else
-      EXPECT(work.join_round(mode, kv_short), "skipped required work");
-  });
-  entering.get_future().wait();
-  EXPECT(joined.wait_for(20ms) == std::future_status::timeout, "returned before the workers finished");
+  auto wait = release.get_future().share();
+  ExpertMovement exchange, other;
+  exchange.start_swap(SwapKind::exchange, [wait] { wait.wait(); });
+  SwapGate gate;
+  gate.include(exchange, false);
+  gate.include(other, false);
+  EXPECT(gate.defer(SwapMode::adaptive), "waited for an exchange");
+  EXPECT(!gate.defer(SwapMode::fixed) && !gate.defer(SwapMode::idle), "skipped a required round");
+  gate.include(other, true);
+  EXPECT(!gate.defer(SwapMode::adaptive), "ignored a short KV margin on another group");
+  for (auto kind : {SwapKind::refill, SwapKind::eviction}) {
+    other.start_swap(kind, [] {});
+    for (bool first : {true, false}) {
+      SwapGate mixed;
+      mixed.include(first ? other : exchange, false);
+      mixed.include(first ? exchange : other, false);
+      EXPECT(!mixed.defer(SwapMode::adaptive), "skipped a capacity change");
+    }
+    other.join_swap();
+  }
   release.set_value();
-  joined.get();
-  EXPECT(work.ready() && moved && prepared, "unfinished buffers after join");
+  while (!exchange.ready()) std::this_thread::yield();
+  SwapGate ready;
+  ready.include(exchange, false);
+  EXPECT(!ready.defer(SwapMode::adaptive), "skipped a finished exchange");
+  exchange.join_swap();
+}
+
+void moving() {
+  std::promise<void> release;
+  ExpertMovement work;
+  work.start_move([wait = release.get_future()] { wait.wait(); });
+  work.start_swap(SwapKind::exchange, [] {});
+  SwapGate gate;
+  gate.include(work, false);
+  EXPECT(gate.defer(SwapMode::adaptive), "ignored a busy arena move");
+  release.set_value();
+  work.drain();
+  EXPECT(work.ready() && !work.has_swap(), "shutdown left a worker");
 }
 
 }  // namespace
 
 int main() {
-  must_wait(SwapMode::adaptive, true, true, false);
-  must_wait(SwapMode::adaptive, false, false, false);
-  must_wait(SwapMode::fixed, false, true, false);
-  must_wait(SwapMode::idle, false, true, false);
+  groups();
+  moving();
   failed_read();
-  must_wait(SwapMode::adaptive, false, true, true);
   if (auto missing = engine::missing_cpu_features(ENGINE_CPU_FEATURES); !missing.empty())
     return test::skip("CPU lacks " + missing);
   decode();

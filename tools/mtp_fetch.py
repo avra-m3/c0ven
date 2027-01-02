@@ -1,4 +1,4 @@
-"""Build a loose BF16 MTP folder from a pinned manifest (docs/MODEL_FILES.md)."""
+"""Install a loose Qwen BF16 head or the Nano MXFP4 GGUF companion (docs/MODEL_FILES.md)."""
 
 import argparse
 import fcntl
@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import TypedDict, cast
 
+from tools import model_fetch
 from tools.model_fetch import CHUNK, HUB, TIMEOUT, Source, sha256_of
 
 _MANIFESTS = Path(__file__).resolve().parents[1] / "docs" / "model"
@@ -101,11 +102,17 @@ def install(base: str, manifest: Path, dest: Path) -> None:
 def main(argv: list[str] | None = None) -> None:
     """Fetch or verify the selected head; argv defaults to the command line. Exit on bad weights or a failed read."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("model", choices=MODELS)
-    parser.add_argument("--dir", type=Path, required=True, help="the mtp/ directory beside the GGUF")
+    parser.add_argument("model", choices=[*MODELS, "nano"])
+    parser.add_argument(
+        "--dir", type=Path, required=True, help="Qwen: the mtp/ directory; Nano: the target GGUF directory"
+    )
     args = parser.parse_args(argv)
-    source, manifest = MODELS[args.model]
     try:
+        if args.model == "nano":
+            args.dir.mkdir(parents=True, exist_ok=True)
+            model_fetch.download(model_fetch.NANO_MTP, args.dir)
+            return
+        source, manifest = MODELS[args.model]
         install(f"{HUB}/{source.repo}/resolve/{source.revision}", _MANIFESTS / manifest, args.dir)
     except (OSError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")

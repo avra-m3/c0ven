@@ -36,7 +36,14 @@ JOYAI_LLM = (
 punctuation. DeepSeek-V4.1-Flash's tokenizer.json has these and no normalizer; llama.cpp gives `joyai-llm` the same
 (`src/llama-vocab.cpp:319-328` at 3cf0325)."""
 
-PRE_TOKENIZERS = ("qwen35", "qwen4", "joyai-llm")
+TEKKEN_NUM3 = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+"""Tekken v15's config.pattern. Digit groups start at the right."""
+
+PRE_TOKENIZERS = ("qwen35", "qwen4", "joyai-llm", "tekken-num3")
 """The `tokenizer.ggml.pre` values from_vocabulary builds."""
 
 CONTROL = 3
@@ -118,11 +125,17 @@ def from_vocabulary(tokens: Sequence[str], merges: Sequence[str], token_types: S
             raise ValueError(f"bad merge: {m!r}")
         pairs.append((a, b))
     tk = Tokenizer(
-        models.BPE(vocab=vocab, merges=pairs, fuse_unk=False, byte_fallback=False, ignore_merges=pre == "qwen4")
+        models.BPE(
+            vocab=vocab,
+            merges=pairs,
+            fuse_unk=False,
+            byte_fallback=False,
+            ignore_merges=pre in ("qwen4", "tekken-num3"),
+        )
     )
     if pre == "qwen35":
         tk.normalizer = normalizers.NFC()
-    splits = JOYAI_LLM if pre == "joyai-llm" else (PRETOKENIZE,)
+    splits = {"joyai-llm": JOYAI_LLM, "tekken-num3": (TEKKEN_NUM3,)}.get(pre, (PRETOKENIZE,))
     tk.pre_tokenizer = pre_tokenizers.Sequence(
         [
             *(pre_tokenizers.Split(Regex(r), behavior="isolated", invert=False) for r in splits),
@@ -132,6 +145,8 @@ def from_vocabulary(tokens: Sequence[str], merges: Sequence[str], token_types: S
     tk.decoder = decoders.ByteLevel()
     specials = [AddedToken(tokens[i], special=token_types[i] == CONTROL, normalized=False) for i in sorted(added)]
     tk.add_tokens(specials)  # pyright: ignore[reportUnknownMemberType]: the stub's list is untyped
+    if pre == "tekken-num3":
+        tk.encode_special_tokens = True
     for i in sorted(added):
         if tk.token_to_id(tokens[i]) != i:
             raise ValueError(f"added token {tokens[i]!r} landed at {tk.token_to_id(tokens[i])}, not {i}")
@@ -179,31 +194,46 @@ def decode(tk: Tokenizer, ids: Sequence[int]) -> str:
 
 @dataclass(slots=True)
 class Detokenizer:
-    """Turns token ids into text as they arrive, holding back a token that ends inside a UTF-8 character.
-
-    Decodes a short window behind the text already sent and emits only what follows it, the method of HF's
-    `TextStreamer` and vLLM's incremental detokenizer. Special tokens are kept, so the output parser sees
-    `<think>` and `<tool_call>`."""
+    """Decode a stream of token ids, keeping special tokens for the output parser.
+    Retain a short window for incomplete UTF-8 and decoders that join adjacent words."""
 
     tokenizer: Tokenizer
-    ids: list[int] = field(default_factory=lambda: [])
-    _prefix: int = 0
-    _read: int = 0
+    ids: list[int] = field(default_factory=lambda: [], init=False)
+    _sent: int = field(default=0, init=False)
+    """Characters already sent from the start of the retained window."""
+    _byte_level: bool = field(init=False)
+
+    def __post_init__(self) -> None:
+        self._byte_level = isinstance(self.tokenizer.decoder, decoders.ByteLevel)
 
     def push(self, token_ids: Sequence[int]) -> str:
-        self.ids.extend(token_ids)
-        prefix_text = decode(self.tokenizer, self.ids[self._prefix : self._read])
-        text = decode(self.tokenizer, self.ids[self._prefix :])
-        if text.endswith("�") or len(text) <= len(prefix_text):
+        """Return new text, deferring a possible incomplete character until more ids or flush."""
+        if not token_ids:
             return ""
-        new = text[len(prefix_text) :]
-        self._prefix = self._read
-        self._read = len(self.ids)
+        self.ids.extend(token_ids)
+        text = self.tokenizer.decode(self.ids, skip_special_tokens=False)
+        pending = text.endswith("�")
+        if pending and len(self.ids) <= 8:
+            return ""
+        new = text[self._sent : len(text) - pending]
+        if self._byte_level and not pending:
+            # A complete byte-level chunk needs no preceding word for the next decode.
+            self.ids.clear()
+            self._sent = 0
+        else:
+            if len(self.ids) > 8:
+                # At most three trailing bytes can join the next UTF-8 character. Only the
+                # final replacement can change, even in a long run of malformed bytes.
+                self.ids = self.ids[-3:]
+                text = self.tokenizer.decode(self.ids, skip_special_tokens=False)
+            self._sent = len(text) - pending
         return new
 
     def flush(self) -> str:
-        """Whatever is held back, replacement characters and all: the end of the output."""
-        prefix_text = decode(self.tokenizer, self.ids[self._prefix : self._read])
-        text = decode(self.tokenizer, self.ids[self._prefix :])
-        self._prefix = self._read = len(self.ids)
-        return text[len(prefix_text) :]
+        """End a stream or control boundary, returning even an incomplete character as a replacement."""
+        if not self.ids:
+            return ""
+        text = self.tokenizer.decode(self.ids, skip_special_tokens=False)[self._sent :]
+        self.ids.clear()
+        self._sent = 0
+        return text

@@ -1,4 +1,4 @@
-// The Qwen4 DFlash reader accepts the 35B head and rejects mixed head counts.
+// The Qwen4 DFlash reader accepts the 35B head and checks the query heads divide into whole groups.
 #include <unistd.h>
 
 #include <filesystem>
@@ -10,7 +10,7 @@
 int main() {
   const auto dir = std::filesystem::temp_directory_path() / ("qwen4_draft_config." + std::to_string(getpid()));
   std::filesystem::create_directories(dir);
-  using engine::qwen4::DraftVocab;
+  using engine::shared::DraftVocab;
   auto vocab = DraftVocab::read(dir, 100);
   EXPECT(vocab.slice(50, 50).offset == 50 && vocab.slice(50, 50).count == 50 && vocab.token(97) == 97,
          "absent vocabulary uses all rows");
@@ -48,8 +48,8 @@ int main() {
   };
   write(16);
   const auto config = engine::qwen4::read_df_config(dir.string());
-  EXPECT(config.embd == 2048 && config.heads == 16 && config.kv_heads == 2 && config.ff == 6144, "draft dimensions");
-  EXPECT(config.rope_base == 10000000, "draft rotation");
+  EXPECT(config.shape.embd == 2048 && config.shape.heads == 16 && config.shape.kv_heads == 2 && config.shape.ff == 6144, "draft dimensions");
+  EXPECT(config.shape.rope_base == 10000000, "draft rotation");
   EXPECT(!config.is_causal, "is_causal defaults to false when absent");
   write(16, R"("is_causal":true,)");
   EXPECT(engine::qwen4::read_df_config(dir.string()).is_causal, "is_causal true");
@@ -60,19 +60,31 @@ int main() {
     engine::qwen4::read_df_config(dir.string());
     EXPECT(false, "non-boolean is_causal accepted");
   } catch (const std::runtime_error &) {}
+  std::ofstream(dir / "config.json") << R"({"hidden_size":2048,"head_dim":128,"num_hidden_layers":5,
+    "num_key_value_heads":2,"num_attention_heads":16,"intermediate_size":6144,
+    "rope_parameters":{"rope_theta":-1},"rms_norm_eps":0.000001,"sliding_window":2048,
+    "dflash_config":{"block_size":8,"conv_group_size":16,"conv_kernel_size":2,
+    "mask_token_id":248077,"target_layer_ids":[19,23,27,31,35]}})";
+  try {
+    engine::qwen4::read_df_config(dir.string());
+    EXPECT(false, "invalid rope_theta accepted");
+  } catch (const std::runtime_error &) {}
   write(16);
-  const std::array<uint32_t, 5> layers{20, 24, 28, 32, 36};
-  EXPECT(config.attention_inputs == layers, "mixed inputs follow the configured target layers");
+  const std::vector<uint32_t> layers{20, 24, 28, 32, 36};
+  EXPECT(config.targets == layers, "mixed inputs follow the configured target layers");
   config.check_target_layers(40);
   try {
     config.check_target_layers(36);
     EXPECT(false, "target at the last decoder layer has no following attention input");
   } catch (const std::runtime_error &) {}
   write(32);
+  EXPECT(engine::qwen4::read_df_config(dir.string()).shape.heads == 32, "alternate query head count");
+  write(15);
   try {
     engine::qwen4::read_df_config(dir.string());
     EXPECT(false, "mixed head counts accepted");
   } catch (const std::runtime_error &) {}
+  write(16);
   const std::string key = "layers.0.self_attn.k_proj.weight";
   const std::string header = "{\"" + key + R"(":{"dtype":"BF16","shape":[2048,256],"data_offsets":[0,1048576]}})";
   const uint64_t length = header.size();
@@ -83,7 +95,7 @@ int main() {
     file.seekp(1048576 - 1, std::ios::cur).put('\0');
   }
   try {
-    engine::qwen4::read_df_tensor(dir.string(), key, 256 * 2048);
+    engine::qwen_family::read_df_tensor(dir.string(), key, 256 * 2048);
     EXPECT(false, "accepted %s with shape [2048,256] instead of [256,2048]", key.c_str());
   } catch (const std::runtime_error &e) {
     const std::string error = e.what();

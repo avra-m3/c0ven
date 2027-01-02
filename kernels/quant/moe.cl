@@ -1,6 +1,6 @@
 // The decode step's expert products by groups (shared/moe_tile.h), bit for bit matvec.cl's moe_gate_up_g and
 // moe_down_g: the lanes take the same units in the same order (16 a row for gate and up, 4 for down). The work around
-// the dot products, which bounds those kernels, is cheaper: 32-bit field offsets stepping by a constant, vector loads,
+// the dot products, which bounds those kernels, is cheaper: field offsets stepping by a constant, vector loads,
 // several rows a sub-group per activation load, i-quant signs as dot4(g ^ m, q) - dot4(m, q), m 0xff in negative bytes.
 // Modules moe_<type>_g<GROUP> (-DQTYPE, -DGROUP: 1, 2, 3, 4, 6 or 8, the most assignments a group holds; a step of
 // more than 8 rows runs GROUP 8); a work-group takes MOE_WG_ROWS rows of one expert.
@@ -14,7 +14,7 @@
 
 #define A GROUP
 
-#define RUN(f) ((uint)quant_run_offset(QTYPE, f, n))  // field f's run in a slice of n blocks
+#define RUN(f) quant_run_offset(QTYPE, f, n)  // field f's run in a slice of n blocks
 
 static inline float silu(float x) { return x / (1.0f + exp(-x)); }
 
@@ -418,9 +418,9 @@ static inline void q_sums(const uint q[8], int *qs0, int *qs1) {
 #endif
 }
 
-// y[a * rows + r] = down_r . h_a for the group's assignments a, h_a at act + a * act_stride. The arguments are
-// moe_down_g's.
 #define P (MOE_DOWN_ROWS(QTYPE, A) / (SG_SIZE / DL))  // passes
+#ifndef FULL_W1
+// y[a * rows + r] = down_r . h_a for the group's assignments a, h_a at act + a * act_stride.
 REQD_SG __kernel void moe_down_g(__global const uchar *cache, ulong slot_bytes, __global const MoeGroup *groups,
                                  __global const uint *ngroups, uint rows, uint bpr, ulong down_off,
                                  __global const uchar *act, uint K, uint act_stride, __global float *y,
@@ -477,6 +477,7 @@ REQD_SG __kernel void moe_down_g(__global const uchar *cache, ulong slot_bytes, 
     }
   }
 }
+#endif
 
 #if QTYPE == QT_MXFP4
 // Fused W1 + softcapped_relu2 + A8 quantization for MXFP4 decode.
@@ -556,8 +557,8 @@ REQD_SG __kernel void moe_w1_act_a8(__global const uchar *cache, ulong slot_byte
     a8_store(vload2(sg_lane(), hs[t]), ha + (ulong)asg[t] * (rows + rows / 8u), rows, get_group_id(0));
 }
 
-#if GROUP == 1
-// Dense MXFP4 x A8 LM-head matvec for draft_pass (rows = 131072, K = 3072, ntok <= 8).
+#if GROUP == 1 && !defined(FULL_W1)
+// Dense MXFP4 x A8 draft head for up to MXFP4_HEAD_TOKENS tokens.
 // Grid: (rows / MOE_WG_ROWS, 1, 1), local: 16 * MOE_WG_ROWS / MOE_DOWN_ROWS(QT_MXFP4, 1).
 REQD_SG __kernel void mv_mxfp4_head(__global const uchar *W, uint rows, uint bpr,
                                     __global const uchar *act, uint K, uint act_stride,
@@ -590,8 +591,8 @@ REQD_SG __kernel void mv_mxfp4_head(__global const uchar *W, uint rows, uint bpr
     }
     return;
   }
-  float acc[P * 8];
-  for (uint i = 0; i < P * 8u; i++) acc[i] = 0.0f;
+  float acc[P * MXFP4_HEAD_TOKENS];
+  for (uint i = 0; i < P * MXFP4_HEAD_TOKENS; i++) acc[i] = 0.0f;
   for (uint u = lane; u < units; u += DL) {
     for (uint i = 0; i < P; i++) {
       uint w[8];
@@ -599,14 +600,14 @@ REQD_SG __kernel void mv_mxfp4_head(__global const uchar *W, uint rows, uint bpr
       for (uint t = 0; t < ntok; t++) {
         uint q[8];
         float da = act_unit(act + (ulong)t * act_stride, K, u, q);
-        acc[i * 8u + t] += da * down_dot(w, q, sc, 0, 0);
+        acc[i * MXFP4_HEAD_TOKENS + t] += da * down_dot(w, q, sc, 0, 0);
       }
     }
   }
   for (uint i = 0; i < P; i++) {
     const uint r = base + (SG_SIZE / DL) * i;
     for (uint t = 0; t < ntok; t++) {
-      float v = lanes4_sum(acc[i * 8u + t]);
+      float v = lanes4_sum(acc[i * MXFP4_HEAD_TOKENS + t]);
       if (r < rows && sg_lane() % DL == 0u) y[(ulong)t * rows + r] = v;
     }
   }

@@ -1,10 +1,12 @@
 // Run the mixer host code with a recording Level Zero layer. No kernel executes.
 #include <sys/mman.h>
 
+#include <algorithm>
 #include <map>
 #include <string>
 
 #include "models/nemochonk/mixers.h"
+#include "models/nemochonk/mqa.h"
 #include "test_util.h"
 
 namespace {
@@ -13,6 +15,7 @@ bool probe_result, expect_peer, stuck, fail_wait;
 unsigned probes, copies, stores;
 const uint32_t *table;
 uint32_t stride;
+uintptr_t forbidden, forbidden_end;
 std::string kernel;
 std::vector<std::string> attention;
 const StepPlan *decode;
@@ -48,8 +51,9 @@ namespace engine::ze {
 
 bool queue_stuck() { return stuck; }
 void mark_stuck() { stuck = true; }
-Runtime::Runtime(uint32_t n, std::function<uint32_t(uint32_t)>) : cards_(n) {}
+Runtime::Runtime(uint32_t n, std::function<uint32_t(uint32_t)>, const std::vector<std::string> &) : cards_(n) {}
 Runtime::~Runtime() { EXPECT(regions.empty(), "leaked mixer storage"); }
+void *Runtime::alloc_usm(uint32_t c, size_t bytes, size_t align) { return alloc_device(c, bytes, align); }
 void *Runtime::alloc_device(uint32_t c, size_t bytes, size_t) { return allocate(int(c), bytes); }
 void *Runtime::alloc_host(size_t bytes, size_t) { return allocate(-1, bytes); }
 void Runtime::free(void *p) {
@@ -57,6 +61,12 @@ void Runtime::free(void *p) {
   EXPECT(!munmap(p, regions.at(uintptr_t(p)).bytes), "munmap");
   regions.erase(uintptr_t(p));
 }
+uint64_t Runtime::vm_block(uint32_t) { return 2ull << 20; }
+void *Runtime::vm_reserve(uint32_t c, size_t bytes) { return allocate(int(c), bytes); }
+ze_physical_mem_handle_t Runtime::vm_create(uint32_t, size_t) { return reinterpret_cast<ze_physical_mem_handle_t>(1); }
+void Runtime::vm_map(void *, size_t, ze_physical_mem_handle_t) {}
+void Runtime::vm_unmap(void *, size_t) {}
+void Runtime::free_card(uint32_t) {}
 bool Runtime::peer_access(uint32_t a, uint32_t b, Library *lib, std::string *why) {
   EXPECT(a == 0 && b == 1 && lib && why, "expected a verified two-card probe");
   ++probes;
@@ -65,6 +75,7 @@ bool Runtime::peer_access(uint32_t a, uint32_t b, Library *lib, std::string *why
 }
 Library::Library(Runtime &rt) : rt_(rt) {}
 bool Library::peer_access() { return rt_.ncards() == 2 && expect_peer; }
+bool Library::has_module(uint32_t, const std::string &) const { return true; }
 Module::~Module() = default;
 ze_kernel_handle_t Library::get(uint32_t, const std::string &, const std::string &name) {
   kernel = name;
@@ -90,11 +101,15 @@ void List::fill(void *dst, const void *pattern, size_t, size_t bytes) {
   EXPECT(*static_cast<const uint32_t *>(pattern) == 0, "unexpected fill");
   std::memset(dst, 0, bytes);
 }
-void List::copy_rows(void *, size_t, const void *, size_t, size_t, size_t) {
-  EXPECT(false, "unexpected pitched copy");
+void List::copy_rows(void *dst, size_t dp, const void *src, size_t sp, size_t width, size_t rows) {
+  EXPECT(width <= dp && width <= sp, "invalid row width");
+  for (size_t i = 0; i < rows; ++i)
+    copy(static_cast<char *>(dst) + i * dp, static_cast<const char *>(src) + i * sp, width);
 }
 void List::copy(void *dst, const void *src, size_t bytes, ze_event_handle_t event,
                 std::initializer_list<ze_event_handle_t>) {
+  for (auto p : {uintptr_t(src), uintptr_t(dst)})
+    EXPECT(p < forbidden || p >= forbidden_end, "the driver was given a huge-page address");
   if (event) {
     check_destination(card_, dst);
     ++copies;
@@ -127,8 +142,11 @@ void List::launch(ze_kernel_handle_t, std::initializer_list<Arg> args, uint32_t,
 namespace engine::nemochonk {
 
 // Supply only the schedule and weight names looked up while recording.
-Residency::Residency(ze::Runtime &rt, const Weights &, const std::vector<LayerPlan> &, std::span<const SplitTensor>, bool)
-    : reader_({}, 1), backing_(reader_, 1, 4096) {
+Residency::Residency(ze::Runtime &rt, const Weights &, const std::vector<LayerPlan> &, std::span<const SplitTensor>,
+                     bool, bool, std::shared_ptr<ExpertArena>, shared::BankRows rows, uint32_t,
+                     DirectReader::Handles, bool)
+    : banks(rows), host_(std::make_shared<ExpertArena>(0)), pool_(host_->pool), arena_(host_->pieces),
+      storage_({}, 1, 1, 4096, nullptr, 1) {
   static uint8_t data[GDP::V * sizeof(uint16_t)];
   for (uint32_t i = 0; i < 40; ++i)
     trunk[layer_prefix(i) + "attention." + (i < 8 ? "indexer.wk.weight" : "w_decay.weight")] = data;
@@ -140,7 +158,6 @@ Residency::Residency(ze::Runtime &rt, const Weights &, const std::vector<LayerPl
       trunk[layer_prefix(i) + "attention." + name] = data;
   if (rt.ncards() == 2) trunk1 = trunk;
 }
-void Residency::Free::operator()(uint8_t *) const noexcept { std::abort(); }
 
 void exchanges(bool disabled, bool available) {
   setenv("ENGINE_NO_P2P", disabled ? "1" : "0", 1);
@@ -157,7 +174,7 @@ void exchanges(bool disabled, bool available) {
       m.run_pair(layer, 2048, rows, rows != 1, a.data(), b.data(), a.data(), b.data());
   }
   EXPECT(probes == 0, "mixer repeated the library's peer probe");
-  EXPECT(stores == (expect_peer ? 8u : 0u) && copies == (expect_peer ? 10u : 18u),
+  EXPECT(stores == (expect_peer ? 12u : 0u) && copies == (expect_peer ? 6u : 18u),
          "peer access %d: got %u direct stores and %u copies", expect_peer, stores, copies);
 }
 
@@ -185,6 +202,16 @@ void page_classes(uint32_t cards, uint32_t expected) {
     m.set_pages(2, expected, &expected, 1);
     EXPECT(false, "mapped beyond the slot");
   } catch (const std::invalid_argument &) {}
+  if (cards == 2) {
+    bool parity_threw = false;
+    try {
+      const uint32_t bad_parity = 1;
+      m.set_pages(2, 0, &bad_parity, 1);
+    } catch (const std::runtime_error &) {
+      parity_threw = true;
+    }
+    EXPECT(parity_threw, "set_pages accepted wrong parity page");
+  }
   try {
     Mixers too_small(rt, lib, weights, 2052, 8, 3, expected - 1);
     EXPECT(false, "accepted a pool smaller than one slot");
@@ -205,8 +232,7 @@ void live_cells(uint32_t context, size_t expected) {
   EXPECT(m.state_hash(0, 1).page_bytes == KV_PAGE_CELLS * expected, "wrong whole-page audit size");
 }
 
-void packed_writer(uint32_t cards, bool fp32) {
-  setenv("NANO_ATTN_FP32", fp32 ? "1" : "0", 1);
+void packed_writer(uint32_t cards) {
   ze::Runtime rt(cards);
   ze::Library lib(rt);
   Residency weights(rt, {}, {});
@@ -223,7 +249,7 @@ void packed_writer(uint32_t cards, bool fp32) {
   record(1, false, 1);
   const auto solo = attention;
   record(2, true, 0);
-  EXPECT(attention == std::vector<std::string>(cards, fp32 ? "p_attn_fp32" : "p_attn_xmx"), "wrong prompt kernels");
+  EXPECT(attention == std::vector<std::string>(cards, "p_attn_xmx"), "wrong prompt kernels");
   EXPECT(table[0] == 0, "wrong companion slot");
   record(1, true, 1);
   EXPECT(attention == solo, "packed writer and solo decode took different attention paths");
@@ -234,6 +260,140 @@ void packed_writer(uint32_t cards, bool fp32) {
            attention[2 * c + 1] == (cards == 1 ? "attn_merge" : "attn_merge8"), "wrong decode kernels");
   EXPECT(decode && decode->nrows == 1 && decode->rows[0].pos == 16 && decode->rows[0].slot == 0 && table[0] == 8,
          "wrong rebased writer plan");
+}
+
+
+void kv_disk_roundtrip(uint32_t cards, uint32_t context) {
+  ze::Runtime rt(cards);
+  ze::Library lib(rt);
+  Residency weights(rt, {}, {});
+  Mixers m(rt, lib, weights, context, 8, 2);
+  const uint64_t pb = m.kv_page_bytes();
+  const uint64_t expected_kv = 8ull * 2ull * KV_PAGE_CELLS * MQA::D * sizeof(uint16_t);
+  const uint64_t expected_idx = (cards == 2 || context > MQA::budget)
+                                    ? 8ull * KV_PAGE_CELLS * 128ull * sizeof(uint16_t)
+                                    : 0;
+  EXPECT(pb == expected_kv + expected_idx, "unexpected kv_page_bytes: got %llu expected %llu",
+         (unsigned long long)pb, (unsigned long long)(expected_kv + expected_idx));
+  const uint32_t pages[] = {0, cards == 2 ? 3u : 2u};
+  std::vector<uint8_t> src(2 * pb), dst(2 * pb);
+  for (size_t i = 0; i < src.size(); ++i) src[i] = uint8_t((i * 131 + 7) & 0xff);
+  m.write_pages(pages, 2, src.data());
+  m.read_pages(pages, 2, dst.data());
+  EXPECT(dst == src, "kv disk round-trip mismatch (cards=%u ctx=%u)", cards, context);
+  bool threw = false;
+  try {
+    const uint32_t bad = m.kv_pages();
+    m.read_pages(&bad, 1, dst.data());
+  } catch (const std::runtime_error &) {
+    threw = true;
+  }
+  EXPECT(threw, "read_pages accepted out-of-range page");
+}
+
+void streamed_roundtrip(uint32_t cards, uint32_t context, bool staged) {
+  ze::Runtime rt(cards);
+  ze::Library lib(rt);
+  Residency weights(rt, {}, {});
+  Mixers::Backing backing;
+  HostSlab slab;
+  constexpr uint32_t source = 2046, tail = 2047, dest = 2044;
+  const uint32_t shared[] = {source, tail};
+  const uint32_t mapped[] = {dest, tail};
+  std::vector<uint8_t> expected;
+  for (bool wake : {false, true}) {
+    Mixers m(rt, lib, weights, context, 8, 2, 2048, false, false, 8, cards);
+    const auto bytes = m.host_bytes();
+    if (!wake && staged) {
+      slab = {static_cast<uint8_t *>(rt.alloc_host(bytes)), bytes, bytes, HostPoolTag::kv};
+      const size_t pitch = m.pages_per_slot() * KV_PAGE_CELLS * (2 * MQA::D + 128) * sizeof(uint16_t);
+      for (uint32_t c = 0; c < cards; ++c) backing.staging[c] = static_cast<uint16_t *>(rt.alloc_host(pitch));
+      forbidden = uintptr_t(slab.base());
+      forbidden_end = forbidden + bytes;
+    }
+    backing.storage.slab = staged ? &slab : nullptr;
+    m.init_kv_host(backing);
+    EXPECT(m.staged() == staged, "wrong staging mode");
+    EXPECT(!staged || slab.used_bytes() == bytes, "incorrect KV slab budget");
+    m.set_pages(0, 0, shared, 2);
+    m.set_pages(1, 0, mapped, 2);
+    const size_t page = m.kv_page_bytes();
+    if (!wake) {
+      std::vector<uint8_t> data(2 * page), zeros(page);
+      for (size_t i = 0; i < data.size(); ++i) data[i] = uint8_t(1 + i % 251);
+      m.write_pages(shared, 2, data.data());
+      m.write_pages(&dest, 1, zeros.data());
+      m.kvs_claim(0, 1, 4);
+      m.kvs_claim(1, 2, 4);
+      m.copy_page(dest, source, 2);
+      m.kvs_drop(0, 2);
+      m.kvs_claim(1, 2, 1);
+      expected = data;
+      // Disk order is layer, plane, then four cells. Only the first two cells of each plane move.
+      const auto key = KV_PAGE_CELLS * MQA::D * sizeof(uint16_t);
+      for (size_t i = 0; i < page; i += page / 8) {
+        std::fill_n(expected.data() + i + key / 2, key / 2, 0);
+        std::fill_n(expected.data() + i + key + key / 2, key / 2, 0);
+        const auto index = page / 8 - 2 * key;
+        std::fill_n(expected.data() + i + 2 * key + index / 2, index / 2, 0);
+      }
+      std::vector<uint8_t> original(2 * page);
+      m.read_pages(shared, 2, original.data());
+      EXPECT(original == data, "COW changed a shared page");
+    }
+    std::vector<uint8_t> current(2 * page);
+    m.read_pages(mapped, 2, current.data());
+    EXPECT(current == expected, "streamed page mismatch (cards=%u staged=%d wake=%d)", cards, staged, wake);
+    std::vector<uint8_t> a, b;
+    m.state_hash(0, 2, &a);
+    m.state_hash(1, 2, &b);
+    EXPECT(!a.empty() && a == b, "COW changed a valid prefix");
+  }
+  if (staged) {
+    forbidden = forbidden_end = 0;
+    rt.free(slab.base());
+    for (uint32_t c = 0; c < cards; ++c) rt.free(backing.staging[c]);
+  } else {
+    for (const auto &p : backing.storage.planes) rt.free(p.data);
+  }
+}
+
+void dense_vm_pages() {
+  ze::Runtime rt(1);
+  ze::Library lib(rt);
+  Residency weights(rt, {}, {});
+  Mixers m(rt, lib, weights, MQA::budget, 8, 1, 0, true);
+  EXPECT(m.vm_kv_regions(0).size() == 16, "dense attention needs only K and V");
+  const size_t expected = 8 * 2 * KV_PAGE_CELLS * MQA::D * sizeof(uint16_t);
+  EXPECT(m.kv_page_bytes() == expected, "wrong dense KV page size");
+  std::vector<uint16_t> a(8 * GDP::E);
+  attention.clear();
+  m.run(0, 0, 1, false, a.data(), a.data());
+  EXPECT(attention.size() == 2 && attention.front() == "attn_split", "missing dense attention");
+  const uint32_t src = 0, dst = 1;
+  std::vector<uint8_t> page(expected), copy(expected);
+  for (size_t i = 0; i < expected; ++i) page[i] = uint8_t(i / (MQA::D * sizeof(uint16_t)) + 1);
+  m.write_pages(&src, 1, page.data());
+  m.copy_page(dst, src, KV_PAGE_CELLS);
+  m.read_pages(&dst, 1, copy.data());
+  EXPECT(copy == page, "dense VM page copy mismatch");
+  EXPECT(m.state_hash(0, 1).page_bytes == expected, "missing dense KV audit data");
+  for (const auto &r : m.vm_kv_regions(0)) rt.free(r.va);
+}
+
+void vm_kv_regions_check() {
+  ze::Runtime rt(2);
+  ze::Library lib(rt);
+  Residency weights(rt, {}, {});
+  Mixers m(rt, lib, weights, 4096, 64, 1, 0, true);
+  EXPECT(m.vm_kv_specs().size() == 24, "expected 8 layers x (K, V, index) VM regions, got %zu",
+         m.vm_kv_specs().size());
+  EXPECT(m.vm_kv_regions(0).size() == 24 && m.vm_kv_regions(1).size() == 24, "card region count mismatch");
+  for (uint32_t c = 0; c < 2; ++c)
+    for (const auto &r : m.vm_kv_regions(c)) {
+      EXPECT(r.va != nullptr && r.fixed > 0, "invalid VM region");
+      rt.free(r.va);
+    }
 }
 
 void stuck_teardown() {
@@ -258,7 +418,6 @@ void stuck_teardown() {
 }  // namespace engine::nemochonk
 
 int main() {
-  unsetenv("NANO_ATTN_FP32");
   engine::nemochonk::exchanges(true, true);
   engine::nemochonk::exchanges(false, false);
   engine::nemochonk::exchanges(false, true);
@@ -267,8 +426,17 @@ int main() {
   engine::nemochonk::live_cells(2048, 8192);
   engine::nemochonk::live_cells(2052, 10240);
   for (auto cards : {1u, 2u}) {
-    engine::nemochonk::packed_writer(cards, false);
-    engine::nemochonk::packed_writer(cards, true);
+    engine::nemochonk::packed_writer(cards);
   }
+  engine::nemochonk::kv_disk_roundtrip(1, 2048);
+  engine::nemochonk::kv_disk_roundtrip(1, 4096);
+  engine::nemochonk::kv_disk_roundtrip(2, 4096);
+  for (bool staged : {false, true}) {
+    engine::nemochonk::streamed_roundtrip(1, 2048, staged);
+    engine::nemochonk::streamed_roundtrip(1, 4096, staged);
+    engine::nemochonk::streamed_roundtrip(2, 4096, staged);
+  }
+  engine::nemochonk::dense_vm_pages();
+  engine::nemochonk::vm_kv_regions_check();
   engine::nemochonk::stuck_teardown();
 }

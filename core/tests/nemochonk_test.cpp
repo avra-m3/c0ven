@@ -9,6 +9,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "api/model.h"
@@ -37,12 +38,32 @@ void check_factory_params(const std::filesystem::path &dir) {
              "invalid %s passed parameter checks: %s", key, e.what());
     }
   };
+  auto alternative = source;
+  alternative.params.object.at("hidden_dim").number = 8192;
+  alternative.params.object.at("vocab_size").number = 131072;
+  EXPECT(engine::nemochonk::matches_model(alternative), "rejected a smaller aligned head and FFN");
+  alternative.params.object.at("vocab_size").number++;
+  EXPECT(!engine::nemochonk::matches_model(alternative), "accepted an uneven vocabulary split");
+  auto &pattern = source.params.object.at("hybrid_layer_pattern").string;
+  std::swap(pattern[1], pattern[2]);
+  reject("hybrid_layer_pattern");
+  std::swap(pattern[1], pattern[2]);
   auto &topk = source.params.object.at("dsa").object.at("topk").number;
   const auto original = topk;
   topk = 1;
   reject("dsa.topk");
   std::printf("Nano factory rejected dsa.topk=%g\n", topk);
   topk = original;
+  auto &length = source.params.object.at("max_position_embeddings");
+  for (const char *bad : {"null", "false", "0", "1.5", "4294967296"}) {
+    length = engine::parse_json(bad);
+    reject("max_position_embeddings");
+  }
+  length = engine::parse_json("1048576");
+  auto &flag = source.params.object.at("dsa").object.at("fp8_indexer");
+  flag = engine::parse_json("1");
+  reject("dsa.fp8_indexer");
+  flag = engine::parse_json("true");
   auto &retention = source.params.object.at("residual").object.at("wide_residual").object.at("retention").object;
   for (const char *bad : {"null", "false", "\"0.1\"", "1e100"}) {
     retention.at("max_forget") = engine::parse_json(bad);
@@ -221,7 +242,7 @@ int main() {
       engine::open_model(input, {});
       EXPECT(false, "unexpected engine for %s", input.c_str());
     } catch (const std::runtime_error &e) {
-      EXPECT(std::string(e.what()) == "Nano requires a measured routing profile", "%s", e.what());
+      EXPECT(std::string(e.what()) == "Nano requires a placement plan", "%s", e.what());
     }
   }
   std::puts("Nano: text inventory, packed expert pread and factory profile requirement passed");

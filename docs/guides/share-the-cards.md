@@ -7,6 +7,9 @@ Asleep, the engine gives back the cards' memory and keeps its RAM, so a wake loa
 0.38-0.72 s and a wake 14.2-20.7 s ([the record](../measurements/MEASUREMENTS.md#2026-10-17-sleep-and-wake)).
 The design is [ADR-0032](../adr/0032-sleep-the-front-end-stays-the-engine-keeps-the-arena.md).
 
+To give back some cards while requests continue, use [the live card API](../API.md#change-the-active-cards).
+Keep the lease and wait for the specific card's release before assigning it elsewhere.
+
 ## You need
 
 - The model files, laid out as in [MODEL_FILES.md](../MODEL_FILES.md).
@@ -44,8 +47,9 @@ go to it, and `docker logs c0ven` shows the sleep.
 
 ## If it does not work
 
-- While the engine sleeps or loads, `/health` and every request get 503, so only a lease wakes it.
-- If the lease's connection ends without a sleep, the engine goes to sleep on its own.
+- While the engine sleeps or loads, `/health` and generation requests get 503. A lease or `/admin/wake` wakes it.
+- The engine sleeps when the last lease disconnects. An explicit sleep ends all current leases. A lease that
+  arrives during that sleep waits for it to finish, then wakes the engine.
 - A sleep lets running requests go on for `--drain-timeout` seconds (30 by default), then cancels them.
 - Asleep, the engine still holds its experts in RAM, about 20 GiB, the image encoder's 0.90 GB when it has one, and
   0.32 GiB of VRAM a card. `--sleep-mode exit` gives the RAM back, and each wake is then a full load. Sleeping beside

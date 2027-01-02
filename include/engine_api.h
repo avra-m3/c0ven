@@ -23,7 +23,7 @@ extern "C" {
 #define ENGINE_API
 #endif
 
-#define ENGINE_API_VERSION 30
+#define ENGINE_API_VERSION 34
 #define ENGINE_MAX_CARDS 8
 
 typedef enum {
@@ -36,13 +36,25 @@ typedef enum {
 
 typedef struct engine_ctx engine_ctx;
 
+/* One active card. pci is a NUL-terminated PCI BDF, e.g. "0000:03:00.0". At open only,
+ * leave every address empty to use enumeration order. limit caps reported bytes before reserve
+ * (0: no additional cap). ff is the local expert hidden width, keys the number of recurrent
+ * key groups and vocab the number of output rows. Zero requests equal division on that axis.
+ * Within a pair both counts must be positive and cover the axis, or both must be zero. group_id
+ * is 1-based in layer order, with devices in input order within a group. All zero selects automatic grouping. */
+typedef struct {
+  char pci[16];
+  uint64_t limit;
+  uint32_t ff, keys, vocab, group_id;
+} engine_rank;
+
 /* What open loads and allocates. Zero means the default given here. */
 typedef struct {
   const char *model_path;      /* the first shard of the GGUF */
   uint32_t slots;              /* sequences resident at once; default 1, at most 8 decode together */
   uint32_t max_ctx;            /* positions per sequence, a multiple of 4; default 32768 */
   uint32_t max_cards;          /* 1 to ENGINE_MAX_CARDS; 0: up to ENGINE_MAX_CARDS */
-  int32_t experts_per_layer;   /* experts cached on the cards per layer; negative or 0 with the flag: as many as fit */
+  int32_t experts_per_layer;   /* cap per layer with EXPERTS_SET, 0 caches none; negative or flag absent: no cap */
   uint32_t cpu_threads;        /* the CPU's expert workers, the engine thread among them; default 16 */
   uint32_t flags;              /* ENGINE_CONFIG_* */
   uint64_t reserve_bytes;      /* device memory per card the core does not count on; default 1 GiB */
@@ -50,15 +62,17 @@ typedef struct {
                                   turns the prompt path off */
   uint32_t checkpoints;        /* slot checkpoints held in host memory, each a slot's fixed state; 0: none */
   const char *routing_profile; /* the profile that chooses the cached experts; null: the engine's own */
-  const char *mtp_dir;         /* drafter directory (docs/MODEL_FILES.md); null or empty: no drafting */
-  /* Draft layer's proposal limit per slot per round, 1-7; 0: default (MTP 3, DFlash 2 up to 7). A lone writer's lookup
-     may exceed this limit, up to 7 (ADR-0041). For DFlash 2 a nonzero limit disables early lookup and confidence-based
-     prefix selection for a lone writer. Shared rounds then pool timings across writer counts, price CPU expert misses
-     per row and can skip drafting without two plain-step timings or a predicted 2% speed gain. */
+  const char *mtp_dir;         /* drafter file or directory (docs/MODEL_FILES.md); null or empty: no drafting */
+  /* Draft layer's proposal limit per slot per round, 1-7; 0: default (MTP 3, DFlash 2 requests 7 for a lone writer).
+     For DFlash 2 a nonzero limit disables early lookup and adaptive verification for a lone writer. Ordinary
+     lookup may still offer up to 7 drafts (ADR-0041). Shared rounds then pool timings across writer counts, price CPU
+     expert misses per row and can skip drafting without two plain-step timings or a predicted 2% speed gain. */
   uint32_t draft_max;
-  float draft_min_p;           /* a draft is the request's sampler's pick from the drafter's candidates; drafting
-                                  stops at one whose probability under the sampler is below this; default 0.5 */
-  const char *vision_path;     /* the image encoder's file (the mmproj GGUF); null: no images. Needs the prompt path */
+  /* A pick below this sampler probability stops the proposal. A positive value is strict. Nonpositive values
+     use the provider's default. Only with zero can a lone full-vocabulary DFlash writer adaptively verify
+     the first pick below a default floor of 0.5. */
+  float draft_min_p;
+  const char *vision_path;     /* mmproj GGUF or Nano indexed checkpoint; null: no images. Needs the prompt path */
   uint32_t kv_pages;           /* the KV cache's pages of 4 cells, rounded up to a multiple of page_classes;
                                   default: slots x the context's */
   uint32_t kv_resident_cells;  /* K and V cells per slot kept in VRAM, the rest in host memory (ADR-0008 item 3);
@@ -72,6 +86,14 @@ typedef struct {
   uint64_t checkpoint_huge_bytes;  /* bytes of the host's reserved huge pages allowed for slot checkpoints; 0: none */
   uint64_t huge_fallback_bytes;    /* with LIMIT_HUGE_FALLBACK, combined ordinary bytes allowed if requested KV
                                       or checkpoint slabs fail, including on wake; 0 forbids fallback */
+  uint64_t card_memory_bytes;      /* cap on each card's reported bytes before reserve_bytes; 0: no cap */
+  /* Optional caps on experts kept in RAM per routed layer, in checkpoint order. Borrowed for engine_open.
+     Others outside VRAM are read from the checkpoint. Null with count 0 leaves placement to the model.
+     A nonzero count must match the number of routed layers. */
+  const uint32_t *host_experts;
+  uint32_t host_expert_layers;
+  uint32_t arena_huge_pieces; /* 1 GiB pieces allowed for HUGETLB; 0 uses all available pieces when enabled */
+  const engine_rank *ranks; /* max_cards entries borrowed until open returns; null uses native defaults */
 } engine_config;
 
 #define ENGINE_CONFIG_EXPERTS_SET 1u  /* experts_per_layer is meaningful, 0 included */
@@ -89,10 +111,57 @@ typedef struct {
                                          last, the rest in the process's own memory; the log says how many pieces */
 #define ENGINE_CONFIG_LIMIT_HUGE_FALLBACK 64u  /* enforce huge_fallback_bytes before pinning; otherwise unlimited */
 
-/* Allow Qwen4 builds with staged vision weights up to 1 GiB of spare reserved huge pages.
-   When unset or the slab cannot be mapped, the packed weights stay in pinned host memory. */
+/* With ENGINE_STREAM_VISION_WEIGHTS, allow spare reserved pages for image weights (Qwen up to 1 GiB,
+   Nano up to 4 GiB). Without the slab Qwen pins its stages; Nano uses ordinary host memory. */
 #define ENGINE_CONFIG_HUGETLB_VISION 128u
-#define ENGINE_CONFIG_FIXED_WORK 256u  /* single-request checks: fixed window costs and swap intervals, no idle swaps */
+/* Single-request checks: fixed window costs and swap intervals, no idle swaps, early lookup or adaptive verification. */
+#define ENGINE_CONFIG_FIXED_WORK 256u
+
+/* One active rank. Layer and tensor ranges are half-open, in logical order. Layers are
+ * checkpoint blocks. keys counts recurrent key groups, q and kv attention heads (a
+ * replicated head has the same range on both ranks). Missing projections have empty ranges.
+ * ff describes cached expert channels. In Qwen pairs with unequal ff widths, each rank
+ * stages the other rank's ff range for uncached prompt experts.
+ * peer is one for direct exchange. cached_experts counts IDs in the group. expert_bytes
+ * and host_expert_bytes count this rank's share of resident experts on the device and
+ * in RAM, excluding padding, vacant slots and scratch. These are placement-time values. */
+typedef struct {
+  uint32_t group, rank, layers_first, layers_end;
+  uint32_t ff_first, ff_end, keys_first, keys_end;
+  uint32_t q_first, q_end, kv_first, kv_end, vocab_first, vocab_end;
+  uint32_t peer, cached_experts;
+  uint64_t expert_bytes, host_expert_bytes;
+} engine_partition;
+
+/* High-water marks in bytes during a successful move. device_bytes is the overlapping device
+ * allocation on each target PCI address, in target order. host_bytes counts additional ordinary
+ * workspace (including recovery and staging); pinned_bytes is its driver and locked arena part.
+ * direct_bytes counts device copies, including its peer_bytes subset written across a verified
+ * link. Other device copies go through host staging and count toward bounced_bytes. */
+typedef struct {
+  uint64_t device_bytes[ENGINE_MAX_CARDS];
+  uint64_t host_bytes, pinned_bytes, direct_bytes, bounced_bytes, peer_bytes;
+} engine_migration;
+
+/* Arrays are borrowed until engine_reshard returns. ranks[cards] selects distinct PCI addresses.
+ * pages is the new pool size, classes the widest group, resident the streamed ring in cells per slot
+ * (zero for device KV). page_map[old_pages] maps each live physical page exactly once; ENGINE_NO_PAGE
+ * marks free pages. Keep references from checkpoints as well as admitted slots. gpu and host are
+ * optional arrays of banks expert counts in routed layer order. arena_huge_pieces caps the number
+ * of 1 GiB arena pieces on reserved pages. workspace bounds additional ordinary RAM in bytes.
+ * kv_huge_bytes, checkpoint_huge_bytes and huge_fallback_bytes have the same units and meaning
+ * as on open. If provided, stats is written on success only, and must outlive the call. */
+typedef struct {
+  const engine_rank *ranks;
+  uint32_t cards, pages, classes, resident;
+  const uint32_t *page_map;
+  uint32_t old_pages, banks;
+  const uint32_t *gpu, *host;
+  uint32_t arena_huge_pieces;
+  uint64_t workspace;
+  uint64_t kv_huge_bytes, checkpoint_huge_bytes, huge_fallback_bytes;
+  engine_migration *stats;
+} engine_target;
 
 /* What open reports. */
 typedef struct {
@@ -110,7 +179,7 @@ typedef struct {
   uint32_t max_step_rows;      /* rows a round's window of several slots holds at most, drafts included; a plan has
                                   ENGINE_MAX_STEP_SLOTS decode slots at most */
   uint32_t drafting;           /* 1: a plan whose decode slots all write runs a round of drafts verified in a window */
-  uint32_t image_tokens_max;   /* the most tokens an image may have; 0: no images */
+  uint32_t image_tokens_max;   /* maximum projected rows per image, excluding row ends; 0: no images */
   uint32_t kv_pages;           /* the KV cache's pages */
   uint32_t pages_per_slot;     /* logical pages a slot can map: the context's, rounded up to a multiple of page_classes */
   double host_read_bytes_per_s; /* the CPU workers' read of the arena at open, bytes a second; 0: not measured */
@@ -130,7 +199,7 @@ typedef struct {
                                   one way (all experts cached, or a model with one path) */
   uint32_t decode_weight;      /* what a decode token is worth in prompt rows when the scheduler sizes a prompt piece
                                   beside writers; 0: decode does not count */
-  uint64_t ngram_cache_rows;   /* rows the n-gram table's cache holds */
+  uint64_t ngram_cache_rows;   /* rows in the file-backed table's cache; zero for a RAM table */
   uint64_t ngram_huge_bytes;   /* the n-gram table's or its cache's bytes in reserved huge pages */
   uint32_t page_classes;       /* KV page pool classes: logical page i maps to p with p % page_classes == i % page_classes */
   uint32_t private_prefix_tail; /* 1: the model rewrites the last cell of a reused prefix. Give each slot its own
@@ -140,6 +209,10 @@ typedef struct {
   uint64_t kv_huge_bytes;           /* payload bytes of streamed target KV backed by reserved huge pages */
   uint64_t checkpoint_huge_bytes;   /* payload bytes of slot checkpoints backed by reserved huge pages */
   uint64_t huge_pages_mapped_bytes; /* total reserved huge page bytes currently mapped across the host pool */
+  uint32_t image_patch_bytes;  /* bytes per RGB patch per frame; 0 without an encoder */
+  uint32_t image_merge;        /* patches per side of one projected row; 0 without an encoder */
+  engine_partition placement[ENGINE_MAX_CARDS]; /* in active card order */
+  uint32_t release_confirmed; /* engine_reshard only: 1 when the old context and allocations are gone */
 } engine_info;
 
 /* A request's sampling and stopping, copied once by admit. The core samples in llama.cpp's order: penalties, top-k,
@@ -269,7 +342,8 @@ typedef struct {
   uint64_t step_ns;
   uint64_t step_misses;        /* experts the CPU computed in them */
   uint64_t step_layers_missed; /* layers with a miss, summed over them */
-  uint64_t undrafted_steps;    /* of the steps, with drafting on, those whose rows were all writing: no slot had a draft */
+  uint64_t undrafted_steps;    /* steps with drafting on, all rows writing and no drafts verified; a proposal
+                                  may have been made */
   uint64_t rounds;             /* draft rounds: windows that verified drafts, of one slot or several */
   uint64_t round_rows;
   uint64_t round_ns;
@@ -291,7 +365,7 @@ typedef struct {
   uint64_t checkpoints_taken;
   uint64_t restores;
   uint64_t ngram_rows;         /* the n-gram table's rows asked for (ADR-0015) */
-  uint64_t ngram_hits;         /* of them, served by its cache */
+  uint64_t ngram_hits;         /* of them, served by the RAM table or its row cache */
   uint64_t ngram_reads;        /* rows read from the SSD */
   uint64_t experts_cached;     /* experts cached per layer at the last plan's end, the mean over the layers */
   uint64_t experts_floor;      /* the fewest the load keeps room for, whatever the KV pool holds (ENGINE_CONFIG_SHARE_KV) */
@@ -308,21 +382,20 @@ typedef struct {
   uint64_t layer_drafts_6;
   uint64_t layer_drafts_7;
   uint64_t layer_accepted_1;   /* of layer_accepted, those at position 1, ... 7: accepted_n / drafts_n is the share
-                                  of runs that verified n drafts whose first n were all accepted */
+                                  of runs that verified at least n drafts whose first n were all accepted */
   uint64_t layer_accepted_2;
   uint64_t layer_accepted_3;
   uint64_t layer_accepted_4;
   uint64_t layer_accepted_5;
   uint64_t layer_accepted_6;
   uint64_t layer_accepted_7;
-  uint64_t layer_stop_max;     /* of layer_runs, those whose drafting reached the most a slot drafts (draft_max, at
-                                  most 7) */
+  uint64_t layer_stop_max;     /* of layer_runs, those that reached draft_max, including by verifying a pick
+                                  below the floor at that limit */
   uint64_t layer_stop_share;   /* those that reached the fewer rows the round's share gave the slot, or whose window
                                   held fewer rows than its drafts */
-  uint64_t layer_stop_p;       /* those that stopped at a draft below draft_min_p; the rest stopped at the context's
-                                  end or the slot's pages */
-  uint64_t layer_stop_choice;  /* the core chose a shorter verification prefix or a draft count below both
-                                  draft_max and the slot's share of the rows */
+  uint64_t layer_stop_p;       /* those that stopped at a pick below the probability floor */
+  uint64_t layer_stop_choice;  /* runs cut below the slot's share or shortened by the solo verifier,
+                                  or with a below-floor pick before draft_max; plain steps are not layer runs */
   uint64_t plan_hash;          /* FIXED_WORK only: ordered timing records since open, without their times; else 0 */
 } engine_stats;
 
@@ -347,13 +420,13 @@ ENGINE_API engine_status engine_open(const engine_config *config, engine_info *i
 ENGINE_API engine_status engine_admit(engine_ctx *e, uint32_t slot, const engine_settings *settings, const int32_t *prompt,
                            uint32_t n_prompt);
 
-/* An image, or a pair of a video's frames, in an admitted prompt (docs/spec/MODEL_VISION.md). Its block of
- * grid_h * grid_w / 4 tokens starts at prompt index first; the prompt holds the image token there, or the video token
- * for a pair of frames. pixels: grid_h x grid_w patches in the encoder's order (merge windows row-major, each window's
- * four patches row-major), each frames x 768 bytes of 8-bit RGB, frame, channel, row, column. */
+/* At prompt index first, grid_h / image_merge rows of grid_w / image_merge image or video tokens.
+ * Qwen: contiguous. Nano: image token 10 only; each row ends in token 12, or 13 for the last row.
+ * pixels: grid_h x grid_w patches in row-major merge windows, each window's patches row-major.
+ * Each patch has frames x image_patch_bytes bytes of RGB8, frame, channel, row, column. */
 typedef struct {
   uint32_t first;
-  uint32_t grid_h, grid_w;     /* in patches of 16 pixels, both even */
+  uint32_t grid_h, grid_w;     /* in patches, both positive multiples of engine_info.image_merge */
   uint32_t frames;             /* 1: a still image; 2: a pair of a video's frames (section 6) */
   const uint8_t *pixels;
 } engine_image;
@@ -361,14 +434,14 @@ typedef struct {
 /* Gives an admitted slot the images and frame pairs of its prompt, in order, their blocks apart: they set the positions of every
  * prompt token from the first image on, and the encoder turns each into its block's rows when the prompt reaches
  * it. Copies the pixels, which the engine thread gives the model with admit's reset. Before the slot's first plan, and
- * before restore; at most image_tokens_max tokens an image. */
+ * before restore; at most image_tokens_max projected rows an image. */
 ENGINE_API engine_status engine_admit_images(engine_ctx *e, uint32_t slot, const engine_image *images, uint32_t n);
 
 /* Frees a slot. A slot named in a plan still queued is skipped. */
 ENGINE_API engine_status engine_release(engine_ctx *e, uint32_t slot);
 
-/* Queues a step plan. Does not wait. BAD_ARGUMENT if a page change breaks the rules above, counting the changes of
- * the plans queued before it. */
+/* Queues a step plan. Does not wait. BAD_ARGUMENT for an out-of-range slot or a page change that breaks
+ * the rules above, counting the changes of the plans queued before it. */
 ENGINE_API engine_status engine_submit(engine_ctx *e, const engine_step_plan *plan);
 
 /* Moves up to cap events into buf; *n receives how many. Does not wait. */
@@ -431,6 +504,15 @@ ENGINE_API engine_status engine_read_slot_stats(engine_ctx *e, uint32_t slot, en
  * are empty. Sleeping twice does nothing. */
 ENGINE_API engine_status engine_sleep(engine_ctx *e);
 
+/* Run between submissions on the control thread. Wait for queued work and keep admitted slots,
+ * events, logical sequence state and checkpoints. Serialize with other control calls and close.
+ * ENGINE_OK publishes info; only info->release_confirmed confirms release of omitted cards.
+ * A recoverable error retains the old layout. If teardown fails after publication, the new layout
+ * is active but the caller must not reuse omitted devices. If discarding a failed target also fails,
+ * the original layout stays active. Either cleanup failure prevents further changes on this engine.
+ * Never physically disconnect a card while this call is running. */
+ENGINE_API engine_status engine_reshard(engine_ctx *e, const engine_target *target, engine_info *info);
+
 /* Loads the cards again, with the experts they cached when the engine slept, and pins the checkpoints. Blocks until
  * ready; info, if not null, receives what open reported, with this load's device bytes and seconds. On failure the
  * engine stays asleep. Waking an engine that is awake only fills info. */
@@ -461,6 +543,8 @@ typedef struct {
   int32_t pcie_width;          /* lanes; -1: unknown */
   uint32_t host_flag_polling;  /* nonzero if the card can wait for host flags during decode */
   int64_t pcie_bytes_per_s;    /* -1: unknown */
+  uint64_t vm_block_bytes;     /* allocation granularity for cache blocks on this card, bytes */
+  uint32_t peer_mask;           /* bit i: driver reports bidirectional access to entry i, before the load's tests */
 } engine_card;
 
 /* Lists the cards without opening an engine: up to cap of them into cards (which may be null), and how many there are

@@ -20,7 +20,11 @@
 
 static inline float silu(float x) { return x / (1.0f + exp(-x)); }
 
-#ifndef HAS_UNIT_RAW
+#if defined(ENGINE_HPG) && !defined(LAYOUT_FILE) && QG_WIDTH == 64
+#define PACK_DENSE
+#endif
+
+#if !defined(HAS_UNIT_RAW) || defined(PACK_DENSE)
 // The 32 values of a unit as 16 pairs of fp16 in their own order: b0 for values 0-15, b1 for 16-31.
 static inline void unit_to_f16(const uint w[8], float lo, float hi, float mn, float mh, int8 *b0, int8 *b1) {
   uint p[16];
@@ -41,6 +45,22 @@ static inline void decode_pairs_own(__global const uchar *W, ulong n, ulong k, u
   float lo, hi, mn, mh;
   decode_unit(W, n, k, s, w, &lo, &hi, &mn, &mh GRID_ARG);
   unit_to_f16(w, lo, hi, mn, mh, &b[0], &b[1]);
+}
+#endif
+
+#ifdef PACK_DENSE
+// Rows come in full groups of eight. Each lane writes one row of two successive DPAS B tiles.
+REQD_XMX_SG __kernel void dequant_packed(__global const uchar *W, uint rows, uint bpr, uint units,
+                                        __global uint *out, __global const uchar *grids) {
+  LOAD_GRID(grids)
+  const uint u = get_group_id(0) * QG_SG + sg_id();
+  if (u >= units) return;
+  const uint group = get_group_id(1), r = group * 8 + sg_lane();
+  int8 b[2];
+  decode_pairs_own(W, (ulong)rows * bpr, (ulong)r * bpr + u / UNITS_PER_BLOCK, u % UNITS_PER_BLOCK, b GRID_ARG);
+  __global uint *dst = out + ((ulong)group * units + u) * 128;
+  xmx_pack_tile(dst, b[0]);
+  xmx_pack_tile(dst + 64, b[1]);
 }
 #endif
 
@@ -89,19 +109,21 @@ static inline __global const uchar *tile_base(__global const uchar *base, ulong 
 // (fp16, ldx apart, 2,560 wide), in the gate type's pair order (quant_pairs_sigma); h goes to the same rows of H (fp16,
 // rows wide), in the down type's order: sigma if hsigma. gate and up are rows x K slices of bpr blocks per row, up_off
 // bytes apart. A tile of up to MOE_TILE / 2 assignments takes half the dpas calls and loads of X.
-static inline void gate_up_tile(MoeTile t, __global const uchar *G, __global const uchar *U, uint rows, uint bpr,
+static inline void gate_up_tile(uint group, MoeTile t, __global const uchar *G, __global const uchar *U, uint rows, uint bpr,
                                 __global const ushort *X, uint K, uint ldx, __global half *H, uint hsigma,
                                 const uint nt GRID_PARAM XMX_QGEMM_SLM_PARAM) {
   const uint lane = sg_lane();
-  const uint r0 = (get_group_id(0) * QG_SG + sg_id()) * XMX_LANES, r = r0 + lane;
+  const uint r0 = (group * QG_SG + sg_id()) * XMX_LANES, r = r0 + lane;
   const uint rr = min(r, rows - 1);
   const ulong n = (ulong)rows * bpr;
   float8 ag[MT], au[MT];
   __attribute__((opencl_unroll_hint)) for (uint i = 0; i < nt; i++) ag[i] = au[i] = (float8)0.0f;
   const uint units = K / 32;
 #ifdef HAS_KBLOCK_RAW
+#if !defined(ENGINE_HPG) || QTYPE == QT_Q6_K
   kblock_t bg = kblock_load(G, n, (ulong)rr * bpr, 0), bu = kblock_load(U, n, (ulong)rr * bpr, 0);
   uint8 qg = kqs_load(G, n, (ulong)rr * bpr, 0), qu = kqs_load(U, n, (ulong)rr * bpr, 0);
+#endif
 #elif defined(HAS_BLOCK_RAW)
   uint8 bg = block_raw(G, n, (ulong)rr * bpr), bu = block_raw(U, n, (ulong)rr * bpr);
   uint8 rg = unit_raw_in(G, n, (ulong)rr * bpr, 0, bg), ru = unit_raw_in(U, n, (ulong)rr * bpr, 0, bu);
@@ -109,6 +131,35 @@ static inline void gate_up_tile(MoeTile t, __global const uchar *G, __global con
   uint8 rg = unit_raw(G, n, (ulong)rr * bpr, 0), ru = unit_raw(U, n, (ulong)rr * bpr, 0);
 #endif
 #ifdef HAS_KBLOCK_RAW
+#if defined(ENGINE_HPG) && QTYPE != QT_Q6_K
+  for (uint u = 0; u < units; u++) {
+    const uint s = u % UNITS_PER_BLOCK;
+    const ulong ku = (ulong)rr * bpr + u / UNITS_PER_BLOCK;
+    XMX_QGEMM_STAGE_A(u, X, K, t.start + t.count, ldx, 32 * u, t.start, nt);
+    {
+      const kblock_t bg = kblock_load(G, n, ku, (s >= 4u) ? 4u : 0u);
+      const uint8 qg = kqs_load(G, n, ku, s);
+      const kscale_t sg = kraw_scale(bg, s);
+      const int8 b0 = kraw_pairs_half(bg, qg, sg, s, 0);
+      __attribute__((opencl_unroll_hint)) for (uint i = 0; i < nt; i++)
+        ag[i] = xmx_dpas_f16(xmx_qgemm_read_a(u, xmx_qg_a, 0, i), b0, ag[i]);
+      const int8 b1 = kraw_pairs_half(bg, qg, sg, s, 1);
+      __attribute__((opencl_unroll_hint)) for (uint i = 0; i < nt; i++)
+        ag[i] = xmx_dpas_f16(xmx_qgemm_read_a(u, xmx_qg_a, 1, i), b1, ag[i]);
+    }
+    {
+      const kblock_t bu = kblock_load(U, n, ku, (s >= 4u) ? 4u : 0u);
+      const uint8 qu = kqs_load(U, n, ku, s);
+      const kscale_t su = kraw_scale(bu, s);
+      const int8 b0 = kraw_pairs_half(bu, qu, su, s, 0);
+      __attribute__((opencl_unroll_hint)) for (uint i = 0; i < nt; i++)
+        au[i] = xmx_dpas_f16(xmx_qgemm_read_a(u, xmx_qg_a, 0, i), b0, au[i]);
+      const int8 b1 = kraw_pairs_half(bu, qu, su, s, 1);
+      __attribute__((opencl_unroll_hint)) for (uint i = 0; i < nt; i++)
+        au[i] = xmx_dpas_f16(xmx_qgemm_read_a(u, xmx_qg_a, 1, i), b1, au[i]);
+    }
+  }
+#else
   for (uint u = 0; u < units; u++) {
     const uint s = u % UNITS_PER_BLOCK;
     const kscale_t sg = kraw_scale(bg, s), su = kraw_scale(bu, s);
@@ -151,6 +202,7 @@ static inline void gate_up_tile(MoeTile t, __global const uchar *G, __global con
     }
     __attribute__((opencl_unroll_hint)) for (uint i = 0; i < nt; i++) au[i] = xmx_dpas_f16(a[i], b, au[i]);
   }
+#endif
 #else
   for (uint u = 0; u < units; u++) {
     xmx_a_t a[2][MT];
@@ -208,15 +260,28 @@ REQD_XMX_SG __kernel void moe_gate_up_t(__global const uchar *base, ulong slot_b
                                         __global const ushort *X, uint K, uint ldx, __global half *H, uint hsigma,
                                         __global const uchar *grids) {
   XMX_QGEMM_SLM
-  if (get_group_id(1) >= *ntiles) return;  // before the grid's barrier: the whole work-group leaves
+  uint group = get_group_id(0), tile = get_group_id(1);
+#ifndef ENGINE_HPG
+  if (tile / 4 < get_num_groups(1) / 4) {
+    const uint i = (tile % 4) * get_num_groups(0) + group;
+    group = i / 4;
+    tile = tile / 4 * 4 + i % 4;
+  }
+#endif
+  if (tile >= *ntiles) return;  // before the grid's barrier: the whole work-group leaves
   LOAD_GRID(grids)
-  MoeTile t = tiles[get_group_id(1)];
+  MoeTile t = tiles[tile];
   __global const uchar *G = tile_base(base, slot_bytes, t);
   __global const uchar *U = G + up_off;
-  if (t.count <= MOE_TILE / 2)
-    gate_up_tile(t, G, U, rows, bpr, X, K, ldx, H, hsigma, MT / 2 GRID_ARG XMX_QGEMM_SLM_ARG);
+#ifndef ENGINE_HPG
+  if (t.count <= 16)
+    gate_up_tile(group, t, G, U, rows, bpr, X, K, ldx, H, hsigma, 2 GRID_ARG XMX_QGEMM_SLM_ARG);
   else
-    gate_up_tile(t, G, U, rows, bpr, X, K, ldx, H, hsigma, MT GRID_ARG XMX_QGEMM_SLM_ARG);
+#endif
+  if (t.count <= MOE_TILE / 2)
+    gate_up_tile(group, t, G, U, rows, bpr, X, K, ldx, H, hsigma, MT / 2 GRID_ARG XMX_QGEMM_SLM_ARG);
+  else
+    gate_up_tile(group, t, G, U, rows, bpr, X, K, ldx, H, hsigma, MT GRID_ARG XMX_QGEMM_SLM_ARG);
 }
 
 // down_tile: moe_down_t for one tile, in nt dpas tiles of 8 assignments. Types with raw_words load the next unit's
@@ -331,6 +396,11 @@ REQD_XMX_SG __kernel void moe_down_t(__global const uchar *base, ulong slot_byte
   LOAD_GRID(grids)
   MoeTile t = tiles[tile];
   __global const uchar *D = tile_base(base, slot_bytes, t) + down_off;
+#ifndef ENGINE_HPG
+  if (t.count <= 16)
+    down_tile(group, t, D, rows, bpr, b0, Hin, K, Y, 2 GRID_ARG XMX_QGEMM_SLM_ARG);
+  else
+#endif
   if (t.count <= MOE_TILE / 2)
     down_tile(group, t, D, rows, bpr, b0, Hin, K, Y, MT / 2 GRID_ARG XMX_QGEMM_SLM_ARG);
   else

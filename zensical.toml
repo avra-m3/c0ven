@@ -3,7 +3,7 @@
 [project]
 site_name = "C0ven"
 site_url = "https://avra-m3.github.io/c0ven/"
-site_description = "An inference engine for Qwen3.8-Flash-Next on two Intel Arc Pro B60s"
+site_description = "A fast local AI engine for Intel Arc cards on Linux"
 repo_url = "https://github.com/avra-m3/c0ven"
 repo_name = "avra-m3/c0ven"
 edit_uri = "edit/main/"

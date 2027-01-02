@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 from engine.api.interface import CORE_RESERVE
-from engine.memory_plan import GIB, MemoryPlan, PlanError, PlanOptions
+from engine.memory_plan import GIB, MIB, MemoryPlan, PlanError, PlanOptions
 from tools import check
 from tools.verify_files import require
 
@@ -19,6 +19,7 @@ class Card:
     """One visible GPU. Physical ID and Level Zero root index must be independently known.
     Vendor is the PCI vendor ID, ip the dotted architecture, memory the engine's reported bytes.
     Discrete and host_flag_polling are observed device and runtime properties.
+    vm_block_bytes is the device allocation granularity; old probes assume 2 MiB.
     """
 
     physical: str
@@ -28,6 +29,7 @@ class Card:
     memory: int
     discrete: bool
     host_flag_polling: bool
+    vm_block_bytes: int = 2 * MIB
 
     @property
     def family(self) -> str:
@@ -119,6 +121,7 @@ def resolve(plan: Plan, inventory: Inventory) -> Target:
     require(len({c.family for c in target.cards}) == 1, "unsupported mixed GPU families")
     for card in target.cards:
         require(type(card.memory) is int and card.memory > 0, "missing GPU capacity")
+        require(type(card.vm_block_bytes) is int and card.vm_block_bytes > 0, "missing VM block size")
         require(type(card.host_flag_polling) is bool, "unknown KV staging path")
     if selection.devices:
         for saved, card in zip(selection.devices, target.cards, strict=True):
@@ -208,6 +211,10 @@ def _capacity(arm: Arm, model: Path, config: str, engine_args: list[str]) -> Mem
     options = PlanOptions(
         cards=len(cards),
         card_vram=sizes,
+        vm_blocks=tuple(c.vm_block_bytes for c in cards),
+        experts_per_layer=args.experts,
+        prompt_chunk=args.prompt_chunk,
+        kv_resident=args.kv_resident,
         usable_vram=min(sizes),
         slots=args.slots,
         context=args.context,
@@ -226,11 +233,11 @@ def _capacity(arm: Arm, model: Path, config: str, engine_args: list[str]) -> Mem
         return result
 
     # Match engine.process: the initial probe can exceed ordinary RAM before slabs move to huge pages.
-    probe = compute(replace(options, host_memory=None) if ram.huge else options)
+    probe = compute(replace(options, host_memory=None, ram_max=None) if ram.huge else options)
     in_ram, huge = process.ngram_placement(args.ngram_ram, replace(probe, options=options), ram.total)
     options = replace(options, ngram_in_ram=in_ram, ngram_hugetlb=huge)
     if ram.huge:
-        pages = replace(probe, options=options).host_page_budget(kv_staged=all(c.host_flag_polling for c in cards))
+        pages = replace(probe, options=options).host_page_budget()
         options = replace(options, kv_hugetlb=pages.kv, checkpoint_hugetlb=pages.checkpoints)
     result = compute(options) if options != probe.options else probe
     if result.host_bytes > ram.ordinary:

@@ -1,11 +1,13 @@
 """Coverage from hand-written check output."""
 
+import json
 from pathlib import Path
 
 import pytest
 
-from tools.check_coverage import Outcome, read_coverage, read_ctest
-from tools.check_evidence import read_evidence
+from tools import check_ctest
+from tools.check_coverage import Outcome, Status, read_coverage, read_ctest
+from tools.check_evidence import Record, read_evidence
 
 
 def test_inventory_and_unknown_selection(tmp_path: Path):
@@ -279,3 +281,60 @@ def test_command_failure_and_omissions(tmp_path: Path):
         "one-card": Outcome("omitted", (5,), "memory limit", tmp_path / "summary.md"),
         "long-two": Outcome("omitted", (3,), "no fixture", tmp_path / "results.jsonl"),
     }
+
+
+def _invocation(step: str) -> Record:
+    root = Path(__file__).parent / "fixtures/checks/suites"
+    rows = read_evidence(root).sources[0].rows
+    return next(row.data for row in rows if row.kind == "note" and row.data["suite"] == step)
+
+
+def _save(path: Path, *rows: Record) -> None:
+    (path / "results.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+
+def test_saved_ctest_blocks_pass_on_wrong_card_count(tmp_path: Path):
+    saved = _invocation("gpu")
+    summary = "ze_smoke_test: expected 2 cards, observed 1"
+    saved["results"]["ze_smoke_test"]["cards"] = 1
+    saved.update(verdict="blocked", summary=summary)
+    _save(tmp_path, saved, {"step": "gpu", "rc": 0, "summary": summary})
+    (tmp_path / "ctest-gpu.log").write_text("1/1 Test #7: ze_smoke_test .... Passed 0.12 sec\n")
+    (source,) = read_evidence(tmp_path).sources
+    coverage = read_coverage(source, {"edges": ["api_test"]})
+    assert coverage.suites["gpu"].status == "blocked"
+    assert coverage.suites["gpu"].tests["ze_smoke_test"] == Outcome(
+        "blocked", (1,), summary, tmp_path / "results.jsonl"
+    )
+    assert coverage.suites["edges"].status == "not_reached"
+
+
+@pytest.mark.parametrize(
+    ("change", "legacy_rc", "status"),
+    [
+        ({"required": []}, 0, "missing_evidence"),
+        ({"selected": ["ze_smoke_test"]}, 0, "missing_evidence"),
+        ({"returncode": 8}, 0, "missing_evidence"),
+        ({}, 8, "failed"),
+        ({"returncode": 8, "verdict": "blocked"}, 8, "blocked"),
+    ],
+)
+def test_saved_ctest_pass_needs_complete_evidence(tmp_path: Path, change: Record, legacy_rc: int, status: str):
+    saved = _invocation("gpu") | change
+    _save(tmp_path, saved, {"step": "gpu", "rc": legacy_rc, "summary": saved["summary"]})
+    (source,) = read_evidence(tmp_path).sources
+    assert read_coverage(source).suites["gpu"].status == status
+
+
+@pytest.mark.parametrize(("output", "status"), [("SUBCASES END", "blocked"), ("SUBCASE img8 failed 0.9 0.9", "failed")])
+def test_saved_encoder_overrides_passing_ctest(tmp_path: Path, output: str, status: Status):
+    ctest = _invocation("edges")
+    ctest["results"]["api_test"] = {"status": "passed"}
+    ctest.update(verdict="pass", returncode=0, summary="3 required tests passed")
+    encoder = check_ctest.encoder("flash-next", ["img8"], f"SUBCASE img8 run\n{output}")
+    _save(tmp_path, encoder, ctest, {"step": "edges", "rc": 0, "summary": ctest["summary"]})
+    (tmp_path / "ctest-edges.log").write_text("1/1 Test #7: encoder_test .... Passed 0.12 sec\n")
+    (source,) = read_evidence(tmp_path).sources
+    suite = read_coverage(source, {"edges": ["encoder_test"]}).suites["edges"]
+    assert suite.status == status
+    assert suite.tests["encoder_test"] == Outcome(status, (1,), encoder["summary"], tmp_path / "results.jsonl")

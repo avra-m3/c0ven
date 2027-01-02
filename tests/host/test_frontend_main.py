@@ -33,34 +33,47 @@ def test_the_native_engine_gets_the_architecture_and_the_table_cache():
     assert argv[argv.index("--table-cache") + 1] == "/tmp/cache"
 
 
+@pytest.mark.parametrize("limit", ["nan", "-2", "0", "inf", str(1 << 34)])
+def test_ram_limit_must_fit_before_starting_engine(limit: str):
+    with pytest.raises(SystemExit):
+        parse_args(["--ram-max", limit])
+
+
+def test_placement_flags_reach_engine(tmp_path: Path):
+    opts = ["--model", str(tmp_path), "--experts", "0", "--prompt-chunk", "0", "--kv-resident", "0", "--ram-max", "12"]
+    parsed = process.parse_args(engine_argv(parse_args([*opts, "--no-vision"]), "qwen4exp")[3:])
+    assert parsed.no_vision
+    assert (parsed.experts, parsed.prompt_chunk, parsed.kv_resident, parsed.ram_max) == (0, 0, 0, 12.0)
+    other = parse_args(["--model", str(tmp_path), "--vision", str(tmp_path), "--kv-resident", "32k"])
+    parsed = process.parse_args(engine_argv(other, "qwen4exp")[3:])
+    assert (parsed.vision, parsed.no_vision, parsed.kv_resident) == (tmp_path, False, 32768)
+
+
 def test_nano_cli(tmp_path: Path):
     for path in (tmp_path, tmp_path / "consolidated.safetensors.index.json", tmp_path / "a.safetensors"):
         args = parse_args(["--model", str(path)])
-        assert (args.context, args.sleep_mode) == (131_072, "exit")
+        assert (args.context, args.sleep_mode) == (0, "keep")
         argv = engine_argv(args, "nemochonk")
         assert argv[argv.index("--model") + 1] == str(path)
         assert argv[argv.index("--arch") + 1] == "nemochonk"
-        assert argv[argv.index("--context") + 1] == "131072"
+        assert argv[argv.index("--context") + 1] == "0"
     base = ["--model", str(tmp_path)]
     assert "--no-draft" in engine_argv(parse_args([*base, "--no-draft"]), "nemochonk")
     assert parse_args([*base, "--context", "4096", "--sleep-mode", "exit"]).context == 4096
-    for option, value in (("--context", "131073"), ("--sleep-mode", "keep"), ("--kv-disk", "/tmp/kv")):
-        with pytest.raises(SystemExit) as exc:
-            parse_args([*base, option, value])
-        assert exc.value.code == 2
+    assert parse_args([*base, "--context", "1048576"]).context == 1_048_576
+    args = parse_args([*base, "--sleep-mode", "keep", "--kv-disk", "/tmp/kv", "--kv-disk-gib", "5"])
+    forwarded = process.parse_args(engine_argv(args, "nemochonk")[3:])
+    assert (args.sleep_mode, forwarded.kv_disk, forwarded.kv_disk_gib) == ("keep", Path("/tmp/kv"), 5.0)
 
 
 @pytest.mark.parametrize(
     "forwarded", [["--engine-arg=--kv-disk=/tmp/kv"], ["--engine-arg=--kv-disk", "--engine-arg=/tmp/kv"]]
 )
-def test_nano_rejects_forwarded_disk_kv(tmp_path: Path, forwarded: list[str], capsys: pytest.CaptureFixture[str]):
-    args = parse_args(["--engine-backend", "mock", "--arch", "nemochonk", *forwarded])
-    assert process.main(engine_argv(args)[3:]) == 1
-    assert capsys.readouterr().out == "ERR - nemochonk does not support --kv-disk\n"
-    with pytest.raises(SystemExit) as exc:
-        parse_args(["--model", str(tmp_path), "--start", "asleep", *forwarded])
-    assert exc.value.code == 2
-    assert "Nano does not support --kv-disk" in capsys.readouterr().err
+def test_nano_accepts_forwarded_disk_kv(tmp_path: Path, forwarded: list[str]):
+    args = parse_args(["--model", str(tmp_path), "--start", "asleep", *forwarded])
+    forwarded_args = process.parse_args(engine_argv(args, "nemochonk")[3:])
+    assert forwarded_args.arch == "nemochonk"
+    assert forwarded_args.kv_disk == Path("/tmp/kv")
 
 
 def test_the_mock_engine_has_no_model_file():

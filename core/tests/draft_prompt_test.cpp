@@ -226,7 +226,6 @@ void lifecycle(bool on) {
   submit(e, 0, 1, 1, true);
   EXPECT((wait_plan(e) == std::vector<Token>{{0, 1, 3}}), "cold reuse");
   if (d) EXPECT((d->resets.back() == std::tuple{0u, uint64_t{3}, 0u}), "nonzero draft origin survived reuse");
-  else EXPECT(!model->provider && model->captured.capacity() == 0, "disabled path allocated capture");
   engine_close(e);
 }
 

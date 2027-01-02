@@ -201,10 +201,15 @@ a time, so that a drop under load usually finds its checkpoint written already
 full, since their checkpoints are still in memory, and none is written when it would push out a checkpoint that is
 only on disk.
 
-The server refuses `--kv-disk` when the model needs a private copy of the last prefix page even when full
-(`private_prefix_tail`). A block's last cell can then depend on the next token, which the block's name leaves out.
+A [live change](API.md#change-the-active-cards) converts the in-memory checkpoints along
+with their pages. A different card count or state layout selects a separate disk folder.
+Returning to the original layout reopens its folder. The size limit applies per folder.
 
-A checkpoint on disk is its running state, 118 MB, and its part of the token cache, 16,224 bytes a token, in files.
+For a model whose last cell depends on the next token, such as Nano with its draft layer, the block name
+includes that next token. The last block of a checkpoint that ends exactly on a block boundary stays in its
+own tail file. See [ADR-0112](adr/0112-disk-block-successor.md).
+
+For Flash-Next a checkpoint on disk is its running state, 118 MB, and its part of the token cache, 16,224 bytes a token, in files.
 The token cache's part is cut into blocks of 1,024 tokens, each named by the tokens up to its end, so the checkpoints
 of one conversation share the blocks of the beginning they share, and each block is written once. A 100K-token
 checkpoint is about 1.8 GB on disk (*estimate*: 102,400 tokens at 16,224 bytes a token plus 118 MB of running state),
@@ -219,9 +224,10 @@ running state cannot be wound back, so a checkpoint on disk serves only a prompt
 memory. Checkpoints shorter than 1,024 tokens, and those with an image before their end, stay off disk.
 
 The folder keeps its checkpoints across restarts of the server, for the same model files, version, card grouping, layer
-ranges and `--context`. For a split GGUF, replacing any shard, including the PLE table, starts a fresh cache. It holds
-`--kv-disk-gib` GiB at most, 64 by default. At a write and when the server starts, the checkpoints used longest ago go
-first. One server uses a folder at a time. The STATS line counts what it holds and its writes and reads (`kv_disk_*`).
+ranges and `--context`. Replacing any GGUF shard, including the PLE table or a separate Nano MTP file, starts a fresh
+cache. The folder holds `--kv-disk-gib` GiB at most, 64 by default. At a write and when the server starts, the
+checkpoints used longest ago go first. One server uses a folder at a time. The STATS line counts what it holds and
+its writes and reads (`kv_disk_*`).
 
 A write or a read holds the cards while it runs: a drop under load whose checkpoint is not on disk yet waits for its
 write, and the running answers wait with it.

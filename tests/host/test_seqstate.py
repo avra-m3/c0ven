@@ -4,7 +4,7 @@ import random
 
 import pytest
 
-from engine.api.interface import PageOp
+from engine.api.interface import PageChange, PageOp
 from engine.seqstate.checkpoints import CheckpointPool
 from engine.seqstate.manager import SeqState, Sequence, pages_for
 from engine.seqstate.pages import HIGH_BLOCK, PagePool, PoolExhausted
@@ -54,16 +54,32 @@ def admit(s: SeqState, prompt: tuple[int, ...], max_new: int) -> Sequence:
     return s.admit(a, prompt, max_new)
 
 
+def test_page_changes_drain_in_order_across_many_plans():
+    s = SeqState(slots=2, pages=4096, checkpoints=2)
+    a = admit(s, (1,) * (4092 * 4), 1)
+    b = admit(s, (2,) * 4, 1)
+    assert s.grow(a.slot, len(a.prompt))
+    assert s.grow(b.slot, len(b.prompt))
+    assert not s.take_changes(0)
+    assert s.pending_changes == 4093
+    s.release(b.slot)
+    changes: list[PageChange] = []
+    while s.pending_changes:
+        changes.extend(s.take_changes(31))
+    assert [change.logical for change in changes] == list(range(4092))
+    assert [change.physical for change in changes] == a.pages
+
+
 def test_admission_reserves_the_prompt_and_a_block():
     s = SeqState(slots=2, pages=16, checkpoints=2)
     prompt = tuple(range(10))
-    admission = s.plan_admission(prompt, max_new=100, ahead=4)
+    admission = s.plan_admission(prompt, max_new=54, ahead=4)
     assert admission is not None
     assert admission.pages == pages_for(14) == 4
     short = s.plan_admission(prompt, max_new=1, ahead=4)
     assert short is not None
     assert short.pages == pages_for(11), "the block stops at max_new"
-    seq = s.admit(admission, prompt, 100)
+    seq = s.admit(admission, prompt, 54)
     assert s.pool.available == 12
     assert s.grow(seq.slot, 14)
     assert (len(seq.pages), seq.reserved) == (4, [0])
@@ -78,15 +94,17 @@ def test_admission_reserves_the_prompt_and_a_block():
 def test_growth_reserves_a_block_at_a_time(classes: int):
     s = SeqState(slots=2, pages=16, checkpoints=2, classes=classes)
     prompt = tuple(range(10))
-    a = s.plan_admission(prompt, 100, ahead=2)
+    a = s.plan_admission(prompt, 54, ahead=2)
     assert a is not None
-    seq = s.admit(a, prompt, 100)
+    seq = s.admit(a, prompt, 54)
     assert s.grow(seq.slot, 12)
     assert s.pool.available == 13
     assert s.grow(seq.slot, 40), "pages past the admission are reserved as the slot grows"
     assert (len(seq.pages), s.pool.available, sum(seq.reserved)) == (10, 6, 0)
-    assert not s.grow(seq.slot, 100), "a block the pool cannot give changes nothing"
-    assert len(seq.pages) == 10
+    other = admit(s, (99,), 1)
+    assert not s.grow(seq.slot, 64), "a block the pool cannot give changes nothing"
+    assert (len(seq.pages), s.pool.available) == (10, 5)
+    s.release(other.slot)
     assert s.grow(seq.slot, 64)
     assert [p % classes for p in seq.pages] == [i % classes for i in range(16)]
     s.release(seq.slot)
@@ -196,14 +214,15 @@ def test_shifted_fork_and_cancel(position: int):
     assert s.pool.refs(second.pages[tail]) == 0
 
 
-def test_shifted_tail_cannot_deadlock_one_context_pool():
-    s = SeqState(1, 4, 1, classes=2, private_prefix_tail=True)
+@pytest.mark.parametrize(("private_prefix_tail", "position"), [(True, 8), (False, 7)])
+def test_copied_tail_cannot_deadlock_one_context_pool(private_prefix_tail: bool, position: int):
+    s = SeqState(1, 4, 1, classes=2, private_prefix_tail=private_prefix_tail)
     prompt = tuple(range(16))
     a = s.plan_admission(prompt, 0)
     assert a
     seq = s.admit(a, prompt, 0)
     s.grow(seq.slot, 16)
-    ck = s.checkpoint(seq.slot, 8, False)
+    ck = s.checkpoint(seq.slot, position, False)
     assert ck
     ck.ready = True
     s.release(seq.slot)
@@ -231,20 +250,39 @@ def test_private_tail_waits_for_the_producer_to_release_its_pages():
     assert s.admit(retry, fork, 1).start == 8
 
 
-def test_private_tail_keeps_a_checkpoint_that_only_frees_the_wrong_class():
-    s = SeqState(3, 6, 1, classes=2, private_prefix_tail=True)
-    prompt = tuple(range(12))
-    s.release(_turn(s, prompt, 8))
-    (ck,) = s.checkpoints
-    first = admit(s, prompt, 0)
-    assert s.grow(first.slot, 12)
-    s.take_changes(100)
-    s.submitted()
-    admit(s, (99,), 0)
+@pytest.mark.parametrize(("private_prefix_tail", "position"), [(True, 8), (False, 7)])
+def test_copied_tail_cannot_cover_a_shortage_in_another_class(private_prefix_tail: bool, position: int):
+    s = SeqState(2, 6, 1, classes=2, private_prefix_tail=private_prefix_tail)
+    prompt = tuple(range(10))
+    s.release(_turn(s, prompt, position))
+    other = admit(s, tuple(range(100, 110)), 1)
     assert s.pool.spare() == (0, 1)
-    assert [s.pool.refs(p) for p in ck.pages] == [2, 1]
-    assert s.plan_admission((*prompt[:8], 42), 1, ahead=1) is None
+    # Eviction frees class zero, but a cold admission needs that page back for the prefix.
+    assert s.plan_admission(prompt, 1, ahead=1) is None
     assert s.drops == []
+    s.release(other.slot)
+    retry = s.plan_admission(prompt, 1, ahead=1)
+    assert retry is not None
+    assert retry.checkpoint is not None
+
+
+def test_cold_admission_accounts_for_pages_pinned_by_a_live_fork():
+    s = SeqState(2, 16, 1, classes=2)
+    prompt = tuple(range(54))
+    s.release(_turn(s, prompt[:9], 7))
+    (ck,) = s.checkpoints
+    fork = admit(s, prompt[:9], 8)
+    assert s.grow(fork.slot, 9)
+    s.take_changes(10)
+    s.submitted()
+    # The fork holds the first page. Losing the checkpoint frees only the second.
+    assert s.plan_admission(prompt, 1, ahead=1) is None
+    assert s.drops == []
+    assert s.grow(fork.slot, 14)
+    cold = s.plan_admission(prompt[:47], 1, ahead=1)
+    assert cold is not None
+    assert cold.checkpoint is None
+    assert s.drops == [ck.id]
 
 
 def test_private_tail_can_evict_two_checkpoints_that_free_a_page_together():

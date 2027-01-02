@@ -86,13 +86,3 @@ def parse_pick_line(line: str, *, request_id: str) -> Pick | None:
         return Pick(request_id, slot, generated, token, tuple(scores))
     except ValueError:
         return None
-
-
-def parse_pick_lines(text: str, *, request_id: str) -> tuple[Pick, ...]:
-    """Parse all PICK lines in captured stderr/log text, preserving order. Other lines are ignored."""
-    picks: list[Pick] = []
-    for line in text.splitlines():
-        pick = parse_pick_line(line, request_id=request_id)
-        if pick is not None:
-            picks.append(pick)
-    return tuple(picks)

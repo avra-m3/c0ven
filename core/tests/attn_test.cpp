@@ -11,6 +11,7 @@
 #include "ggml.h"
 #include "models/qwen4exp/kernel_sizes.h"
 #include "models/qwen4exp/layout.h"
+#include "models/shared/kernel_layout.h"
 #include "step.h"
 #include "test_util.h"
 #include "ze/library.h"
@@ -123,10 +124,9 @@ int main() {
     auto *o16 = static_cast<uint16_t *>(rt.alloc_host((ref.size() + guard) * sizeof(uint16_t)));
     std::fill_n(o16, ref.size() + guard, 0x7e00);
     L.synchronize();
-    const uint32_t sub_groups = cs.heads == 16u ? 16u : Q_ATT_XMX_SG;
-    const uint32_t rows = sub_groups / (hp / 8);
+    const auto pa = kernel_layout::select_prompt_attn(lib.arch(card), cs.heads, hp, Q_ATT_XMX_SG);
     L.launch(lib.get(card, module, "p_attn_xmx"), {dqt, dQ, dkh, dvh, nq, hp, nkv, dcells, dn, pp, o16}, 1,
-             (n + rows - 1) / rows, 1, 16 * sub_groups);
+             (n + pa.rows_per_wg - 1) / pa.rows_per_wg, 1, pa.local_x);
     L.synchronize();
     for (size_t i = 0; i < guard; i++)
       EXPECT(o16[ref.size() + i] == 0x7e00, "wrote past attention output at offset %zu", i);

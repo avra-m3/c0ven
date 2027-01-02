@@ -89,6 +89,10 @@ class Card:
     """What `pcie_gen` and `pcie_width` carry after line encoding, bytes/s; -1: unknown."""
     host_flag_polling: bool = True
     """Whether decode kernels can wait for host flags, including the driver's runtime overrides."""
+    vm_block_bytes: int = 0
+    """Granularity of virtual memory mappings in bytes. Zero for a mock or missing probe."""
+    peers: tuple[str, ...] = ()
+    """PCI addresses with driver-reported bidirectional access. The engine verifies each pair before using it."""
 
     @property
     def ip(self) -> str:

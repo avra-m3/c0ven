@@ -14,8 +14,11 @@ import pytest
 from engine.api.interface import CORE_RESERVE
 from engine.api.mock import CARD_MEMORY
 from engine.memory_plan import (
+    GIB,
+    SSD_HOST_FLOOR,
     PlanError,
     PlanOptions,
+    SplitPlan,
     ngram_fits,
     plan,
     read_working,
@@ -30,10 +33,35 @@ from engine.models.qwen4exp.memory import (
     ple_history_bytes,
 )
 from engine.models.qwen4exp.tensors import TSV_UD_IQ4_XS, Category, TensorTable, from_tsv
+from engine.models.shared.dflash import DflashGeometry, DflashTensors, read_dflash_shapes
 from tests.helpers import plan_options
 
 TABLE = from_tsv()
 MODEL = model_memory(TABLE)
+
+
+def test_pool_uses_whole_vm_blocks_per_layer_and_resizes_the_ring():
+    memory = model_memory(TABLE, cards=1)
+    block = 2 << 20
+    tokens = 65536
+    opts = plan_options(cards=1, slots=1, context=tokens, kv_tokens=tokens, usable_vram=160 * GIB, vm_blocks=(block,))
+    probe = plan(memory, opts)
+    cell = memory.kv_cell_per_card
+    fixed = 160 * GIB - probe.card_free[0] - cell * tokens
+    count = memory.experts // memory.layers
+    all_experts = sum(math.ceil(size * count / block) * block for size in memory.cache_slot_bytes)
+    minimum = fixed + all_experts + math.ceil(cell * tokens / block) * block
+    full = plan(memory, replace(opts, usable_vram=minimum))
+    assert full.kv_resident_cells == full.streamed_kv_bytes == 0
+    assert full.experts_cached == memory.experts
+    streamed = plan(memory, replace(opts, usable_vram=minimum - 1))
+    assert streamed.kv_resident_cells == memory.resident_cells
+    spare = math.ceil(20000 * cell / block) * block
+    smaller = plan(memory, replace(opts, usable_vram=fixed + all_experts + spare))
+    assert smaller.kv_resident_cells == spare // cell // 4 * 4
+    assert smaller.experts_cached == memory.experts
+    with pytest.raises(PlanError, match="resident pages"):
+        plan(memory, replace(opts, kv_resident=1024))
 
 
 def test_no_context_given_is_the_models_whole_context():
@@ -50,12 +78,11 @@ def test_the_sizes_per_sequence_are_the_files():
         assert model_memory(table).kv_cell_host == 12 * 1_088
         assert deltanet_state_bytes(table) == 3_268_608
         assert ple_history_bytes(table) == 368_640
-    assert MODEL.draft_kv_host == 32_768 * 1_088
+    assert MODEL.draft_kv_host == 0
 
 
-def test_a_dflash_drafter_counts_the_mtp_layers_ring(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    """DFlash 2 has no MTP layer: its ring is counted as the MTP layer's, from the model file's attention widths. A
-    served plan, with DFlash 2 or no drafter, reads nothing under docs/."""
+def test_draft_rings_are_device_only(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """The drafter adds no second host slab, and a served plan does not consult the reference MTP files."""
     monkeypatch.setattr("engine.models.qwen4exp.memory.COMMITTED", tmp_path / "missing")
     dflash = {"layers.0.self_attn.k_proj.weight": (1024, 2560), "fc.weight": (2560, 12800)}
     assert model_memory(TABLE, draft_shapes=dflash).draft_kv_host == MODEL.draft_kv_host
@@ -89,7 +116,7 @@ def test_reserve_per_sequence(context: int, expected: int):
     [(1, 32_768, 18_939), (2, 32_768, 18_629), (4, 32_768, 18_008), (1, 262_144, 18_756), (4, 262_144, 17_276)],
 )
 def test_experts_with_every_weight_halved(slots: int, context: int, cached: int):
-    """MEMORY_BUDGET.md halves every weight outside the experts; with its figures the plan gives its counts."""
+    """MEMORY_BUDGET.md halves nonexpert weights. A uniform cache rounds its count down to whole columns."""
     halves = (
         TABLE.bytes_of(Category.DENSE) + TABLE.bytes_of(Category.PLE) + TABLE.bytes_of(Category.EMBEDDING)
     ) // 2 + TABLE.bytes_of(Category.HEAD) // 2
@@ -97,7 +124,7 @@ def test_experts_with_every_weight_halved(slots: int, context: int, cached: int)
         MODEL, weights_per_card=halves, working_per_card=1_600_663_296, working_of=None, staging_per_uncached=0
     )
     p = plan(model, plan_options(slots=slots, context=context))
-    assert p.experts_cached == cached
+    assert p.experts_cached == cached // model.layers * model.layers
 
 
 def test_the_split_rules_keep_some_weights_whole():
@@ -157,8 +184,9 @@ def safetensors(path: Path, shapes: dict[str, list[int]]) -> None:
 
 
 def test_a_dflash_safetensors_header(tmp_path: Path):
-    """DFlash 2's shapes come from its model.safetensors header, less the candidate selector; its projections split,
+    """DFlash 2's shapes come from its model.safetensors header; its projections split,
     its norms and base kernels widen to F32."""
+    (tmp_path / "config.json").write_text("{}")
     safetensors(
         tmp_path / "model.safetensors",
         {
@@ -170,9 +198,12 @@ def test_a_dflash_safetensors_header(tmp_path: Path):
             "candidate_selector.hidden_projection.weight": [256, 2560],
         },
     )
-    shapes = read_shapes(tmp_path)
-    assert "candidate_selector.hidden_projection.weight" not in shapes
-    assert draft_per_card(shapes, 2) == 2 * 2560 * 12800 + 4 * 2560 + 4096 * 2560 + 2560 * 7680 + 4 * 4 * 2560
+    shapes = read_dflash_shapes(tmp_path)
+    assert shapes["candidate_selector.hidden_projection.weight"] == (256, 2560)
+    assert (
+        draft_per_card(shapes, 2)
+        == 2 * 2560 * 12800 + 4 * 2560 + 4096 * 2560 + 2560 * 7680 + 4 * 4 * 2560 + 2 * 256 * 2560
+    )
 
 
 def test_the_split_dflash_layout_is_refused(tmp_path: Path):
@@ -185,7 +216,7 @@ def test_host_side():
     p = plan(MODEL, plan_options(slots=1, context=262_144))
     assert MODEL.expert_bytes == 2_046_400
     assert p.arena_bytes == (24_576 - p.experts_cached) * 2_046_400
-    assert p.streamed_kv_bytes == 13_056 * 262_144 + 35_651_584
+    assert p.streamed_kv_bytes == 13_056 * 262_144
     assert p.pages == 65_536
     assert p.kv_resident_cells == 32_768
 
@@ -218,23 +249,32 @@ def test_a_pool_too_small_for_one_sequence():
 def test_the_host_holds_every_page_of_the_pool():
     """The host's K and V are the pool's pages, not each slot's whole context."""
     p = plan(MODEL, plan_options(slots=4, context=262_144, kv_tokens=524_288))
-    assert p.streamed_kv_bytes == 13_056 * 524_288 + 4 * 35_651_584
+    assert p.streamed_kv_bytes == 13_056 * 524_288
 
 
-def test_a_plan_over_the_hosts_memory_is_refused_with_what_fits():
-    full = plan(MODEL, plan_options(slots=4, context=262_144))
+def test_the_host_can_spill_experts_but_not_the_working_set():
+    opts = plan_options(slots=4, context=262_144)
+    full = plan(MODEL, opts)
+    limit = full.host_bytes + SSD_HOST_FLOOR
+    assert plan(MODEL, replace(opts, host_memory=limit)).tiers is None
+    cold = plan(MODEL, replace(opts, host_memory=limit - 1))
+    assert cold.tiers
+    assert sum(cold.tiers.ssd) > 0
+    assert cold.host_bytes <= limit - SSD_HOST_FLOOR - 1
     with pytest.raises(PlanError, match="--slots 3") as exc:
-        plan(MODEL, plan_options(slots=4, context=262_144, host_memory=full.host_bytes - 1))
+        plan(MODEL, replace(opts, host_memory=limit - full.arena_bytes - 1))
     assert "the host can give" in str(exc.value)
-    assert (
-        plan(MODEL, plan_options(slots=4, context=262_144, host_memory=full.host_bytes)).host_bytes == full.host_bytes
-    )
 
 
 def test_ram_max_is_a_limit_of_its_own():
-    full = plan(MODEL, plan_options(slots=1, context=262_144))
+    opts = plan_options(slots=1, context=262_144, host_memory=2**50)
+    full = plan(MODEL, opts)
+    cold = plan(MODEL, replace(opts, ram_max=full.host_bytes - GIB))
+    assert cold.tiers
+    assert sum(cold.tiers.ssd) > 0
+    assert cold.host_bytes <= full.host_bytes - GIB
     with pytest.raises(PlanError, match="--ram-max allows") as exc:
-        plan(MODEL, plan_options(slots=1, context=262_144, ram_max=full.host_bytes - 1, host_memory=2**50))
+        plan(MODEL, replace(opts, ram_max=full.host_bytes - full.arena_bytes - 1))
     assert "--context 131072" in str(exc.value)
 
 
@@ -323,9 +363,46 @@ def test_the_working_memory_is_the_models_estimate_unless_the_options_give_one()
     assert given.free_per_card == plan(MODEL, plan_options()).free_per_card - 2**30
 
 
+@pytest.mark.parametrize(
+    ("context", "single", "pair"),
+    [(1024, 2 << 20, 1 << 20), (4356, 4352 * 1089 * 4, 4352 * 545 * 4), (262144, 1088 << 20, 544 << 20)],
+)
+def test_prompt_scratch_per_rank(context: int, single: int, pair: int):
+    """FP16 K/V dominates at short contexts. Otherwise each rank needs scores for its own blocks."""
+    options = plan_options(cards=2, slots=1, draft=False, context=context)
+    assert MODEL.working_of is not None
+    # One slot with a full pool: each pooled key and the split copy cost 128 bytes per cell across ranks.
+    assert MODEL.working_of(options, context) == pair + 13 * 64 * context - MODEL.draft_kv_per_card
+
+    grouped = model_memory(TABLE, cards=3, widths=(1, 2))
+    assert grouped.card_working_of is not None
+    # The pair holds eight attention layers and the draft ring. The single rank holds four.
+    last = pair + 9 * 64 * context - grouped.draft_kv_per_card
+    first = single + 5 * 128 * context
+    assert grouped.card_working_of(replace(options, cards=3), context) == (last, last, first)
+
+
 MEASURED_RESERVE = 512 * 2**20
 """The core's reserve when the figures below were measured, on c0ven 212daad and 05cab3e, with cards of CARD_MEMORY."""
-DFLASH_SHAPES = {f"layers.{n}.self_attn.k_proj.weight": (1024, 2560) for n in range(5)}
+DFLASH = DflashGeometry(2560, 32, 8, 128, 7680, 16, 2048, (5, 15, 25, 35, 45), 248077, False)
+DFLASH_SHAPES = DflashTensors(DFLASH, DFLASH.shapes())
+
+
+def test_selector_bytes_are_shared_across_cards_and_slots():
+    selected = replace(DFLASH, selector_rank=256, selector_top_k=16, selector_vocab=TABLE.vocab)
+    model = model_memory(TABLE, 2, DflashTensors(selected, selected.shapes()))
+    assert model.draft_host == 4 * 256 * (TABLE.vocab + 16)
+    for slots in (1, 2):
+        options = plan_options(cards=2, slots=slots, context=4096, draft=True)
+        enabled = plan(model, options)
+        assert enabled.draft_host_bytes == model.draft_host
+        assert not hasattr(enabled, "draft_codebook_bytes")
+        live = plan(model, options.placed(live=True))
+        assert isinstance(live, SplitPlan)
+        assert live.draft_codebook_bytes == 4 * 256 * TABLE.vocab
+        assert live.host_bytes == enabled.host_bytes
+        disabled = plan(model, replace(options, draft=False))
+        assert disabled.draft_host_bytes == 0
 
 
 @pytest.mark.parametrize(
@@ -352,8 +429,13 @@ def test_the_working_memory_estimate_is_what_the_core_reported(
     model = model_memory(TABLE, cards, DFLASH_SHAPES if drafter == "dflash" else None)
     options = plan_options(cards=cards, slots=slots, context=context, kv_tokens=kv_tokens, draft=drafter is not None)
     planned = plan(model, options).working_per_card - (CORE_RESERVE - MEASURED_RESERVE)
+    if drafter == "dflash":
+        # The measured build held FP32 rings and no prompt-window capture.
+        planned -= 2 * 4352 * DFLASH.features - slots * DFLASH.ring_bytes(cards, 2)
     weight_delta = {1: -337_633_280, 2: 503_664_640}[cards]
-    assert (planned + weight_delta) / 2**30 == pytest.approx(core_gib, abs=0.04)
+    # The measured loads held FP16 K and V separately. Scores are larger at all these contexts.
+    separate_kv = context * 2048 // cards
+    assert (planned + separate_kv + weight_delta) / 2**30 == pytest.approx(core_gib, abs=0.04)
 
 
 @pytest.mark.parametrize(
@@ -369,13 +451,13 @@ def test_the_plans_experts_are_the_cores_before_it_lends_kv_memory(
     *, cards: int, slots: int, context: int, draft: bool, core_experts: int
 ):
     """The core's "at least" count a layer, from a load of each set of options, with its 2 layers of staging. The
-    card's memory is the size the core read then, past its reserve then."""
+    card's memory is the size the core read then, past its reserve and separate FP16 K/V buffers then."""
     options = plan_options(
         cards=cards,
         slots=slots,
         context=context,
         draft=draft,
-        usable_vram=CARD_MEMORY + CORE_RESERVE - MEASURED_RESERVE,
+        usable_vram=CARD_MEMORY + CORE_RESERVE - MEASURED_RESERVE - context * 2048 // cards,
     )
     assert plan(model_memory(TABLE, cards), options).experts_cached // 48 == pytest.approx(core_experts, abs=2)
 
@@ -470,9 +552,12 @@ def test_kv_and_checkpoints_in_reserved_huge_pages_subtract_payload_only():
             checkpoint_hugetlb=budget.checkpoints,
         ),
     )
-    assert (
-        with_slab.host_bytes
-        == base.host_bytes - (with_slab.streamed_kv_bytes - with_slab.draft_kv_bytes) - with_slab.checkpoint_bytes
+    assert with_slab.pinned_bytes == base.pinned_bytes + MODEL.checkpoint_bytes
+    assert with_slab.host_bytes == (
+        base.host_bytes
+        - (with_slab.streamed_kv_bytes - with_slab.draft_kv_bytes)
+        - with_slab.checkpoint_bytes
+        + MODEL.checkpoint_bytes
     )
     rows = dict(with_slab.rows())
     assert "streamed KV in reserved huge pages" in rows

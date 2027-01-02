@@ -177,6 +177,7 @@ def _probe() -> dict[str, Any]:
                 ip=card.ip,
                 memory=card.memory,
                 host_flag_polling=card.host_flag_polling,
+                vm_block_bytes=getattr(card, "vm_block_bytes", 0) or 2 * 2**20,
             )
         )
     devices = _sysman(ze, addresses)
@@ -211,7 +212,14 @@ def _setup(model: Path, options: dict[str, Any] | None, deterministic: bool, fla
     if options is not None:
         options["card_vram"] = tuple(options["card_vram"])
         try:
-            _, plan = setup.open_config(model, PlanOptions(**options), deterministic=deterministic, draft=draft)
+            groups = tuple(tuple(group) for group in options.pop("assignment", []))
+            equal = options.pop("force_equal", False)
+            request = PlanOptions(**options)
+            if groups or equal:
+                if not hasattr(request, "placed"):
+                    raise PlanError("checkout does not support selected tensor placements")
+                request = request.placed(devices=groups, equal=equal)
+            _, plan = setup.open_config(model, request, deterministic=deterministic, draft=draft)
         except PlanError as exc:
             result["error"] = str(exc)
         else:

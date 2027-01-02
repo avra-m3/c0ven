@@ -18,9 +18,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import itertools
+import json
 import logging
 import os
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 
@@ -74,12 +75,16 @@ class EngineClient:
         """From a sleep's start to a wake's READY: no request starts the engine."""
         self._waking = False
         self._sleeping = False
+        self._placing = False
+        self._committed: protocol.Reshard | None = None
         self._control: asyncio.Queue[protocol.Event] = asyncio.Queue()
-        """The lines about the engine, not a request: INFO, READY, ASLEEP, and ERR - or the child's exit."""
+        """The lines about the engine, not a request: INFO, READY, ASLEEP, PLACEMENT, and ERR - or the child's exit."""
         self._stats: asyncio.Queue[protocol.StatsReport] = asyncio.Queue()
         self._stats_lock = asyncio.Lock()
         """One STATS question at a time, so each answer is its own."""
         self._process: asyncio.subprocess.Process | None = None
+        self._failed = False
+        """ERR - ends service before the child has necessarily released the cards."""
         self._reader: asyncio.Task[None] | None = None
         self._queues: dict[int, asyncio.Queue[protocol.Event]] = {}
         self._ids = itertools.count(1)
@@ -122,17 +127,25 @@ class EngineClient:
 
     @property
     def status(self) -> str:
-        """ready, stopped (the next request starts it), loading (a wake), sleeping (the drain), or asleep."""
+        """ready, stopped (restartable after exit), loading (a wake), sleeping (the drain), or asleep."""
         if self._waking:
             return "loading"
         if self._sleeping:
             return "sleeping"
         if self._asleep:
             return "asleep"
-        return "ready" if self.alive else "stopped"
+        return "ready" if self.alive and not self._failed else "stopped"
+
+    def _check_child(self) -> None:
+        if self._failed and self.alive:
+            raise EngineUnavailable("the engine is exiting after a failure")
 
     async def start(self) -> None:
+        # A placement owns the lifecycle lock, but its child is ready for GEN and STOP.
+        if self._placing and self.alive and not self._failed:
+            return
         async with self._lock:
+            self._check_child()
             if self.alive or self._asleep:
                 return
             await self._spawn()
@@ -141,6 +154,7 @@ class EngineClient:
         """Loads the engine and returns its INFO, once it is READY. A child asleep is sent WAKE; with none, one is
         started. On failure the engine stays asleep, and a child that did not wake in time is killed."""
         async with self._lock:
+            self._check_child()
             if self.alive and not self._asleep:
                 return self.state.info
             self._waking = True
@@ -156,10 +170,10 @@ class EngineClient:
 
     async def _wake_child(self) -> None:
         self._drain_control()
-        await self._send(protocol.Wake().encode())
         info: dict[str, str] = {}
         try:
             async with asyncio.timeout(self.start_timeout_s):
+                await self._send(protocol.Wake().encode())
                 while True:
                     match await self._control.get():
                         case protocol.Info(facts=facts):
@@ -171,6 +185,12 @@ class EngineClient:
                             raise EngineUnavailable(f"the engine failed to wake: {message}")
                         case _:
                             pass
+        except asyncio.CancelledError:
+            await self._kill()
+            raise
+        except ConnectionError as exc:
+            await self._kill()
+            raise EngineUnavailable(f"the engine failed to wake: {exc}") from exc
         except TimeoutError:
             await self._kill()
             raise EngineUnavailable(f"the engine did not wake within {self.start_timeout_s:g} s") from None
@@ -180,8 +200,8 @@ class EngineClient:
         """Stops admitting, lets the running requests go on for up to drain_ms, cancels the rest, and gives the cards
         back. In exit mode the child closes the engine and exits. Returns the engine's elapsed milliseconds, or zero
         with no child. Raises EngineUnavailable on failure, killing a child that does not answer in time."""
-        self._asleep = True
         async with self._lock:
+            self._asleep = True
             if not self.alive:
                 return 0.0
             self._sleeping = True
@@ -189,6 +209,48 @@ class EngineClient:
                 return await self._sleep_child(drain_ms)
             finally:
                 self._sleeping = False
+
+    async def reshard(self, target: protocol.Reshard, report: Callable[[protocol.Placement], None]) -> None:
+        """Forward placement phases to report. On timeout or cancellation discard the child and its untagged reply."""
+        async with self._lock:
+            if not self.alive or self.asleep:
+                raise EngineUnavailable("the engine is not awake")
+            self._placing = True
+            try:
+                async with asyncio.timeout(self.start_timeout_s):
+                    await self._place(target, report)
+            except TimeoutError:
+                await self._kill()
+                raise EngineUnavailable(f"the engine did not reshard within {self.start_timeout_s:g} s") from None
+            except asyncio.CancelledError, ConnectionError:
+                await self._kill()
+                raise
+            finally:
+                self._placing = False
+
+    async def _place(self, target: protocol.Reshard, report: Callable[[protocol.Placement], None]) -> None:
+        self._drain_control()
+        await self._send(target.encode())
+        while True:
+            event = await self._control.get()
+            if isinstance(event, protocol.Error):
+                raise EngineUnavailable(event.message)
+            if not isinstance(event, protocol.Placement):
+                continue
+            if event.phase == "committed":
+                self._committed = target
+                if "experts_planned" in event.data:
+                    self.state.info["experts_planned"] = str(event.data["experts_planned"])
+                layout = event.data["current"]
+                self.state.info.update(
+                    placement=json.dumps(layout, separators=(",", ":")),
+                    cards=str(len(target.devices)),
+                    pages=str(event.data["pages"]),
+                    experts_cached=str(event.data["experts_cached"]),
+                )
+            report(event)
+            if event.phase != "draining":
+                return
 
     async def _sleep_child(self, drain_ms: int) -> float:
         self._drain_control()
@@ -209,6 +271,9 @@ class EngineClient:
                             raise EngineUnavailable(f"the engine failed to sleep: {message}")
                         case _:
                             pass
+        except asyncio.CancelledError:
+            await self._kill()
+            raise
         except (TimeoutError, ConnectionError) as exc:
             await self._kill()
             raise EngineUnavailable(f"the engine did not sleep: {str(exc) or type(exc).__name__}") from exc
@@ -218,8 +283,9 @@ class EngineClient:
         assert process is not None
         assert self._reader is not None
         code = await process.wait()
-        await self._reader
+        await asyncio.shield(self._reader)
         self._process = None
+        self._reader = None
         return code
 
     def _drain_control(self) -> None:
@@ -227,9 +293,15 @@ class EngineClient:
             self._control.get_nowait()
 
     async def _spawn(self) -> None:
+        # The previous reader must finish failing its requests before any new queues exist.
+        if self._process is not None:
+            await self._wait_exit()
         log.info("starting the engine: %s", " ".join(self.argv))
+        # A released card may now belong to another service. A child replacement,
+        # including a wake in exit mode, must not revert to the original GPU list.
+        env = {**os.environ, protocol.RESTART_GPUS: self._committed.encode()} if self._committed else None
         process = await asyncio.create_subprocess_exec(
-            *self.argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, limit=LINE_LIMIT
+            *self.argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, limit=LINE_LIMIT, env=env
         )
         assert process.stdout is not None
         state = self.state
@@ -251,12 +323,17 @@ class EngineClient:
                             raise EngineUnavailable(f"the engine failed to start: {message}")
                         case _:
                             raise EngineUnavailable(f"unexpected line while starting: {line[:80]!r}")
-        except BaseException:
+        except BaseException as exc:
             with contextlib.suppress(ProcessLookupError):
                 process.kill()
             await process.wait()
+            if isinstance(exc, TimeoutError):
+                raise EngineUnavailable(f"the engine did not start within {self.start_timeout_s:g} s") from None
+            if isinstance(exc, (protocol.ProtocolError, UnicodeError)):
+                raise EngineUnavailable(f"invalid engine startup reply: {exc}") from exc
             raise
         state.starts += 1
+        self._failed = False
         self._process = process
         self._reader = asyncio.create_task(self._read(process), name="engine-reader")
 
@@ -266,12 +343,18 @@ class EngineClient:
             while line := await process.stdout.readline():
                 try:
                     event = protocol.parse_event(line.decode())
-                except protocol.ProtocolError:
+                except protocol.ProtocolError, UnicodeError:
                     log.exception("bad line from the engine")
                     continue
+                # Tokens, progress and request errors do not need to inspect the control protocol.
                 rid = getattr(event, "rid", None)
-                if isinstance(event, protocol.Error) and rid is None:
+                if rid is not None:
+                    if (q := self._queues.get(rid)) is not None:
+                        q.put_nowait(event)
+                    continue
+                if isinstance(event, protocol.Error):
                     log.error("the engine failed: %s", event.message)
+                    self._failed = True
                     self._control.put_nowait(event)
                     try:
                         async with asyncio.timeout(FAILED_EXIT_S):
@@ -283,10 +366,8 @@ class EngineClient:
                     break
                 if isinstance(event, protocol.StatsReport):
                     self._stats.put_nowait(event)
-                elif isinstance(event, (protocol.Info, protocol.Ready, protocol.Asleep)):
+                else:
                     self._control.put_nowait(event)
-                elif isinstance(rid, int) and (q := self._queues.get(rid)) is not None:
-                    q.put_nowait(event)
         finally:
             code = await process.wait()
             log.log(logging.WARNING if code else logging.INFO, "the engine exited with %s", code)
@@ -309,12 +390,18 @@ class EngineClient:
             except EngineUnavailable, ConnectionError, TimeoutError:
                 return {}
 
-    async def _send(self, line: str) -> None:
+    async def _send(self, line: str, *, gen: int | None = None) -> None:
         process = self._process
-        if process is None or process.stdin is None or not self.alive:
-            raise EngineUnavailable("the engine is not running")
         async with self._write_lock:
+            if gen is not None and self._asleep:
+                raise EngineUnavailable("the engine is asleep")
+            if process is None or process is not self._process or process.stdin is None or not self.alive:
+                raise EngineUnavailable("the engine is not running")
+            self._check_child()
             process.stdin.write(line.encode() + b"\n")
+            # A cancelled drain still leaves GEN in the pipe. Before write, STOP would get no reply.
+            if gen is not None:
+                self._queues[gen] = asyncio.Queue()
             await process.stdin.drain()
 
     async def generate(
@@ -330,11 +417,10 @@ class EngineClient:
             raise EngineUnavailable("the engine is asleep")
         await self.start()
         rid = next(self._ids)
-        q: asyncio.Queue[protocol.Event] = asyncio.Queue()
-        self._queues[rid] = q
         self.state.running[rid] = 0
         finished = False
         fds: list[int] = []
+        headers: list[str] = []
         try:
             for im in images:
                 fd = os.memfd_create(f"image-{rid}", os.MFD_CLOEXEC)
@@ -343,8 +429,12 @@ class EngineClient:
                 while view:
                     view = view[os.write(fd, view) :]
                 path = f"/proc/{os.getpid()}/fd/{fd}"
-                await self._send(protocol.Img(rid, im.first, im.grid_h, im.grid_w, path, im.frames).encode())
-            await self._send(protocol.Gen(rid, max_new, tuple(prompt), settings).encode())
+                headers.append(protocol.Img(rid, im.first, im.grid_h, im.grid_w, path, im.frames).encode())
+            # Submit IMG and GEN together so cancellation cannot strand images in the child.
+            await self._send(
+                "\n".join([*headers, protocol.Gen(rid, max_new, tuple(prompt), settings).encode()]), gen=rid
+            )
+            q = self._queues[rid]
             while True:
                 event = await q.get()
                 if isinstance(event, protocol.Tokens):
@@ -355,19 +445,23 @@ class EngineClient:
                 if finished:
                     return
         finally:
-            for fd in fds:
-                os.close(fd)
             self.state.running.pop(rid, None)
-            if finished:
-                self._queues.pop(rid, None)
+            if finished or rid not in self._queues:
+                self._forget(rid, fds)
             else:
-                task = asyncio.get_running_loop().create_task(self._stop(rid, q))
+                task = asyncio.get_running_loop().create_task(self._stop(rid, fds))
                 self._stopping.add(task)
                 task.add_done_callback(self._stopping.discard)
 
-    async def _stop(self, rid: int, q: asyncio.Queue[protocol.Event]) -> None:
+    def _forget(self, rid: int, fds: list[int]) -> None:
+        self._queues.pop(rid, None)
+        for fd in fds:
+            os.close(fd)
+
+    async def _stop(self, rid: int, fds: list[int]) -> None:
+        q = self._queues[rid]
         try:
-            with contextlib.suppress(EngineUnavailable):
+            with contextlib.suppress(EngineUnavailable, ConnectionError):
                 await self._send(protocol.Stop(rid).encode())
             async with asyncio.timeout(60):
                 while not isinstance(await q.get(), (protocol.Done, protocol.Error)):
@@ -375,30 +469,26 @@ class EngineClient:
         except TimeoutError:
             log.error("request %d did not finish after STOP", rid)
         finally:
-            self._queues.pop(rid, None)
+            self._forget(rid, fds)
 
     async def close(self) -> None:
         if self._process is None:
             return
         if self._stopping:
             await asyncio.gather(*self._stopping)
-        await self._quit()
+        async with self._lock:
+            await self._quit()
 
     async def _quit(self) -> None:
-        process = self._process
-        if process is None:
+        if self._process is None:
             return
         with contextlib.suppress(EngineUnavailable, ConnectionError):
             await self._send(protocol.Quit().encode())
         try:
             async with asyncio.timeout(10):
-                await process.wait()
+                await self._wait_exit()
         except TimeoutError:
-            process.kill()
-            await process.wait()
-        if self._reader is not None:
-            await self._reader
-        self._process = None
+            await self._kill()
 
     async def _kill(self) -> None:
         process = self._process
@@ -406,7 +496,4 @@ class EngineClient:
             return
         with contextlib.suppress(ProcessLookupError):
             process.kill()
-        await process.wait()
-        if self._reader is not None:
-            await self._reader
-        self._process = None
+        await self._wait_exit()

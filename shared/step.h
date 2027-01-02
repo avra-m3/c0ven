@@ -33,7 +33,6 @@ typedef struct {
   u32 flags;  // STEP_ROW_*
 } StepRow;
 
-#define STEP_FORK_SHIFT 1u  // Qwen4 terminal sibling: flags above bit zero count rows back to the primary
 #define STEP_ROW_LOGITS 1u  // the row's logits are wanted
 
 typedef struct {
@@ -70,6 +69,9 @@ typedef struct {
   DraftRow rows[STEP_MAX_ROWS];
 } DraftPlan;
 
+// Attention scratch limits. One work-group covers at most four query heads of one KV head.
+#define DRAFT_MAX_HEAD_DIM 256
+#define DRAFT_TILE_HEADS 4
 #define DRAFT_NO_SLOT 0xffffffffu
 #define DRAFT_NO_HEAD 0xffffffffu
 
@@ -127,6 +129,6 @@ SHARED_ASSERT(sizeof(StepPlan) == 32 + 16 * STEP_MAX_ROWS, "StepPlan layout");
 SHARED_FN u64 kv_cell(u32 page, u32 pos) { return (u64)page * KV_PAGE_CELLS + pos % KV_PAGE_CELLS; }
 
 // A cell's index in a per-slot ring of capacity cap (sliding-window or drafter KV).
-SHARED_FN u64 kv_ring_cell(u32 slot, u32 cap, u32 pos) { return (u64)(slot * cap + pos % cap); }
+SHARED_FN u64 kv_ring_cell(u32 slot, u32 cap, u32 pos) { return (u64)slot * cap + pos % cap; }
 
 #endif

@@ -99,15 +99,14 @@ COPY cmake/kernels.cmake cmake/kernels.cmake
 COPY shared shared
 COPY kernels kernels
 COPY core/models/qwen4exp/kernel_sizes.h core/models/qwen4exp/layout.h \
-     core/models/qwen4exp/vision_sizes.h \
      core/models/qwen4exp/
 COPY core/models/qwen4/kernel_sizes.h core/models/qwen4/layout.h \
-     core/models/qwen4/vision_sizes.h \
      core/models/qwen4/
-COPY core/models/nemochonk/kernel_sizes.h core/models/nemochonk/
+COPY core/models/nemochonk/kernel_sizes.h core/models/nemochonk/dflash_shape.h \
+     core/models/nemochonk/
 RUN printf 'cmake_minimum_required(VERSION 3.25)\nproject(kernels NONE)\ninclude(cmake/kernels.cmake)\nadd_subdirectory(kernels)\n' \
       > CMakeLists.txt \
- && cmake -S /opt/c0ven -B /tmp/kbuild -G Ninja \
+ && cmake -S /opt/c0ven -B /tmp/kbuild -G Ninja -DBUILD_TESTING=OFF \
  && ninja -C /tmp/kbuild \
  && mkdir -p /opt/c0ven/build \
  && mv /tmp/kbuild/kernels /opt/c0ven/build/kernels \
@@ -121,12 +120,13 @@ COPY cmake cmake
 COPY include include
 COPY core core
 COPY tools tools
+COPY reference/downloads.json reference/
 COPY docs/model/mtp-manifest.json docs/model/mtp-Qwen4-35B-A3B.json \
      docs/model/tensors-Qwen4-35B-A3B-UD-Q4_K_XL.tsv docs/model/tensors-Qwen4-35B-A3B-UD-Q4_K_XL.json \
      docs/model/
 COPY engine engine
 COPY frontend frontend
-RUN cmake -S /opt/c0ven -B /opt/c0ven/build -G Ninja -DENGINE_PREBUILT_KERNELS=ON \
+RUN cmake -S /opt/c0ven -B /opt/c0ven/build -G Ninja -DENGINE_PREBUILT_KERNELS=ON -DBUILD_TESTING=OFF \
  && ninja -C /opt/c0ven/build
 
 # A new named volume mounted at /cache takes this owner, so the user can write the cache (ENGINE_CACHE_DIR).

@@ -136,24 +136,25 @@ def _sample(run: int | None, arm: str | None, rows: list[Row], requests: list[Re
     )
 
 
-def _range(values: Iterable[float | None]) -> Range:
-    data = [v for v in values if v is not None]
+def measurements(values: Iterable[object]) -> Range:
+    """Count, median and extremes of the finite numbers. Ignore missing values, booleans and other types."""
+    data = [v for value in values if (v := _number(value)) is not None]
     return Range(len(data), statistics.median(data) if data else None, min(data, default=None), max(data, default=None))
 
 
 def _arm(legs: list[Sample]) -> Arm:
     sources = sorted({name for leg in legs for name in leg.rates})
-    decode = _range(leg.decode for leg in legs)
+    decode = measurements(leg.decode for leg in legs)
     # Dropping an incomplete leg would still let the remaining runs determine the comparison.
     if decode.count != len(legs) and any("decode_policy" in r for leg in legs for r in leg.requests):
         decode = Range(decode.count, None, None, None)
     return Arm(
         legs,
         sum(leg.failed for leg in legs),
-        _range(leg.seconds for leg in legs),
-        _range(leg.first_token for leg in legs),
+        measurements(leg.seconds for leg in legs),
+        measurements(leg.first_token for leg in legs),
         decode,
-        {name: _range(leg.rates.get(name) for leg in legs) for name in sources},
+        {name: measurements(leg.rates.get(name) for leg in legs) for name in sources},
     )
 
 

@@ -26,6 +26,10 @@ double uniform(uint64_t seed, uint32_t pos);
 std::pair<int32_t, double> sample_p(const std::vector<Candidate> &cand, const engine_settings &s, uint32_t pos,
                                     const std::vector<int32_t> &hist);
 
+// Same pick and validation as sample_p. Skip the softmax for an unpenalised greedy target.
+int32_t sample_token(const std::vector<Candidate> &cand, const engine_settings &s, uint32_t pos,
+                     const std::vector<int32_t> &hist);
+
 struct DraftSampling {
   engine_settings settings;
   std::vector<int32_t> history;  // penalty window through the sampled anchor
@@ -34,6 +38,8 @@ struct DraftSampling {
   double agreement = -1;  // negative unless a lone writer may choose a verification prefix
   std::array<double, STEP_MAX_RUN - 1> match{};  // conditional on all earlier picks matching
   int32_t previous = kNoToken;
+  bool keep_stop = false;
+  int32_t stopped = kNoToken;  // not part of the proposal; its scores, if kept, are at count
 };
 
 class SampleProposals final : public ProposalSampler {

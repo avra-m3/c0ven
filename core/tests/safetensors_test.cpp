@@ -13,6 +13,7 @@
 #include "load/direct.h"
 #include "load/mxfp8.h"
 #include "load/safetensors.h"
+#include "quant_reference.h"
 
 namespace fs = std::filesystem;
 
@@ -45,13 +46,6 @@ void write_shard(const fs::path &p, const std::string &header_json, const std::s
   out.write(header_json.data(), std::streamsize(header_json.size()));
   out.write(payload.data(), std::streamsize(payload.size()));
 }
-
-uint16_t f32_to_bf16(float x) {
-  uint32_t u = std::bit_cast<uint32_t>(x);
-  return uint16_t((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
-}
-
-float bf16_to_f32(uint16_t b) { return std::bit_cast<float>(uint32_t(b) << 16); }
 
 int test_safetensors_loader(const fs::path &dir) {
   write_bytes(dir / "params.json", R"({"dim": 4})");
@@ -129,6 +123,40 @@ int test_safetensors_loader(const fs::path &dir) {
   return 0;
 }
 
+int test_immutable(engine::DirectReader &reader) {
+  using Disk = engine::DiskBacking;
+  using Parts = std::vector<engine::DiskSpan>;
+  const Parts a{{0, 17, 32}}, b{{1, 17, 32}}, c{{0, 17, 64}}, bad{{0, 18, 5}, {0, 8192, 1}};
+  Disk::Lease held;
+  const auto flip = [](std::span<uint8_t> part) { part[0] ^= 0xff; };
+  {
+    Disk disk(reader, 2, 8192, flip, Disk::Reuse::immutable);
+    const auto before = reader.bytes_read();
+    auto both = disk.prefetch({a, b}).get();
+    if (both.bytes != 8192 || both.leases[0].part(0)[0] == both.leases[1].part(0)[0])
+      return fail("same offset in two shards");
+    const auto addr = both.leases[0].part(0).data();
+    auto again = disk.prefetch({a}).get();
+    if (again.bytes || again.leases[0].part(0).data() != addr || reader.bytes_read() != before + 8192)
+      return fail("live lease not shared");
+    both.leases.clear();
+    again.leases.clear();
+    // b is the oldest. The hit on b must be claimed before c takes a's slot.
+    auto mixed = disk.prefetch({c, b}).get();
+    if (mixed.bytes != 4096 || mixed.leases[0].part(0).size() != 64 || mixed.leases[1].part(0).size() != 32)
+      return fail("later hit evicted or span length ignored");
+    held = mixed.leases[1];
+    mixed.leases.clear();
+    if (!throws_any([&] { disk.prefetch({bad}).get(); })) return fail("bad second plane accepted");
+    if (disk.prefetch({c}).get().bytes != 4096) return fail("reused overwritten slot after failure");
+    if (!throws_any([&] { disk.prefetch({bad}).get(); })) return fail("published incomplete read");
+    disk.acquire(a);
+    if (disk.prefetch({a}).get().bytes != 4096) return fail("synchronous read published a cache key");
+  }
+  if (held.part(0)[0] != ((17 * 13 + 5) ^ 0xff)) return fail("lease outlived unpacked bytes");
+  return 0;
+}
+
 int test_disk_backing_and_prefetch(const fs::path &dir) {
   const fs::path f0 = dir / "disk0.bin";
   const fs::path f1 = dir / "disk1.bin";
@@ -141,6 +169,8 @@ int test_disk_backing_and_prefetch(const fs::path &dir) {
   write_bytes(f1, data1);
 
   engine::DirectReader reader({f0.string(), f1.string()}, /*threads=*/2);
+
+  if (test_immutable(reader)) return 1;
 
   // Constructor validation.
   if (!throws_any([&] { engine::DiskBacking b(reader, 0, 8192); })) return fail("zero slots should throw");
@@ -180,7 +210,11 @@ int test_disk_backing_and_prefetch(const fs::path &dir) {
       {{0, 1024, 256}},
       {{1, 2048, 128}, {0, 4096, 64}},
   };
+  // A discarded batch must release both slots before the caller can reuse them, even synchronously.
+  backing.prefetch(batch_req);
+  backing.acquire(req0);
   auto batch = backing.prefetch(std::move(batch_req)).get();
+  if (batch.bytes != 3 * 4096) return fail("default prefetch should read every part");
   if (batch.leases.size() != 2) return fail("prefetch lease count");
   if (std::memcmp(batch.leases[0].part(0).data(), data0.data() + 1024, 256) != 0)
     return fail("prefetch lease 0 mismatch");
@@ -195,12 +229,12 @@ int test_disk_backing_and_prefetch(const fs::path &dir) {
 int test_mxfp8() {
   // Valid 32-weight block with scale = 2.0f (exponent 128).
   // E4M3FN max magnitude is 1.75 * 2^8 = 448; with scale 2.0 -> limit = 896.
-  std::vector<uint16_t> w(32, f32_to_bf16(0.0f));
-  w[0] = f32_to_bf16(1.5f);      // exact in E4M3FN
-  w[1] = f32_to_bf16(-3.0f);     // exact negative
-  w[2] = f32_to_bf16(1000.0f);   // clamps to 896.0f
-  w[3] = f32_to_bf16(-1000.0f);  // clamps to -896.0f
-  w[4] = f32_to_bf16(1.0625f);   // midpoint between 1.0 and 1.125 -> ties to even (1.0)
+  std::vector<uint16_t> w(32, test::to_bf16(0.0f));
+  w[0] = test::to_bf16(1.5f);      // exact in E4M3FN
+  w[1] = test::to_bf16(-3.0f);     // exact negative
+  w[2] = test::to_bf16(1000.0f);   // clamps to 896.0f
+  w[3] = test::to_bf16(-1000.0f);  // clamps to -896.0f
+  w[4] = test::to_bf16(1.0625f);   // midpoint between 1.0 and 1.125 -> ties to even (1.0)
   float sc = 2.0f;
   std::vector<uint8_t> wbytes(64), sbytes(4);
   std::memcpy(wbytes.data(), w.data(), 64);
@@ -208,11 +242,11 @@ int test_mxfp8() {
 
   engine::mxfp8_roundtrip(wbytes, sbytes);
   std::memcpy(w.data(), wbytes.data(), 64);
-  if (bf16_to_f32(w[0]) != 1.5f) return fail("mxfp8 exact value");
-  if (bf16_to_f32(w[1]) != -3.0f) return fail("mxfp8 exact negative");
-  if (bf16_to_f32(w[2]) != 896.0f) return fail("mxfp8 positive clamp");
-  if (bf16_to_f32(w[3]) != -896.0f) return fail("mxfp8 negative clamp");
-  if (bf16_to_f32(w[4]) != 1.0f) return fail("mxfp8 ties-to-even");
+  if (test::from_bf16(w[0]) != 1.5f) return fail("mxfp8 exact value");
+  if (test::from_bf16(w[1]) != -3.0f) return fail("mxfp8 exact negative");
+  if (test::from_bf16(w[2]) != 896.0f) return fail("mxfp8 positive clamp");
+  if (test::from_bf16(w[3]) != -896.0f) return fail("mxfp8 negative clamp");
+  if (test::from_bf16(w[4]) != 1.0f) return fail("mxfp8 ties-to-even");
 
   // Incomplete block rejected.
   std::vector<uint8_t> short_w(32, 0);

@@ -11,8 +11,10 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -21,6 +23,7 @@
 #include "api/open_engine.h"
 #include "cpu/features.h"
 #include "engine_api.h"
+#include "ze/ze.h"
 
 #define EXPECT(cond, ...)                                       \
   do {                                                          \
@@ -143,6 +146,146 @@ void test_fixed_work_trace() {
   EXPECT(trace(ENGINE_CONFIG_FIXED_WORK) == trace(ENGINE_CONFIG_FIXED_WORK), "plan hash depends on timing");
 }
 
+void test_live_placement() {
+  static std::vector<StepIn> history;
+  static uint32_t opened, active, pinned, restored;
+  static bool fail, partial_release;
+  struct Moving final : FakeModel {
+    Options opts;
+    Moving(const Options &o, uint32_t cards) : FakeModel(o, cards), opts(o) { ++active; }
+    ~Moving() override {
+      --active;
+      if (partial_release) ze::Retirement::note(ZE_RESULT_ERROR_HANDLE_OBJECT_IN_USE);
+      ze::Retirement::note(ZE_RESULT_SUCCESS, true);
+    }
+    std::vector<std::vector<Candidate>> step(const StepIn *rows, uint32_t n, bool w, StepInput input) override {
+      history.insert(history.end(), rows, rows + n);
+      return FakeModel::step(rows, n, w, input);
+    }
+    void *alloc_pinned(size_t n) override {
+      ++pinned;
+      return FakeModel::alloc_pinned(n);
+    }
+    void free_pinned(void *p) override {
+      --pinned;
+      FakeModel::free_pinned(p);
+    }
+    void load_slot(uint32_t, const uint8_t *data) override {
+      EXPECT(data[0] == 1 && data[state_bytes - 1] == 1, "checkpoint bytes");
+      ++restored;
+    }
+    std::unique_ptr<Model> replace(Migration &move) override {
+      EXPECT(!overlap && move.positions[0] == history.size() && move.positions[1] == UINT32_MAX, "not drained");
+      EXPECT(move.tables[0].size() == 3 && move.tables[1].empty(), "live page counts");
+      EXPECT(move.tables[0][0] == (move.target.cards == 2 ? 2u : 0u), "old page order survived");
+      auto next = std::make_unique<Moving>(move.options(opts), move.target.cards);
+      if (fail) ze::check(ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY, "simulated transfer");
+      // The transfer succeeded but a retiring list could not be destroyed.
+      if (move.target.cards == 1) ze::Retirement::note(ZE_RESULT_ERROR_HANDLE_OBJECT_IN_USE);
+      next->layout = move.target.cards;
+      next->alloc_checkpoints(move.checkpoints.size(), state_bytes, move.converted);
+      for (size_t i = 0; i < move.checkpoints.size(); ++i)
+        if (move.checkpoints[i]) std::memcpy(move.converted[i], move.checkpoints[i], state_bytes);
+      return next;
+    }
+  };
+  engine_config c{};
+  c.model_path = "resident";
+  c.slots = 2;
+  c.max_ctx = 64;
+  c.checkpoints = 2;
+  engine_ctx *e = nullptr;
+  engine_info info{};
+  auto opener = [](const std::string &, const Options &o) -> std::unique_ptr<Model> {
+    ++opened;
+    return std::make_unique<Moving>(o, 1);
+  };
+  EXPECT(open_engine(&c, &info, &e, opener) == ENGINE_OK, "open: %s", engine_last_error(nullptr));
+  engine_rank ranks[2]{};
+  std::strcpy(ranks[0].pci, "0000:02:00.0");
+  std::strcpy(ranks[1].pci, "0000:01:00.0");
+  std::vector<uint32_t> ids(info.kv_pages, ENGINE_NO_PAGE);
+  engine_target t{};
+  t.ranks = ranks;
+  t.pages = t.old_pages = info.kv_pages;
+  t.page_map = ids.data();
+  t.workspace = 64u << 20;
+  EXPECT(engine_reshard(e, &t, &info) == ENGINE_BAD_ARGUMENT, "removed the last device");
+  admit(e, 0, {1, 2, 3}, 5);
+  submit(e, 0, 3);
+  t.cards = t.classes = 2;
+  ids[0] = 2;
+  ids[1] = 3;
+  ids[2] = 4;
+  EXPECT(engine_reshard(e, &t, &info) == ENGINE_OK, "pair: %s", engine_last_error(e));
+  EXPECT(info.cards == 2 && info.checkpoint_layout == 2 && active == 1 && pinned == 2, "pair ownership");
+  EXPECT(info.release_confirmed, "context release unconfirmed");
+  EXPECT(engine_checkpoint(e, 0, 0) == ENGINE_OK, "save");
+  submit(e, 0);
+  t.cards = t.classes = 1;
+  std::fill(ids.begin(), ids.end(), ENGINE_NO_PAGE);
+  ids[2] = ids[3] = 0;
+  ids[4] = 2;
+  EXPECT(engine_reshard(e, &t, &info) == ENGINE_BAD_ARGUMENT, "accepted overlapping pages");
+  ids[3] = 1;
+  fail = true;
+  EXPECT(engine_reshard(e, &t, &info) == ENGINE_ERROR, "accepted a failed transfer");
+  EXPECT(active == 1 && info.cards == 2 && pinned == 2, "failure changed active graph");
+  fail = false;
+  submit(e, 0);
+  EXPECT(engine_reshard(e, &t, &info) == ENGINE_OK, "single: %s", engine_last_error(e));
+  EXPECT(info.cards == 1 && !info.device_bytes[1] && active == 1 && pinned == 2, "release was premature");
+  EXPECT(!info.release_confirmed, "context close hid a teardown error");
+  t.cards = t.classes = 2;
+  ids[0] = 2;
+  ids[1] = 3;
+  ids[2] = 4;
+  ids[3] = ids[4] = ENGINE_NO_PAGE;
+  EXPECT(engine_reshard(e, &t, &info) == ENGINE_ERROR && std::strstr(engine_last_error(e), "unconfirmed"),
+         "accepted another move with unknown device ownership");
+  for (uint32_t i = 3; i < 7; ++i) submit(e, 0);
+  EXPECT(engine_checkpoint(e, 0, 1) == ENGINE_OK, "drain");
+  engine_event events[64]{};
+  uint32_t got = 0, tokens = 0, steps = 0, done = 0;
+  EXPECT(engine_poll(e, events, 64, &got) == ENGINE_OK, "poll");
+  for (uint32_t i = 0; i < got; ++i) {
+    const auto &ev = events[i];
+    EXPECT(ev.kind != ENGINE_EVENT_ERROR, "plan failed: %s", engine_last_error(e));
+    if (ev.kind == ENGINE_EVENT_TOKEN) {
+      EXPECT(ev.token == 7 && ev.value == 3 + tokens, "token order");
+      ++tokens;
+    }
+    if (ev.kind == ENGINE_EVENT_STEP) ++steps;
+    if (ev.kind == ENGINE_EVENT_DONE) ++done;
+  }
+  EXPECT(tokens == 5 && done == 1 && steps == 7 && history.size() == 7,
+         "events: %u tokens %u done %u steps %zu positions", tokens, done, steps, history.size());
+  for (size_t i = 0; i < history.size(); ++i)
+    EXPECT(history[i].pos == i && history[i].token == (i < 3 ? int(i + 1) : 7), "history at %zu", i);
+  admit(e, 1, {1, 2, 9}, 1);
+  EXPECT(engine_restore(e, 1, 0) == ENGINE_OK && restored == 1, "lost checkpoint");
+  engine_close(e);
+  EXPECT(!active && opened == 1 && !pinned, "reopened the model or leaked memory");
+
+  // Even a failed attempt can leave driver objects on a proposed card. The
+  // original model still works; a subsequent success cannot vouch for these handles.
+  history.clear();
+  EXPECT(open_engine(&c, &info, &e, opener) == ENGINE_OK, "open: %s", engine_last_error(nullptr));
+  admit(e, 0, {1, 2, 3}, 2);
+  submit(e, 0, 3);
+  fail = partial_release = true;
+  EXPECT(engine_reshard(e, &t, &info) == ENGINE_ERROR && std::strstr(engine_last_error(e), "unconfirmed"),
+         "failed transfer hid incomplete cleanup of its target");
+  fail = partial_release = false;
+  EXPECT(engine_reshard(e, &t, &info) == ENGINE_ERROR && std::strstr(engine_last_error(e), "unconfirmed"),
+         "another move after incomplete rollback cleanup");
+  for (uint32_t i = 1; i < 4; ++i) submit(e, 0);
+  EXPECT(engine_checkpoint(e, 0, 0) == ENGINE_OK && history.size() == 4, "old placement stopped serving");
+  EXPECT(history[3].pos == 3 && history[3].token == 7, "lost the pending decode token");
+  engine_close(e);
+  EXPECT(!active && opened == 2 && !pinned, "rollback leaked state");
+}
+
 // Admit hands the reset to the engine thread, which does it, then the images, before the slot's first step.
 void test_reset_before_first_plan() {
   engine_ctx *e = open_test_engine(2, 64, 0);
@@ -226,6 +369,81 @@ void test_restore_sets_up_first() {
   EXPECT(wait_plans(e, 1) == 0, "the plan after restore failed: %s", engine_last_error(e));
   EXPECT(find_call(fake->calls(), "reset", 0, (size_t)ld + 1) < 0, "the slot was reset after the restore");
   EXPECT(!fake->overlap, "two model calls overlapped");
+  engine_close(e);
+}
+
+void test_plan_bounds_and_wake_failure() {
+  struct Probe : FakeModel {
+    using FakeModel::FakeModel;
+    uint32_t high = 0;
+    bool fail_free = false, fail_wake = false;
+    void kv_need(uint32_t n, uint32_t) override { high = n; }
+    void sleep() override {
+      if (fail_wake) throw std::runtime_error("cleanup failed");
+    }
+    void wake() override {
+      if (fail_wake) throw std::runtime_error("load failed");
+    }
+    void free_checkpoints(std::vector<uint8_t *> &ptrs) override {
+      FakeModel::free_checkpoints(ptrs);
+      if (fail_free) throw std::runtime_error("unpin failed");
+    }
+  };
+  auto opener = [](const std::string &, const Options &opt) -> std::unique_ptr<Model> {
+    auto m = std::make_unique<Probe>(opt);
+    fake = m.get();
+    return m;
+  };
+  engine_config c{};
+  c.model_path = "probe";
+  c.slots = 1;
+  c.checkpoints = 1;
+  c.max_ctx = 64;
+  engine_ctx *e = nullptr;
+  EXPECT(open_engine(&c, nullptr, &e, opener) == ENGINE_OK, "open probe");
+  auto &probe = static_cast<Probe &>(*fake);
+  engine_step_plan p{};
+  p.kv_free = probe.kv_pages();
+  p.nslots = 1;
+  p.slots[0] = UINT32_MAX;
+  EXPECT(engine_submit(e, &p) == ENGINE_BAD_ARGUMENT, "accepted bad decode slot");
+  p.slots[0] = 0;
+  p.npieces = 1;
+  p.pieces[0].slot = 1;
+  EXPECT(engine_submit(e, &p) == ENGINE_BAD_ARGUMENT, "accepted bad prompt slot");
+  p.nslots = p.npieces = 0;
+  engine_page_change change{0, 0, ENGINE_NO_PAGE, 9, UINT32_MAX};
+  p.npages = 1;
+  p.pages = &change;
+  auto run = [&](uint32_t high) {
+    EXPECT(engine_submit(e, &p) == ENGINE_OK && !wait_plans(e, 1), "plan: %s", engine_last_error(e));
+    EXPECT(probe.high == high, "KV demand %u instead of %u", probe.high, high);
+  };
+  run(0);
+  change.page = 6;
+  change.cells = 0;
+  run(7);
+  p.npages = 0;
+  p.pages = nullptr;
+  p.nslots = 1;
+  run(7);
+  admit(e, 0, {1}, 1);
+  run(0);
+  EXPECT(engine_release(e, 0) == ENGINE_OK, "release");
+  p.npages = 1;
+  p.pages = &change;
+  run(7);
+
+  probe.fail_free = true;
+  EXPECT(engine_sleep(e) == ENGINE_ERROR && engine_submit(e, &p) == ENGINE_ERROR, "submission after failed unpin");
+  probe.fail_wake = true;
+  EXPECT(engine_wake(e, nullptr) == ENGINE_ERROR && std::string(engine_last_error(e)) == "load failed",
+         "wake cleanup hid primary error");
+  probe.fail_free = probe.fail_wake = false;
+  EXPECT(engine_wake(e, nullptr) == ENGINE_OK, "retry: %s", engine_last_error(e));
+  p.npages = 0;
+  p.pages = nullptr;
+  run(0);
   engine_close(e);
 }
 
@@ -386,6 +604,36 @@ void test_checkpoint_busy_blocks_drop_and_sleep() {
 
 // Exceeding ENGINE_MAX_CARDS fails loudly with the card-limit message, and up to ENGINE_MAX_CARDS cards carry all
 // per-card fields across open, sleep and wake.
+void test_row_images() {
+  struct RowModel final : FakeModel {
+    using FakeModel::FakeModel;
+    uint32_t image_tokens_max() const override { return 4; }
+    ImageShape image_shape() const override { return {10, kNoToken, 588, 2, 12, 13, 110}; }
+  };
+  engine_config c{};
+  c.model_path = "row";
+  c.slots = 1;
+  c.max_ctx = 64;
+  engine_ctx *e = nullptr;
+  auto opener = [](const std::string &, const Options &o) -> std::unique_ptr<Model> {
+    return std::make_unique<RowModel>(o);
+  };
+  engine_info info{};
+  EXPECT(open_engine(&c, &info, &e, opener) == ENGINE_OK, "open: %s", engine_last_error(nullptr));
+  EXPECT(info.image_patch_bytes == 588 && info.image_merge == 2, "encoder patch layout");
+  std::vector<uint8_t> pixels(4 * 4 * 588);
+  const engine_image im{1, 4, 4, 1, pixels.data()};
+  admit(e, 0, {1, 10, 10, 12, 10, 10, 13}, 1);
+  EXPECT(engine_admit_images(e, 0, &im, 1) == ENGINE_OK, "four patches, six tokens: %s", engine_last_error(e));
+  EXPECT(engine_release(e, 0) == ENGINE_OK, "release");
+  admit(e, 0, {1, 10, 10, 10, 10, 10, 13}, 1);
+  EXPECT(engine_admit_images(e, 0, &im, 1) == ENGINE_BAD_ARGUMENT, "missing row break");
+  EXPECT(engine_release(e, 0) == ENGINE_OK, "release");
+  admit(e, 0, {1, 10, 10, 12, 10, 10}, 1);
+  EXPECT(engine_admit_images(e, 0, &im, 1) == ENGINE_BAD_ARGUMENT, "missing end");
+  engine_close(e);
+}
+
 void test_multi_card_abi() {
   engine_config c{};
   c.model_path = "fake";
@@ -407,7 +655,14 @@ void test_multi_card_abi() {
 
   fake_cards = ENGINE_MAX_CARDS;
   engine_info info{};
-  EXPECT(open_engine(&c, &info, &e, open_fake) == ENGINE_OK, "open 8 cards: %s", engine_last_error(nullptr));
+  c.card_memory_bytes = 12ull << 30;
+  auto limited = [](const std::string &path, const Options &o) {
+    EXPECT(o.card_memory(16ull << 30) == 12ull << 30, "large card was not capped");
+    EXPECT(o.card_memory(10ull << 30) == 10ull << 30, "small card lost capacity");
+    EXPECT(o.reserve_bytes == 1ull << 30, "memory cap changed the default reserve");
+    return open_fake(path, o);
+  };
+  EXPECT(open_engine(&c, &info, &e, limited) == ENGINE_OK, "open 8 cards: %s", engine_last_error(nullptr));
   EXPECT(info.api_version == ENGINE_API_VERSION && info.cards == ENGINE_MAX_CARDS, "info cards=%u", info.cards);
   for (uint32_t i = 0; i < ENGINE_MAX_CARDS; i++) {
     EXPECT(info.device_bytes[i] == (uint64_t)(i + 1) * 1024, "device_bytes[%u]", i);
@@ -432,14 +687,17 @@ int main() {
     std::printf("SKIP: this CPU lacks %s, which the tests' ggml build uses\n", missing.c_str());
     return 77;
   }
+  test_live_placement();
   test_reset_before_first_plan();
   test_fixed_work_trace();
   test_reset_error_is_an_event();
   test_admits_beside_plans();
   test_restore_sets_up_first();
+  test_plan_bounds_and_wake_failure();
   test_private_prefix_tail();
   test_disk_files_check_layout();
   test_checkpoint_busy_blocks_drop_and_sleep();
+  test_row_images();
   test_multi_card_abi();
   std::printf("engine_thread_test: ok\n");
   return 0;

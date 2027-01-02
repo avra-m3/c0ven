@@ -23,8 +23,21 @@ class DirectReader {
   static constexpr unsigned kThreads = 8;             // the thread count when there is no probe
   static constexpr uint64_t kProbeSpan = 1ull << 30;  // the file size probe_threads needs
 
-  explicit DirectReader(const std::vector<std::string> &paths, unsigned threads = kThreads);
-  ~DirectReader();
+  // Disk readers may change their concurrency or arena while keeping the original open files.
+  class Files {
+   public:
+    explicit Files(const std::vector<std::string> &paths);
+    ~Files();
+    Files(const Files &) = delete;
+    Files &operator=(const Files &) = delete;
+   private:
+    friend class DirectReader;
+    std::vector<std::string> paths_;
+    std::vector<int> fds_;
+  };
+  using Handles = std::shared_ptr<const Files>;
+  explicit DirectReader(const std::vector<std::string> &paths, unsigned threads = kThreads, Handles files = {});
+  Handles handles() const { return files_; }
   DirectReader(const DirectReader &) = delete;
   DirectReader &operator=(const DirectReader &) = delete;
 
@@ -57,8 +70,9 @@ class DirectReader {
   uint64_t bytes_read() const { return bytes_read_; }
 
  private:
-  std::vector<int> fds_;
-  std::vector<std::string> paths_;
+  Handles files_;
+  const std::vector<int> &fds_;
+  const std::vector<std::string> &paths_;
   ReadPool pool_;
   mutable std::atomic<uint64_t> bytes_read_{0};
 };

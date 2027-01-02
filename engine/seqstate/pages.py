@@ -17,7 +17,7 @@ the pages from `high` up to the expert cache (DESIGN.md, section 6).
 from __future__ import annotations
 
 import heapq
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 
 HIGH_BLOCK = 256
 """`high` moves in blocks of this many pages."""
@@ -44,6 +44,37 @@ class PagePool:
         self.size = pages
         self._block_used = [0] * -(-pages // HIGH_BLOCK)  # pages in use per block of HIGH_BLOCK
         self._top = -1  # the highest block with a page in use
+
+    def repack(self, pages: int, classes: int, tables: Iterable[Sequence[int]]) -> tuple[PagePool, tuple[int, ...]]:
+        """Pack a fresh pool in logical class order. The source is untouched until the caller publishes the result."""
+        if pages == self.size and classes == self.classes:
+            return self, tuple(i if refs else -1 for i, refs in enumerate(self._refs))
+        pool = PagePool(pages, classes)
+        mapping = [-1] * self.size
+        # Each new free list starts sorted. Consume its prefix once instead of
+        # reserving and heap-popping one page at a time in the scheduler.
+        used = [0] * classes
+        for ids in tables:
+            for logical, src in enumerate(ids):
+                dst = mapping[src]
+                k = logical % classes
+                if dst < 0:
+                    dst = k + used[k] * classes
+                    if dst >= pages:
+                        raise PoolExhausted(f"not enough pages for class {k}")
+                    mapping[src] = dst
+                    used[k] += 1
+                    pool._block_used[dst // HIGH_BLOCK] += 1
+                elif dst % classes != k:
+                    raise ValueError("shared KV page has conflicting logical classes")
+                pool._refs[dst] += 1
+        for k, count in enumerate(used):
+            if count:
+                del pool._free[k][:count]
+                pool._top = max(pool._top, (k + (count - 1) * classes) // HIGH_BLOCK)
+        if any((pool._refs[d] if d >= 0 else 0) != self._refs[s] for s, d in enumerate(mapping)):
+            raise ValueError("unaccounted KV page reference")
+        return pool, tuple(mapping)
 
     def _counts(self, n: Counts) -> list[int]:
         if isinstance(n, int):

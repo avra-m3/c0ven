@@ -5,9 +5,11 @@ from __future__ import annotations
 import io
 import json
 import os
+import queue
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 from collections.abc import Iterator
 from dataclasses import replace
@@ -17,12 +19,13 @@ from typing import TextIO, cast
 import pytest
 
 import protocol
-from engine import fit
-from engine.api.interface import EngineError, ErrorCode, StepPlan
+from engine import fit, process
+from engine.api.interface import EngineError, EngineFacts, ErrorCode, StepPlan
 from engine.api.mock import MockEngine
 from engine.api.reference import ReferenceEngine
 from engine.process import SwapWatch, architecture, cache_dir, make_engine, model_module, read_cost, serve
 from engine.scheduler import SchedulerOptions, every_16k
+from engine.seqstate.disk import DiskTier
 from engine.timing import CostModel
 from tests.helpers import open_config, plan_options, write_gguf
 
@@ -89,9 +92,17 @@ def test_a_plan_that_does_not_fit_is_refused():
     assert p.stdout.startswith("ERR - memory plan:")
 
 
+def test_a_tight_arena_can_spill_before_shortening_the_context():
+    config, memory = model_module("qwen4exp").open_config(None, plan_options(slots=1, ram_max=20 * 2**30))
+    assert memory.tiers is not None
+    assert sum(memory.tiers.ssd) > 0
+    assert config.host_experts == memory.tiers.arena
+    assert memory.host_bytes <= 20 * 2**30
+
+
 def test_a_plan_over_ram_max_is_refused_with_options_that_fit():
     p = subprocess.run(
-        [sys.executable, "-m", "engine", "--backend", "mock", "--arch", "qwen4exp", "--ram-max", "20"],
+        [sys.executable, "-m", "engine", "--backend", "mock", "--arch", "qwen4exp", "--ram-max", "6"],
         input="",
         capture_output=True,
         text=True,
@@ -114,15 +125,13 @@ def test_card_memory_lowers_the_cards_memory_and_never_raises_it():
     assert card_memory([12 * 2**30], 16) == 12 * 2**30
 
 
-def test_the_core_leaves_free_what_card_memory_takes_off():
-    from engine.api.interface import CORE_RESERVE  # noqa: PLC0415
-    from engine.process import card_reserve  # noqa: PLC0415
+@pytest.mark.parametrize("limit", ["0", "-1", "nan", "inf", str(1 << 34)])
+def test_card_memory_must_fit_the_native_limit(limit: str):
+    from engine.process import parse_args  # noqa: PLC0415
 
-    assert card_reserve([24 * 2**30], None) == 0
-    assert card_reserve([], 10) == 0
-    assert card_reserve([12 * 2**30], 16) == 0
-    assert card_reserve([24 * 2**30, 24 * 2**30], 20) == CORE_RESERVE + 4 * 2**30
-    assert card_reserve([24 * 2**30, 23 * 2**30], 20) == CORE_RESERVE + 4 * 2**30
+    with pytest.raises(SystemExit) as error:
+        parse_args(["--backend", "mock", "--arch", "qwen4exp", "--card-memory", limit])
+    assert error.value.code == 2
 
 
 def test_a_card_memory_too_small_is_refused_with_what_fits():
@@ -232,6 +241,50 @@ def test_sleep_cancels_the_running_request_and_refuses_the_queued_one(exit_after
     assert (e.p.wait(timeout=30) if exit_after else e.quit()) == 0
 
 
+def test_startup_rejects_invalid_disk_root_before_ready(tmp_path: Path):
+    root = tmp_path / "not-a-directory"
+    root.touch()
+    engine = MockEngine()
+    out = io.StringIO()
+    status = serve(
+        engine,
+        open_config(),
+        rule=every_16k,
+        options=SchedulerOptions(),
+        stdin=io.StringIO("QUIT\n"),
+        stdout=out,
+        disk=lambda facts: DiskTier(root, "test", 2**20, facts=facts),
+    )
+    assert status == 1
+    with pytest.raises(EngineError, match="not open"):
+        _ = engine.config
+    (failure,) = [protocol.parse_event(line) for line in out.getvalue().splitlines()]
+    assert isinstance(failure, protocol.Error)
+    assert failure.rid is None
+    assert str(root) in failure.message
+
+
+def test_wake_rejects_changed_disk_policy_before_ready(tmp_path: Path):
+    class ChangedTail(MockEngine):
+        def wake(self) -> EngineFacts:
+            return replace(super().wake(), private_prefix_tail=True)
+
+    out = io.StringIO()
+    status = serve(
+        ChangedTail(),
+        open_config(),
+        rule=every_16k,
+        options=SchedulerOptions(),
+        stdin=cast("TextIO", lines_apart(["SLEEP", "WAKE"], apart_s=0.01, quit_after_s=0.2)),
+        stdout=out,
+        disk=lambda facts: DiskTier(tmp_path, "test", 2**20, facts=facts),
+    )
+    assert status == 1
+    events = [protocol.parse_event(line) for line in out.getvalue().splitlines()]
+    assert [type(e) for e in events] == [protocol.Info, protocol.Ready, protocol.Asleep, protocol.Error]
+    assert "private prefix tail policy mismatch" in events[-1].encode()
+
+
 def test_exit_does_not_acknowledge_a_failed_close():
     class FailsAtClose(MockEngine):
         def close(self) -> None:
@@ -279,19 +332,36 @@ def test_stats_are_answered_awake_and_asleep():
 def test_the_load_facts_are_in_the_info_line():
     e = Pipe()
     info = e.until(protocol.Ready)[0]
+    assert e.quit() == 0
     assert isinstance(info, protocol.Info)
     assert float(info.facts["load_s"]) >= 0
-    assert {"pswpout", "compact_stall"} <= info.facts.keys()
-    assert e.quit() == 0
+    try:
+        available: set[str] = {line.partition(" ")[0] for line in Path("/proc/vmstat").read_text().splitlines()}
+    except OSError:
+        available = set()
+    counters = {"pswpout", "compact_stall"}
+    assert counters & info.facts.keys() == counters & available
+
+
+def test_load_counters_report_changes_only_when_read_twice(monkeypatch: pytest.MonkeyPatch):
+    readings = iter([{"pswpout": 7, "compact_stall": 3}, {"pswpout": 16, "compact_stall": 5}, {"pswpout": 20}])
+    monkeypatch.setattr(process, "vmstat", lambda: next(readings))
+    load = process.Load()
+    facts = load.facts()
+    assert facts["pswpout"] == "9"
+    assert facts["compact_stall"] == "2"
+    assert "compact_stall" not in load.facts()
 
 
 class Recording(MockEngine):
     def __init__(self) -> None:
         super().__init__()
         self.plans: list[StepPlan] = []
+        self.submitted = threading.Event()
 
     def submit(self, plan: StepPlan) -> None:
         self.plans.append(plan)
+        self.submitted.set()
         super().submit(plan)
 
 
@@ -304,16 +374,33 @@ def lines_apart(lines: list[str], apart_s: float, quit_after_s: float) -> Iterat
     yield protocol.Quit().encode() + "\n"
 
 
-def test_requests_sent_together_read_their_prompts_in_one_plan():
+def test_requests_sent_together_read_their_prompts_in_one_plan(monkeypatch: pytest.MonkeyPatch):
     engine = Recording()
-    gens = [protocol.Gen(rid, 4, tuple(range(3, 11))).encode() for rid in range(1, 5)]
-    stdin = cast("TextIO", lines_apart(gens, apart_s=0.0002, quit_after_s=0.2))
+    gens = (protocol.Gen(rid, 4, tuple(range(3, 11))) for rid in range(1, 5))
+
+    def burst(_stream: TextIO, commands: queue.Queue[protocol.Command], _controller: object) -> None:
+        get = commands.get
+
+        # Only the first GEN is ready. Each further one arrives during a gather wait.
+        def receive(block: bool = True, timeout: float | None = None) -> protocol.Command:
+            if block and timeout == process.GATHER_S and process.GATHER_S > 0:
+                if (gen := next(gens, None)) is not None:
+                    return gen
+                raise queue.Empty
+            return get(block, timeout)
+
+        monkeypatch.setattr(commands, "get", receive)
+        commands.put(next(gens))
+        engine.submitted.wait(timeout=5)
+        commands.put(protocol.Quit())
+
+    monkeypatch.setattr(process, "_reader", burst)
     status = serve(
         engine,
         open_config(slots=4),
         rule=every_16k,
         options=SchedulerOptions(),
-        stdin=stdin,
+        stdin=io.StringIO(),
         stdout=io.StringIO(),
     )
     assert status == 0
@@ -524,22 +611,41 @@ def test_the_cost_model_is_kept_at_exit_and_read_at_the_next_start(tmp_path: Pat
 
 def test_the_cost_model_is_kept_at_a_sleep(tmp_path: Path):
     file = tmp_path / "cost-x.json"
-    lines = [protocol.Gen(1, 4, tuple(range(3, 40))).encode(), protocol.Sleep().encode()]
-    stdin = cast("TextIO", lines_apart(lines, apart_s=0.2, quit_after_s=0.3))
-    serve(MockEngine(), open_config(), rule=every_16k, options=SchedulerOptions(), stdin=stdin, stdout=io.StringIO())
-    assert not file.exists(), "no file without the cache directory"
-    stdin = cast("TextIO", lines_apart(lines, apart_s=0.2, quit_after_s=0.3))
+    done = threading.Event()
+    asleep = threading.Event()
+
+    class Replies(io.StringIO):
+        saved: CostModel | None = None
+
+        def write(self, line: str, /) -> int:
+            event = protocol.parse_event(line)
+            if isinstance(event, protocol.Done):
+                done.set()
+            if isinstance(event, protocol.Asleep):
+                self.saved = read_cost(file)
+                asleep.set()
+            return super().write(line)
+
+    def requests() -> Iterator[str]:
+        yield protocol.Gen(1, 4, tuple(range(3, 300))).encode() + "\n"
+        if done.wait(timeout=5):
+            yield "SLEEP\n"
+            asleep.wait(timeout=5)
+
+    replies = Replies()
     status = serve(
         MockEngine(),
         open_config(),
         rule=every_16k,
         options=SchedulerOptions(),
-        stdin=stdin,
-        stdout=io.StringIO(),
+        stdin=cast("TextIO", requests()),
+        stdout=replies,
         cost_file=file,
     )
     assert status == 0
-    assert read_cost(file) is not None
+    kept = replies.saved
+    assert kept is not None
+    assert kept.to_dict()["s"] != CostModel.initial().to_dict()["s"]
 
 
 class FailsAtSubmit(MockEngine):
@@ -670,6 +776,8 @@ def test_the_architecture_is_read_from_the_first_shard(tmp_path: Path):
 def test_an_architecture_without_a_setup_module_is_refused():
     with pytest.raises(SystemExit, match="'testarch' is not supported"):
         model_module("testarch")
+    with pytest.raises(SystemExit, match="'shared' is not supported"):
+        model_module("shared")
 
 
 def test_the_reference_backend_refuses_an_architecture_it_has_no_records_of():
@@ -717,8 +825,39 @@ def test_indexed_checkpoint_identities(tmp_path: Path):
         previous = current
 
 
+def test_disk_identity_includes_external_mtp_shards(tmp_path: Path):
+    from engine.process import disk_identity  # noqa: PLC0415
+
+    facts = replace(MockEngine().open(open_config(context=8192)), private_prefix_tail=True)
+    target = tmp_path / "nano.gguf"
+    mtp = tmp_path / "mtp-nano.gguf"
+    alias = tmp_path / "target.gguf"
+    alias.symlink_to(target)
+    target.write_bytes(b"one")
+    mtp.write_bytes(b"two")
+
+    def keys() -> tuple[str, str]:
+        embedded = disk_identity(target, facts)
+        assert embedded == disk_identity(target, facts, shard_paths=(str(alias),))
+        companion = disk_identity(target, facts, shard_paths=(str(alias), str(mtp)))
+        assert companion != embedded
+        return embedded, companion
+
+    previous = keys()
+    for path in (mtp, target):
+        st = path.stat()
+        new = tmp_path / "new"
+        new.write_bytes(b"new")
+        os.utime(new, ns=(st.st_atime_ns, st.st_mtime_ns))
+        new.replace(path)
+        current = keys()
+        assert (current[0] != previous[0]) == (path == target)
+        assert current[1] != previous[1]
+        previous = current
+
+
 def test_disk_identity_depends_on_context_and_all_shards(tmp_path: Path):
-    from engine.process import disk_identity, parse_args  # noqa: PLC0415
+    from engine.process import disk_identity  # noqa: PLC0415
 
     f_a = MockEngine().open(open_config(context=8192))
     f_b = MockEngine().open(open_config(context=16384))
@@ -732,6 +871,7 @@ def test_disk_identity_depends_on_context_and_all_shards(tmp_path: Path):
     s3.write_bytes(b"")
     original = disk_identity(s1, f_a)
     assert original == disk_identity(s3, f_a)
+    assert original == disk_identity(s3, f_a, shard_paths=tuple(map(str, (s1, s2, s3))))
     assert original != disk_identity(s1, f_b)
     assert original != disk_identity(s1, replace(f_a, checkpoint_layout=42))
     st = s2.stat()
@@ -741,15 +881,22 @@ def test_disk_identity_depends_on_context_and_all_shards(tmp_path: Path):
     replacement.replace(s2)
     assert original != disk_identity(s1, f_a) == disk_identity(s2, f_a)
 
-    with pytest.raises(SystemExit):
-        parse_args(["--arch", "qwen4exp", "--kv-disk-gib", "0"])
-    for bad in ("-2", "nan", "inf"):
+
+@pytest.mark.parametrize("arch", ["qwen4", "qwen4exp", "nemochonk"])
+def test_common_disk_options(arch: str, tmp_path: Path) -> None:
+    from engine.process import parse_args  # noqa: PLC0415
+
+    args = ["--backend", "mock", "--arch", arch, "--kv-disk", str(tmp_path), "--kv-disk-gib"]
+    options = parse_args([*args, "16"])
+    assert options.kv_disk == tmp_path
+    assert options.kv_disk_gib == 16
+    for bad in ("0", "-2", "nan", "inf"):
         with pytest.raises(SystemExit):
-            parse_args(["--arch", "qwen4exp", "--kv-disk-gib", bad])
+            parse_args([*args, bad])
 
 
 def test_more_than_max_cards_is_refused_with_a_helpful_nudge(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
     from engine import host, process  # noqa: PLC0415
     from engine.api import abi, native  # noqa: PLC0415
@@ -765,6 +912,8 @@ def test_more_than_max_cards_is_refused_with_a_helpful_nudge(
     def same_card(card: host.Card) -> host.Card:
         return card
 
+    machine = host.read(tmp_path, affinity={0})
+    monkeypatch.setattr(host, "read", lambda: machine)
     monkeypatch.setattr(native, "cards", read_cards)
     monkeypatch.setattr(host, "slot_link", same_card)
     assert process.main(["--backend", "native", "--model", "fake.gguf", "--arch", "qwen4exp"]) == 1
@@ -784,13 +933,11 @@ def test_worker_override(arch: str, monkeypatch: pytest.MonkeyPatch):
         assert config.cpu_workers == int(value)
 
 
-@pytest.mark.parametrize(("arch", "served"), [("qwen4", 2), ("qwen4exp", 4)])
-def test_planning_cards(arch: str, served: int):
+@pytest.mark.parametrize("arch", ["qwen4", "qwen4exp"])
+def test_planning_cards(arch: str):
     setup = model_module(arch)
-    # Both Qwen setups receive all visible cards. Qwen4 limits its own tensor split.
-    assert setup.planning_cards(4) == 4
     config, mp = setup.open_config(None, plan_options(cards=4, context=4096))
-    assert config.max_cards == mp.cards == served
+    assert config.max_cards == mp.cards == 4
 
 
 def test_qwen4exp_setup_plans_for_up_to_eight_cards() -> None:
@@ -806,17 +953,24 @@ def test_qwen4exp_setup_plans_for_up_to_eight_cards() -> None:
 
 
 def test_hugetlb_fallback_past_host_limit_fails_serve() -> None:
-    from engine.api.interface import EngineFacts  # noqa: PLC0415
     from engine.models.qwen4 import setup as q4_setup  # noqa: PLC0415
     from engine.process import serve  # noqa: PLC0415
 
     gib = 2**30
     opts = plan_options(
-        slots=2, context=262_144, checkpoints=4, hugetlb_pool=32 * gib, huge_page=gib, host_memory=20 * gib
+        slots=2,
+        context=262_144,
+        checkpoints=4,
+        kv_resident=32768,
+        hugetlb_pool=32 * gib,
+        huge_page=gib,
+        host_memory=20 * gib,
     )
     cfg, mp = q4_setup.open_config(None, replace(opts, kv_hugetlb=6 * gib, checkpoint_hugetlb=gib))
     assert cfg.hugetlb_arena
-    assert cfg.huge_fallback_bytes == 20 * gib - mp.host_bytes
+    assert mp.kv_reserved_bytes > 0
+    assert mp.ordinary_host_limit == 15 * gib
+    assert cfg.huge_fallback_bytes == mp.ordinary_host_limit - mp.host_bytes
     engine = MockEngine()
 
     def reject_fallback(facts: EngineFacts) -> str | None:
