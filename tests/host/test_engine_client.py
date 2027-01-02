@@ -80,6 +80,43 @@ def test_requests_and_cancellation_pass_a_pending_plan(monkeypatch: pytest.Monke
     asyncio.run(main())
 
 
+@pytest.mark.parametrize("cancel", [False, True])
+def test_abandoned_reshard_releases_lock_and_discards_child(cancel: bool):
+    child = """
+import sys, time
+print("READY 4096 2", flush=True)
+if sys.stdin.readline().startswith("RESHARD "):
+    print("PLACEMENT draining {}", flush=True)
+    time.sleep(30)
+"""
+
+    async def main() -> None:
+        client = EngineClient([sys.executable, "-c", child])
+        try:
+            await client.start()
+            client.start_timeout_s = 5 if cancel else 0.25
+            draining = asyncio.Event()
+            target = protocol.Reshard(("0000:01:00.0",))
+            task = asyncio.create_task(client.reshard(target, lambda _: draining.set()))
+            async with asyncio.timeout(5):
+                await draining.wait()
+                if cancel:
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+                else:
+                    with pytest.raises(EngineUnavailable, match="did not reshard"):
+                        await task
+                assert not client.alive
+                client.start_timeout_s = 5
+                await client.start()
+                assert client.state.starts == 2
+        finally:
+            await client.close()
+
+    asyncio.run(main())
+
+
 def test_interleaved_request_and_control_replies():
     # Hold all replies until the request, stats and change have reached the same child.
     child = """

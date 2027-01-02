@@ -635,6 +635,60 @@ def test_a_client_gone_stops_its_request(model: Model, engine: FakeEngine, path:
     assert statuses == [200 if body.get("stream") else 499]
 
 
+def test_final_snapshot_failure_still_closes_engine(model: Model, engine: FakeEngine, monkeypatch: pytest.MonkeyPatch):
+    closed = False
+
+    async def fail() -> dict[str, str]:
+        raise RuntimeError("snapshot failed")
+
+    async def close() -> None:
+        nonlocal closed
+        closed = True
+
+    monkeypatch.setattr(engine, "stats", fail)
+    monkeypatch.setattr(engine, "close", close)
+    with pytest.raises(RuntimeError, match="snapshot failed"), TestClient(create_app(model, engine, metrics_log_s=60)):
+        pass
+    assert closed
+
+
+def test_text_render_runs_off_the_loop(model: Model, engine: FakeEngine, monkeypatch: pytest.MonkeyPatch):
+    render = generate_module.render
+
+    def checked(*args: Any, **kwargs: Any) -> generate_module.Prompt:
+        with pytest.raises(RuntimeError, match="no running event loop"):
+            asyncio.get_running_loop()
+        return render(*args, **kwargs)
+
+    monkeypatch.setattr(generate_module, "render", checked)
+    with TestClient(create_app(model, engine)) as client:
+        assert client.post("/v1/completions", json={"prompt": "go"}).status_code == 200
+
+
+def test_stream_has_one_reader_with_backpressure_and_propagates_errors():
+    readers: set[asyncio.Task[Any] | None] = set()
+    seen: list[int] = []
+
+    async def source() -> AsyncGenerator[bytes]:
+        for i in range(64):
+            readers.add(asyncio.current_task())
+            seen.append(i)
+            yield bytes([i])
+        raise RuntimeError("stream failed")
+
+    async def main() -> None:
+        stream = _kept_alive(source())
+        for i in range(64):
+            assert await anext(stream) == bytes([i])
+            await asyncio.sleep(0)
+            assert len(seen) == i + 1
+        with pytest.raises(RuntimeError, match="stream failed"):
+            await anext(stream)
+
+    asyncio.run(main())
+    assert len(readers) == 1
+
+
 def test_a_quiet_stream_is_kept_alive():
     async def slow() -> AsyncGenerator[bytes]:
         yield b"a"
