@@ -510,7 +510,7 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
     return static_cast<Job *>(jobs_) + size_t(layer) * STEP_MAX_ROWS;
   }
   uint32_t *ans_seq_ = nullptr;  // [layer], 64 bytes apart: the step the CPU answered last
-  uint32_t *stuck_ = nullptr;    // card 0 gave up waiting for an answer
+  uint32_t *stuck_ = nullptr;    // host timeout, then one KV claim failure flag per device
   float *cpu_y_ = nullptr;   // [layer][embd] the CPU's sum for the misses
   uint32_t *top_idx_ = nullptr;  // [card][candidates]
   float *top_val_ = nullptr;

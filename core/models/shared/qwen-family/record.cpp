@@ -218,7 +218,8 @@ void Runtime::record_list(Card &card, const DecodeLayout &layout, uint32_t W, St
         if (kv_staged_) {
           L.launch(q4("kvs_claim_staged"),
                    {card.ptab, npp_, kv_pages_, card.cells, card.ncells, plan, Ly.where, Ly.spage, Ly.ref, Ly.mark,
-                    Ly.kst, kKvsAhead, Ly.miss, kvs_max_miss(shape_), kvs_req_[card.dev] + (size_t)Ly.idx * kvs_req_stride_},
+                    Ly.kst, kKvsAhead, Ly.miss, kvs_max_miss(shape_), kvs_req_[card.dev] + (size_t)Ly.idx * kvs_req_stride_,
+                    stuck_ + 1 + dev},
                    1, 1, 1, 1024);
           if (host_poll_) {
             L.launch(q4("kvs_wait_staged"),
@@ -237,7 +238,7 @@ void Runtime::record_list(Card &card, const DecodeLayout &layout, uint32_t W, St
                    1024, 1, 1, 64);
         } else {
           L.launch(q4("kvs_claim"), {card.ptab, npp_, kv_pages_, card.cells, card.ncells, plan, Ly.where, Ly.spage,
-                                     Ly.ref, Ly.mark, Ly.kst, kKvsAhead, Ly.miss, kvs_max_miss(shape_)}, 1, 1, 1, 1024);
+                                     Ly.ref, Ly.mark, Ly.kst, kKvsAhead, Ly.miss, kvs_max_miss(shape_), stuck_ + 1 + dev}, 1, 1, 1, 1024);
           L.launch(q4("kvs_gather"), {Ly.khost, Ly.vhost, Ly.kc, Ly.vc, card.nkv, Ly.kst, Ly.miss, kvs_max_miss(shape_)},
                    1024, 1, 1, 64);
         }

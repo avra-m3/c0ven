@@ -195,6 +195,9 @@ std::vector<std::vector<Candidate>> Runtime::step_rows(const StepIn *rows, uint3
     if (first) set_rope(rows[r].slot, rows[r].pos, true);
   }
   run_decode<Job>(key, kvs, rows, n, input);
+  if (kvs)
+    for (uint32_t d = 0; d < ncards_; ++d)
+      if (stuck_[1 + d]) throw std::runtime_error("streamed KV claim exceeds the ring or miss buffer");
   if (*stuck_)
     throw std::runtime_error(kv_staged_ ? "a card gave up waiting for the host (experts or staged KV)"
                                         : "card 0 gave up waiting for the CPU's experts");

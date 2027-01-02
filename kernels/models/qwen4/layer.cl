@@ -675,21 +675,21 @@ __kernel void mtp_cells(__global const uint *first, __global const StepPlan *pla
 #include "qwen-family/stream.h"
 
 REQD_SG __kernel void kvs_claim(__global const uint *pt, uint npp, uint npages, __global const uint *cells_all,
-                                __global const uint *ncells, __global const StepPlan *plan, __global uint *where,
+                                __global uint *ncells, __global const StepPlan *plan, __global uint *where,
                                 __global uint *spage, __global uint *ref, __global uint *mark, __global uint *kst,
-                                uint ahead, __global uint *miss, uint maxmiss) {
+                                uint ahead, __global uint *miss, uint maxmiss, __global uint *failed) {
   __local uint nm;
-  kvs_claim_core(pt, npp, npages, cells_all, ncells, plan, where, spage, ref, mark, kst, ahead, miss, maxmiss, &nm, 0);
+  kvs_claim_core(pt, npp, npages, cells_all, ncells, plan, where, spage, ref, mark, kst, ahead, miss, maxmiss, &nm, 0, failed);
 }
 
 // Staged KV streaming variant: publishes the missed page ids and signals the host doorbell `req` (`[seq, nmiss, pages...]`).
 REQD_SG __kernel void kvs_claim_staged(__global const uint *pt, uint npp, uint npages, __global const uint *cells_all,
-                                       __global const uint *ncells, __global const StepPlan *plan,
+                                       __global uint *ncells, __global const StepPlan *plan,
                                        __global uint *where, __global uint *spage, __global uint *ref,
                                        __global uint *mark, __global uint *kst, uint ahead, __global uint *miss,
-                                       uint maxmiss, __global uint *req) {
+                                       uint maxmiss, __global uint *req, __global uint *failed) {
   __local uint nm;
-  kvs_claim_core(pt, npp, npages, cells_all, ncells, plan, where, spage, ref, mark, kst, ahead, miss, maxmiss, &nm, req);
+  kvs_claim_core(pt, npp, npages, cells_all, ncells, plan, where, spage, ref, mark, kst, ahead, miss, maxmiss, &nm, req, failed);
 }
 
 // One-work-item doorbell wait until the CPU has populated kvs_stage_ with kst[2] missed pages.

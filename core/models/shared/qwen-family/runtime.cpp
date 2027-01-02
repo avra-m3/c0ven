@@ -166,7 +166,7 @@ void Runtime::initialize(const std::string &path, const Binding &binding, Transi
   ans_seq_ = static_cast<uint32_t *>(rt_->alloc_host((size_t)shape_.layers * 64));
   std::memset(ans_seq_, 0, (size_t)shape_.layers * 64);
   stuck_ = static_cast<uint32_t *>(rt_->alloc_host(64));
-  *stuck_ = 0;
+  std::fill_n(stuck_, 1 + ncards_, 0u);
   cpu_y_ = static_cast<float *>(rt_->alloc_host((size_t)shape_.layers * STEP_MAX_ROWS * shape_.embd * 4));
   const uint32_t last_w = last_width();
   top_idx_ = static_cast<uint32_t *>(rt_->alloc_host((size_t)last_w * STEP_MAX_ROWS * opt_.candidates * 4));

@@ -8,11 +8,20 @@
 // CLOCK keeps this epoch's pages and gives the preceding epoch a second chance. kst holds the hand,
 // epoch, miss count, reserved word and ring size. The core claims ahead pages too (ADR-0008).
 static inline void kvs_claim_core(__global const uint *pt, uint npp, uint npages, __global const uint *cells_all,
-                                  __global const uint *ncells, __global const StepPlan *plan, __global uint *where,
+                                  __global uint *ncells, __global const StepPlan *plan, __global uint *where,
                                   __global uint *spage, __global uint *ref, __global uint *mark, __global uint *kst,
                                   uint ahead, __global uint *miss, uint maxmiss, __local uint *nm,
-                                  __global uint *req) {
-  const uint lid = get_local_id(0), W = get_local_size(0), epoch = kst[1] + 1, R = kst[4];
+                                  __global uint *req, __global uint *failed) {
+  const uint lid = get_local_id(0), W = get_local_size(0), R = kst[4];
+  uint epoch = kst[1] + 1;
+  // Zero denotes unclaimed. Clear old stamps before the counter wraps into it.
+  if (!epoch) {
+    for (uint p = lid; p < npages; p += W) mark[p] = 0;
+    for (uint s = lid; s < R; s += W) ref[s] = 0;
+    barrier(CLK_GLOBAL_MEM_FENCE);
+    epoch = 2;
+  }
+  // The high bit reports an invalid required mapping; lookahead may extend past mapped pages.
   if (lid == 0) *nm = 0;
   barrier(CLK_LOCAL_MEM_FENCE);
   for (uint r = 0; r < plan->nrows; r++) {
@@ -29,11 +38,15 @@ static inline void kvs_claim_core(__global const uint *pt, uint npp, uint npages
         if (lp >= npp) continue;
         p = pt ? pt[slot * npp + lp] : slot * npp + lp;
       }
-      if (p >= npages) continue;
+      if (p >= npages) {
+        if (i < n) atomic_or(nm, 0x80000000u);
+        continue;
+      }
       if (atomic_xchg(&mark[p], epoch) == epoch) continue;  // claimed already this step
       const uint s = where[p];
       if (s != KV_NO_PAGE) {
-        ref[s] = epoch;
+        if (s < R) ref[s] = epoch;
+        else atomic_or(nm, 0x80000000u);
         continue;
       }
       const uint k = atomic_inc(nm);
@@ -42,15 +55,22 @@ static inline void kvs_claim_core(__global const uint *pt, uint npp, uint npages
   }
   barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
   if (lid != 0) return;
-  const uint n = min(*nm, maxmiss);
+  uint n = *nm <= maxmiss ? *nm : 0;
   uint hand = kst[0] < R ? kst[0] : 0;
   for (uint k = 0; k < n; k++) {
     const uint p = miss[2 * k];
-    for (;;) {
+    // One lap clears the preceding epoch. A second without a victim means all slots are live.
+    ulong left = 2ul * R;
+    while (left) {
       const uint e = ref[hand];
       if (e != epoch && e + 1 != epoch) break;
       if (e + 1 == epoch) ref[hand] = 0;
       hand = hand + 1 < R ? hand + 1 : 0;
+      --left;
+    }
+    if (!left) {
+      n = k;
+      break;
     }
     const uint old = spage[hand];
     if (old != KV_NO_PAGE && where[old] == hand) where[old] = KV_NO_PAGE;
@@ -60,6 +80,11 @@ static inline void kvs_claim_core(__global const uint *pt, uint npp, uint npages
     miss[2 * k + 1] = hand;
     if (req) req[2 + k] = p;
     hand = hand + 1 < R ? hand + 1 : 0;
+  }
+  if (n != *nm) {
+    // No attention split may follow an unresolved mapping. Still release staged host waits.
+    for (uint r = 0; r < plan->nrows; ++r) ncells[r] = 0;
+    *failed = 1;
   }
   kst[0] = hand;
   kst[1] = epoch;

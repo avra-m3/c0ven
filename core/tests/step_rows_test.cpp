@@ -49,6 +49,49 @@ std::vector<Group> host_groups(const std::vector<int32_t> &slots, uint32_t n) {
   return out;
 }
 
+void check_stream(ze::Runtime &rt, ze::Library &lib, ze::List &list, uint32_t card) {
+  struct Claim {
+    StepPlan plan;
+    uint32_t cells[3], n, where[3], spage[3], ref[3], mark[3], state[5], miss[6], failed, req[5];
+  };
+  auto *p = static_cast<Claim *>(rt.alloc_host(sizeof(Claim)));
+  for (auto module : {"qwen4exp", "qwen4_35b"}) {
+    auto claim = [&](uint32_t ring, uint32_t capacity, uint32_t epoch, bool staged) {
+      *p = {};
+      p->plan.nrows = 1;
+      p->plan.step = 7;
+      p->plan.rows[0].pos = 8;
+      p->n = 3;
+      for (uint32_t i = 0; i < 3; ++i) {
+        p->cells[i] = i * KV_PAGE_CELLS;
+        p->where[i] = p->spage[i] = KV_NO_PAGE;
+        p->ref[i] = epoch;
+      }
+      p->state[1] = epoch;
+      p->state[4] = ring;
+      if (staged)
+        list.launch(lib.get(card, module, "kvs_claim_staged"),
+                    {nullptr, 3u, 3u, &p->cells[0], &p->n, &p->plan, &p->where[0], &p->spage[0],
+                     &p->ref[0], &p->mark[0], &p->state[0], 0u, &p->miss[0], capacity, &p->req[0], &p->failed}, 1, 1, 1, 1024);
+      else
+        list.launch(lib.get(card, module, "kvs_claim"),
+                    {nullptr, 3u, 3u, &p->cells[0], &p->n, &p->plan, &p->where[0], &p->spage[0],
+                     &p->ref[0], &p->mark[0], &p->state[0], 0u, &p->miss[0], capacity, &p->failed}, 1, 1, 1, 1024);
+      list.synchronize();
+      if (staged) EXPECT(p->req[0] == 7 && p->req[1] == p->state[2], "missing claim doorbell");
+    };
+    claim(3, 3, UINT32_MAX, false);
+    EXPECT(!p->failed && p->state[1] == 2 && p->state[2] == 3 && p->n == 3, "claim epoch wrapped");
+    for (uint32_t i = 0; i < 3; ++i)
+      EXPECT(p->where[i] < 3 && p->spage[p->where[i]] == i, "claim map mismatch");
+    claim(3, 2, 1, true);
+    EXPECT(p->failed && !p->n && !p->state[2], "claim overflow exposed a missing page");
+    claim(2, 3, 1, true);
+    EXPECT(p->failed && !p->n && p->state[2] == 2, "exhausted ring did not stop");
+  }
+  rt.free(p);
+}
+
 // Compare each exchange with a scalar reference and the split path with the fused kernel, including inactive rows.
 void check_combine(ze::Runtime &rt, ze::Library &lib, ze::List &L, uint32_t card) {
   constexpr uint32_t W = STEP_MAX_ROWS, N = W * Q_HC_DIM, stride = Q_HC_LR + Q_HC;
@@ -301,6 +344,7 @@ int main() {
   const uint32_t card = 0;
   ze::List L(rt, card, ze::List::immediate);
   int failures = 0;
+  check_stream(rt, lib, L, card);
   check_combine(rt, lib, L, card);
   check_matvec_bf16(rt, lib, L, card);
   if (lib.arch(card).prefer_simd16_bf16_mv) check_hpg_bf16(rt, lib, L, card);
