@@ -14,6 +14,14 @@ void check(bool ok, const char *why) {
   if (!ok) throw std::runtime_error(why);
 }
 
+CacheBudget single_rank(std::span<const LayerSlots> state, size_t spare, uint64_t fixed = 0,
+                        uint64_t blk = 1, uint64_t slot = 1) {
+  CacheBudget budget(blk, 1, state.size());
+  budget.spare[0] = spare;
+  for (size_t l = 0; l < state.size(); ++l) budget.layers[l].push_back({0, fixed, slot, state[l].blocks});
+  return budget;
+}
+
 void failed_launch() {
   struct Job {
     Job() = default;
@@ -157,7 +165,7 @@ int main() {
     t.state[0].blocks = t.state[1].blocks = 1;
     const std::vector<size_t> blocks{1};
     const auto slots = [](uint32_t, size_t n) { return uint32_t(n); };
-    const auto fill = plan_cache_refills(banks, blocks, use, t.state, slots, 2);
+    const auto fill = single_rank(t.state, 1).refills(banks, use, t.state, 2);
     check(fill.size() == 1 && fill[0].layer == 1 && fill[0].expert == 255, "one spare across banks");
     use[0] = 1;
     const auto evict = plan_cache_eviction(banks, blocks, use, t.state, slots);
@@ -174,7 +182,7 @@ int main() {
     reject([&] { choose_swaps(banks, use, t.state, 3, {}, std::span(t.eligible_in).first(64)); });
     reject([&] { plan_cache_eviction(banks, {}, use, t.state, slots); });
     t.state[0].uncached = cold1;
-    reject([&] { plan_cache_refills(banks, blocks, use, t.state, slots, 1); });
+    reject([&] { single_rank(t.state, 1).refills(banks, use, t.state, 1); });
     t.state[0].slot_of = t.spans[1];
     reject([&] { choose_swaps(banks, use, t.state, 1); });
   }
@@ -260,8 +268,7 @@ int main() {
     check(slots_for(0, 25) == 26 && slots_for(0, 26) == 26 && slots_for(0, 27) == 27 && slots_for(0, 28) == 28,
           "non-integral slots per block setup");
     for (const auto [sp, expected] : std::vector<std::pair<size_t, size_t>>{{0, 0}, {1, 0}, {2, 1}, {3, 1}}) {
-      std::vector<size_t> spare = {sp};
-      const auto r = plan_cache_refills(experts, spare, use, state, slots_for, 1);
+      const auto r = single_rank(state, sp, fixed, blk, slot_bytes).refills({1, experts}, use, state, 1);
       check(r.size() == expected, "multi-block refill count");
     }
 
@@ -275,12 +282,10 @@ int main() {
     use2[26] = 10.0f;
     use2[27] = 9.0f;
     use2[experts + 26] = 8.0f;
-    std::vector<size_t> spare2 = {2};
-    const auto r_two = plan_cache_refills(experts, spare2, use2, both, slots_for, 2);
+    const auto r_two = single_rank(both, 2, fixed, blk, slot_bytes).refills({2, experts}, use2, both, 2);
     check(r_two.size() == 1 && r_two[0].layer == 0 && r_two[0].expert == 26,
           "spares not double-counted across layers");
-    std::vector<size_t> spare3 = {3};
-    const auto r_three = plan_cache_refills(experts, spare3, use2, both, slots_for, 2);
+    const auto r_three = single_rank(both, 3, fixed, blk, slot_bytes).refills({2, experts}, use2, both, 2);
     check(r_three.size() == 2 && r_three[0].layer == 0 && r_three[0].expert == 26 && r_three[1].layer == 0 &&
               r_three[1].expert == 27,
           "third spare gives layer 0 slot 28 without double-counting");
@@ -291,10 +296,8 @@ int main() {
     std::vector<int32_t> s0 = {0, -1, -1, -1};
     std::vector<uint32_t> u0 = {1, 2, 3};
     std::vector<LayerSlots> state = {{0, 1, s0, u0}};
-    std::vector<size_t> spare = {1};
     std::vector<float> use = {1.0f, 2.0f, 9.0f, 5.0f};
-    auto slots_for = [](uint32_t, size_t b) -> uint32_t { return (uint32_t)(b * 2); };
-    const auto refills = plan_cache_refills(4, spare, use, state, slots_for, 3);
+    const auto refills = single_rank(state, 1, 0, 2).refills({1, 4}, use, state, 3);
     check(refills.size() == 3, "refilled existing empty slot plus two from spare block");
     check(refills[0].expert == 2 && refills[0].slot == 1, "hottest into existing empty slot");
     check(refills[1].expert == 3 && refills[1].slot == 2, "second hottest into new block slot 2");

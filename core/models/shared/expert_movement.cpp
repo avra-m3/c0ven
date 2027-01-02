@@ -1,4 +1,5 @@
 #include "models/shared/expert_movement.h"
+#include "models/shared/kv_vm.h"
 
 #include <algorithm>
 #include <chrono>
@@ -186,22 +187,81 @@ std::vector<EvictChoice> plan_cache_eviction(BankRows banks, std::span<const siz
   return out;
 }
 
-std::vector<RefillChoice> plan_cache_refills(BankRows banks, std::span<const size_t> spare_blocks,
-                                             std::span<const float> use, std::span<const LayerSlots> state,
-                                             const std::function<uint32_t(uint32_t, size_t)> &slots_for,
-                                             uint32_t max_refills) {
-  const uint32_t layers = banks.size();
-  validate_state(banks, use, state, spare_blocks.size());
-  std::vector<size_t> spare(spare_blocks.begin(), spare_blocks.end());
+uint32_t CacheBudget::slots(uint32_t layer, uint32_t cap) const {
+  for (const auto &r : layers.at(layer))
+    cap = vm_cache_slots(r.fixed, blk, r.slot_bytes, cap, r.blocks);
+  return cap;
+}
+
+bool CacheBudget::reserve(uint32_t layer, uint32_t count) {
+  for (const auto &r : layers.at(layer))
+    if (vm_cache_blocks_for(r.fixed, blk, r.slot_bytes, count) > r.blocks + spare.at(r.card)) return false;
+  for (auto &r : layers[layer]) {
+    const size_t want = vm_cache_blocks_for(r.fixed, blk, r.slot_bytes, count);
+    if (want <= r.blocks) continue;
+    spare[r.card] -= want - r.blocks;
+    r.blocks = want;
+  }
+  return true;
+}
+
+std::vector<LayerEvict> CacheBudget::evictions(BankRows banks, std::span<const size_t> need,
+                                               std::span<const float> use, std::span<const LayerSlots> state) const {
+  validate_state(banks, use, state, need.size());
+  std::vector<LayerSlots> rank(state.begin(), state.end());
+  std::vector<LayerEvict> plan(banks.size());
+  for (uint32_t l = 0; l < banks.size(); ++l) plan[l] = {l, UINT32_MAX};
+  // Each rank needs its own deficit back. The victims on a layer are prefixes of the same cold order.
+  for (size_t c = 0; c < spare.size(); ++c) {
+    std::vector<const Rank *> part(banks.size());
+    size_t deficit = 0;
+    for (uint32_t l = 0; l < banks.size(); ++l) {
+      rank[l].group = 0;
+      rank[l].blocks = 0;
+      for (const auto &r : layers.at(l)) {
+        if (r.card != c) continue;
+        part[l] = &r;
+        rank[l].blocks = r.blocks;
+        const auto wanted = need[state[l].group];
+        if (wanted > spare[c]) deficit = wanted - spare[c];
+      }
+    }
+    if (!deficit) continue;
+    auto capacity = [&](uint32_t l, size_t blocks) {
+      const auto cap = banks.range(l).count;
+      const auto *r = part[l];
+      return r ? vm_cache_slots(r->fixed, blk, r->slot_bytes, cap, blocks) : cap;
+    };
+    for (auto &cut : plan_cache_eviction(banks, {&deficit, 1}, use, rank, capacity)) {
+      const auto l = cut.layer;
+      auto &ev = plan[l];
+      ev.keep_slots = std::min(ev.keep_slots, capacity(l, rank[l].blocks - cut.take_blocks));
+      if (cut.victims.size() > ev.victims.size()) ev.victims = std::move(cut.victims);
+    }
+  }
+  std::erase_if(plan, [](const auto &ev) { return ev.keep_slots == UINT32_MAX; });
+  for (auto &ev : plan) {
+    const auto l = ev.layer;
+    const auto old = slots(l, banks.range(l).count);
+    ev.keep_slots = std::min(ev.keep_slots, old);
+    ev.moves = compact_evicted_slots(old, ev.keep_slots, state[l].slot_of, ev.victims);
+  }
+  return plan;
+}
+
+std::vector<RefillChoice> CacheBudget::refills(BankRows banks, std::span<const float> use,
+                                               std::span<const LayerSlots> state, uint32_t max_refills) {
+  const uint32_t count = banks.size();
+  validate_state(banks, use, state);
   struct Side {
     std::vector<uint32_t> hot;   // uncached experts, hottest first
     std::vector<int32_t> empty;  // empty slots, the lowest last
-    size_t blocks = 0, next = 0;
+    size_t next = 0;
     uint32_t capacity = 0;
     const float *use = nullptr;
   };
-  std::vector<Side> side(layers);
-  for (uint32_t l = 0; l < layers; l++) {
+  std::vector<Side> side(count);
+  for (uint32_t l = 0; l < count; l++) {
     const auto slots = state[l].slot_of;
     const auto [base, experts] = banks.range(l);
     const float *u = use.data() + base;
@@ -209,63 +269,40 @@ std::vector<RefillChoice> plan_cache_refills(BankRows banks, std::span<const siz
     sd.use = u;
     sd.hot.assign(state[l].uncached.begin(), state[l].uncached.end());
     for (uint32_t id : sd.hot)
-      if (id >= experts || slots[id] >= 0) throw std::invalid_argument("plan_cache_refills: invalid uncached ID");
+      if (id >= experts || slots[id] >= 0) throw std::invalid_argument("CacheBudget::refills: invalid uncached ID");
     std::sort(sd.hot.begin(), sd.hot.end(), [&](uint32_t a, uint32_t b) { return u[a] != u[b] ? u[a] > u[b] : a < b; });
-    sd.blocks = state[l].blocks;
     if (std::adjacent_find(sd.hot.begin(), sd.hot.end()) != sd.hot.end())
-      throw std::invalid_argument("plan_cache_refills: duplicate uncached ID");
-    sd.capacity = std::min(experts, slots_for(l, sd.blocks));
+      throw std::invalid_argument("CacheBudget::refills: duplicate uncached ID");
+    sd.capacity = this->slots(l, experts);
     std::vector<bool> used(sd.capacity, false);
     for (uint32_t e = 0; e < experts; e++)
       if (slots[e] >= 0) {
         if ((uint32_t)slots[e] >= sd.capacity)
-          throw std::invalid_argument("plan_cache_refills: slot index exceeds layer capacity");
-        if (used[slots[e]]) throw std::invalid_argument("plan_cache_refills: duplicate slot");
+          throw std::invalid_argument("CacheBudget::refills: slot index exceeds layer capacity");
+        if (used[slots[e]]) throw std::invalid_argument("CacheBudget::refills: duplicate slot");
         used[slots[e]] = true;
       }
     for (uint32_t s = sd.capacity; s-- > 0;)
       if (!used[s]) sd.empty.push_back((int32_t)s);
   }
   std::vector<RefillChoice> out;
-  for (uint32_t done = 0; done < max_refills; done++) {
+  while (out.size() < max_refills) {
     int best = -1;
-    size_t best_need = 0;
-    uint32_t best_next_cap = 0;
-    for (uint32_t l = 0; l < layers; l++) {
+    for (uint32_t l = 0; l < count; l++) {
       const Side &sd = side[l];
       if (sd.next == sd.hot.size()) continue;
-      size_t need = 0;
-      uint32_t next_cap = sd.capacity;
-      if (sd.empty.empty()) {
-        const uint32_t experts = uint32_t(state[l].slot_of.size());
-        if (sd.capacity >= experts) continue;
-        const size_t avail = spare[state[l].group];
-        for (size_t k = 1; k <= avail; k++) {
-          const uint32_t c = std::min(experts, slots_for(l, sd.blocks + k));
-          if (c > sd.capacity) {
-            need = k;
-            next_cap = c;
-            break;
-          }
-        }
-        if (!need) continue;
-      }
-      if (best < 0 || sd.use[sd.hot[sd.next]] > side[best].use[side[best].hot[side[best].next]]) {
-        best = (int)l;
-        best_need = need;
-        best_next_cap = next_cap;
-      }
+      if (best < 0 || sd.use[sd.hot[sd.next]] > side[best].use[side[best].hot[side[best].next]]) best = int(l);
     }
     if (best < 0) break;
     Side &sd = side[best];
     if (sd.empty.empty()) {
-      const uint32_t s0 = sd.capacity;
-      sd.blocks += best_need;
-      sd.capacity = best_next_cap;
-      spare[state[best].group] -= best_need;
-      for (uint32_t s = best_next_cap; s-- > s0;) sd.empty.push_back((int32_t)s);
+      if (sd.capacity == banks.range(best).count || !reserve(best, sd.capacity + 1)) {
+        sd.next = sd.hot.size();  // Remaining spare can only decrease.
+        continue;
+      }
+      sd.empty.push_back(int32_t(sd.capacity++));
     }
-    out.push_back({(uint32_t)best, sd.hot[sd.next++], sd.empty.back()});
+    out.push_back({uint32_t(best), sd.hot[sd.next++], sd.empty.back()});
     sd.empty.pop_back();
   }
   return out;

@@ -358,9 +358,10 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   // Sharing the cards' memory between the KV pool and the expert cache (kv_share.cpp).
   using Region = shared::VmRegion<ze_physical_mem_handle_t>;
   struct Evict {  // a layer's part in giving cache memory to the KV
-    uint32_t l, take;              // the layer, and the blocks of each card it gives up
+    uint32_t l, keep_slots;        // common capacity after every rank gives up its blocks
     uint32_t first;                // the staging position of the first victim
     std::vector<uint32_t> victims; // the experts that leave the cards
+    std::vector<shared::SlotMove> moves;
   };
   uint8_t *kv_region(Card &card, uint32_t x, uint64_t unit, uint32_t div, uint32_t cap = 0, uint32_t min_units = 0);
   uint32_t kv_pages_of(uint32_t x, size_t blocks) const;
@@ -405,7 +406,7 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   const Card &group_card(uint32_t g, uint32_t c) const { return *cards_[groups_[g].devs[c]]; }
   Card &home(uint32_t l) { return group_card(layer_group_[l], 0); }
   const Card &home(uint32_t l) const { return group_card(layer_group_[l], 0); }
-  const Card &wider_card(uint32_t l) const;
+  shared::CacheBudget cache_budget() const;
   size_t group_spare(uint32_t g) const;
   const Region &kv_home(uint32_t x) const;
 

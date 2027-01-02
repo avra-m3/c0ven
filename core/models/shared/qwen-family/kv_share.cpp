@@ -63,12 +63,16 @@ size_t Runtime::kv_blocks_for(uint32_t x, uint32_t pages) const {
   return shared::vm_region_blocks(kv_home(x).fixed, blk_, kv_unit_[x], kv_div_[x], pages);
 }
 
-const Runtime::Card &Runtime::wider_card(uint32_t l) const {
-  const auto &group = groups_[layer_group_[l]];
-  const auto &a = group_card(group.g, 0);
-  if (group.w < 2) return a;
-  const auto &b = group_card(group.g, 1);
-  return b.layers[l].slot_bytes > a.layers[l].slot_bytes ? b : a;
+shared::CacheBudget Runtime::cache_budget() const {
+  shared::CacheBudget budget(blk_, ncards_, shape_.layers);
+  for (const auto &card : cards_) {
+    budget.spare.at(card->dev) = card->spare.size();
+    for (uint32_t l = card->l0; l < card->l1; ++l) {
+      const auto &r = card->cache[l];
+      budget.layers[l].push_back({card->dev, r.fixed, card->layers[l].slot_bytes, r.blocks.size()});
+    }
+  }
+  return budget;
 }
 
 size_t Runtime::group_spare(uint32_t g) const {
@@ -77,11 +81,14 @@ size_t Runtime::group_spare(uint32_t g) const {
   return s;
 }
 
-// The slots layer l's cache holds with its fixed part and `blocks` blocks on the wider rank.
 uint32_t Runtime::cache_slots(uint32_t l, size_t blocks) const {
-  const auto &card = wider_card(l);
-  return shared::vm_cache_slots(card.cache[l].fixed, blk_, card.layers[l].slot_bytes, banks_->target()[l].experts,
-                                blocks);
+  const auto g = layer_group_[l];
+  uint32_t slots = banks_->target()[l].experts;
+  for (uint32_t r = 0; r < group_width(g); ++r) {
+    const auto &card = group_card(g, r);
+    slots = shared::vm_cache_slots(card.cache[l].fixed, blk_, card.layers[l].slot_bytes, slots, blocks);
+  }
+  return slots;
 }
 
 // The fixed part is sized independently. A movable block is lent by every rank at once;
@@ -143,9 +150,6 @@ void Runtime::share_cards(bool first, const std::vector<uint64_t> &budget, std::
     const uint64_t fixed = vm_cdiv(group_floor_[c.g] * slot, blk_) * blk_;
     return shared::vm_cache_blocks_for(fixed, blk_, slot, uint32_t(n));
   };
-  auto blocks_for = [&](uint32_t l, uint64_t n) -> size_t {
-    return card_blocks_for(wider_card(l), l, n);
-  };
   if (first) {
     kv_own_ = kv_pages_;
     ring_own_ = kv_res_;
@@ -158,33 +162,28 @@ void Runtime::share_cards(bool first, const std::vector<uint64_t> &budget, std::
   std::vector<size_t> kv_now(ng, 0);
   for (uint32_t x = 0; x < nkv; x++) kv_now[kv_g_[x]] += kv_blocks_for(x, kv_level(x, kv_own_, ring_own_));
   std::vector<uint32_t> target_slots(shape_.layers, 0);
-  std::vector<size_t> dyn(shape_.layers, 0);
   for (uint32_t g = 0; g < ng; g++) {
-    if (first) {
-      auto need = [&](uint64_t n) {
-        size_t b = kv_now[g];
-        for (uint32_t l = groups_[g].l0; l < groups_[g].l1; l++) b += blocks_for(l, n);
-        return b;
-      };
-      uint64_t n = group_floor_[g];
-      uint64_t cap = opt_.experts_per_layer >= 0 ? std::min<uint64_t>(shape_.experts, (uint64_t)opt_.experts_per_layer)
-                                                 : shape_.experts;
-      while (n < cap && (int64_t)need(n + 1) <= free[g]) n++;
-      for (uint32_t l = groups_[g].l0; l < groups_[g].l1; l++) {
-        target_slots[l] = uint32_t(n);
-        dyn[l] = blocks_for(l, n);
+    auto fits_cache = [&](uint32_t slots) {
+      for (uint32_t r = 0; r < group_width(g); ++r) {
+        const auto &c = group_card(g, r);
+        size_t need = kv_now[g];
+        for (uint32_t l = c.l0; l < c.l1; ++l)
+          need += card_blocks_for(c, l, first ? slots : count[l]);
+        if (need > size_t(free[g])) return false;
       }
-    } else {
-      for (uint32_t l = groups_[g].l0; l < groups_[g].l1; l++) {
-        target_slots[l] = count[l];
-        dyn[l] = blocks_for(l, count[l]);
-      }
-    }
-    int64_t spare = free[g] - (int64_t)kv_now[g];
-    for (uint32_t l = groups_[g].l0; l < groups_[g].l1; l++) spare -= (int64_t)dyn[l];
-    if (spare < 0)
+      return true;
+    };
+    uint32_t n = group_floor_[g];
+    if (!fits_cache(n))
       throw std::runtime_error("the cards no longer have room for the KV pool and the cache they held before the sleep");
+    if (first) {
+      const auto cap = opt_.experts_per_layer >= 0 ? std::min(shape_.experts, uint32_t(opt_.experts_per_layer))
+                                                   : shape_.experts;
+      while (n < cap && fits_cache(n + 1)) n++;
+    }
+    for (uint32_t l = groups_[g].l0; l < groups_[g].l1; l++) target_slots[l] = first ? n : count[l];
   }
+  auto capacity = std::vector<uint32_t>(shape_.layers, shape_.experts);
   vm_remap_.reset(0, 0);
   if (tx) {
     tx->spare.resize(ncards_);
@@ -200,6 +199,7 @@ void Runtime::share_cards(bool first, const std::vector<uint64_t> &budget, std::
       Region &r = card->cache[l];
       r.fixed = vm_cdiv(group_floor_[card->g] * card->layers[l].slot_bytes, blk_) * blk_;
       const size_t c_dyn = card_blocks_for(*card, l, target_slots[l]);
+      capacity[l] = shared::vm_cache_slots(r.fixed, blk_, card->layers[l].slot_bytes, capacity[l], c_dyn);
       const auto bytes = r.fixed + card_blocks_for(*card, l, banks_->target()[l].experts) * blk_;
       r.va = static_cast<uint8_t *>(rt_->vm_reserve(card->dev, bytes));
       card->layers[l].cache = r.va;
@@ -215,7 +215,7 @@ void Runtime::share_cards(bool first, const std::vector<uint64_t> &budget, std::
   grow_kv(kv_own_, ring_own_);
   run_vm(false);
   for (uint32_t l = 0; l < shape_.layers; l++) {
-    const uint32_t s = cache_slots(l, dyn[l]);
+    const uint32_t s = capacity[l];
     count[l] = first ? s : std::min(count[l], s);
   }
 }
@@ -298,7 +298,7 @@ void Runtime::plan_evict(uint32_t pages, uint32_t ring, bool beside) {
   pages = std::min(pages, kv_pages_);
   ring = std::min(ring, kv_res_);
   const uint32_t ng = ngroups();
-  std::vector<size_t> need(ng, 0), want(ng, 0);
+  std::vector<size_t> need(ng, 0);
   for (uint32_t x = 0; x < kv_unit_.size(); x++) {
     const size_t w = kv_blocks_for(x, kv_level(x, pages, ring)), have = kv_home(x).blocks.size();
     need[kv_g_[x]] += w > have ? w - have : 0;
@@ -306,10 +306,7 @@ void Runtime::plan_evict(uint32_t pages, uint32_t ring, bool beside) {
   bool any_evict = false;
   for (uint32_t g = 0; g < ng; g++) {
     const size_t sp = group_spare(g);
-    if (need[g] > sp) {
-      want[g] = need[g] - sp;
-      any_evict = true;
-    }
+    if (need[g] > sp) any_evict = true;
   }
   if (!any_evict) {
     grow_kv(pages, ring);
@@ -318,14 +315,13 @@ void Runtime::plan_evict(uint32_t pages, uint32_t ring, bool beside) {
   }
   std::vector<shared::LayerSlots> state(shape_.layers);
   for (uint32_t l = 0; l < shape_.layers; l++)
-    state[l] = {layer_group_[l], wider_card(l).cache[l].blocks.size(), host_layers_[l]->slot_of};
-  auto choices = shared::plan_cache_eviction(
-      *banks_, want, use_, state, [&](uint32_t l, size_t b) { return cache_slots(l, b); });
+    state[l] = {layer_group_[l], 0, host_layers_[l]->slot_of};
+  auto choices = cache_budget().evictions(*banks_, need, use_, state);
   for (auto &c : choices) {
     const HostLayer &hl = *host_layers_[c.layer];
     if (hl.uncached.size() + c.victims.size() > hl.pieces.size())
       throw std::logic_error("plan_evict: no staging position left");
-    evict_next_.push_back({c.layer, c.take_blocks, (uint32_t)hl.uncached.size(), std::move(c.victims)});
+    evict_next_.push_back({c.layer, c.keep_slots, uint32_t(hl.uncached.size()), std::move(c.victims), std::move(c.moves)});
   }
   evict_to_ = pages;
   ring_to_ = ring;
@@ -335,28 +331,21 @@ void Runtime::plan_evict(uint32_t pages, uint32_t ring, bool beside) {
 // its victims or nothing hold, the victims join the staging, the blocks go to the pool. The copies and the maps are
 // waited for once; then no list reads the blocks given up, and beside: they move beside the steps.
 void Runtime::apply_evict(std::chrono::steady_clock::time_point t0, bool beside) {
-  std::vector<size_t> keep;  // each eviction's wider-rank blocks after it
-  std::vector<uint32_t> keep_slots;
   auto submit = [&] {
     for (const Evict &ev : evict_next_) {
       HostLayer &hl = *host_layers_[ev.l];
       const uint32_t g = layer_group_[ev.l], W = group_width(g);
-      const size_t blocks = wider_card(ev.l).cache[ev.l].blocks.size();
-      keep.push_back(blocks - ev.take);
-      const uint32_t old = cache_slots(ev.l, blocks), now = cache_slots(ev.l, blocks - ev.take);
-      keep_slots.push_back(now);
-      const auto moves = shared::compact_evicted_slots(old, now, hl.slot_of, ev.victims);
       // The up list runs in order: each layer's maps are copied after its experts.
       for (uint32_t c = 0; c < W; c++) {
         Card &card = group_card(g, c);
         Layer &L = card.layers[ev.l];
-        for (const auto &mv : moves)
+        for (const auto &mv : ev.moves)
           card.up->copy(L.cache + (uint64_t)mv.to * L.slot_bytes, L.cache + (uint64_t)mv.from * L.slot_bytes,
                         L.slot_bytes);
       }
       hl.prepare();
       auto &map = hl.pending;
-      for (const auto &mv : moves) map.slot_of[mv.expert] = (int32_t)mv.to;
+      for (const auto &mv : ev.moves) map.slot_of[mv.expert] = (int32_t)mv.to;
       for (uint32_t k = 0; k < ev.victims.size(); k++) {
         const uint32_t e = ev.victims[k], pos = ev.first + k;
         if (pos != map.uncached.size()) throw std::logic_error("apply_evict: staging out of step");
@@ -373,18 +362,12 @@ void Runtime::apply_evict(std::chrono::steady_clock::time_point t0, bool beside)
   movement_.publish(cards_.size(), submit, [&](size_t c) { shared::wait_expert_copy(*cards_[c]->up); }, [&] {
     for (const Evict &ev : evict_next_) host_layers_[ev.l]->publish();
   });
-  for (size_t i = 0; i < evict_next_.size(); i++) {
-    const uint32_t l = evict_next_[i].l, g = layer_group_[l];
-    const auto &wider = wider_card(l);
+  for (const auto &ev : evict_next_) {
+    const uint32_t l = ev.l, g = layer_group_[l];
     for (uint32_t c = 0; c < group_width(g); c++) {
       Card &card = group_card(g, c);
-      const size_t want =
-          (&card == &wider)
-              ? keep[i]
-              : std::min(card.cache[l].blocks.size(),
-                         shared::vm_cache_blocks_for(card.cache[l].fixed, blk_, card.layers[l].slot_bytes,
-                                                     keep_slots[i]));
-      map_cache(card, l, want);
+      map_cache(card, l, shared::vm_cache_blocks_for(card.cache[l].fixed, blk_, card.layers[l].slot_bytes,
+                                                      ev.keep_slots));
     }
   }
   if (!evict_next_.empty()) copies_dirty_ = true;
@@ -397,14 +380,11 @@ void Runtime::apply_evict(std::chrono::steady_clock::time_point t0, bool beside)
 // Up to max experts back into the caches, the hottest left out first: into a layer's empty slots, or the slots of a
 // spare block. apply_round maps the blocks and copies them in, as for swaps.
 void Runtime::plan_refills(uint32_t max) {
-  std::vector<size_t> spare(ngroups());
-  for (uint32_t g = 0; g < ngroups(); g++) spare[g] = group_spare(g);
   std::vector<shared::LayerSlots> state(shape_.layers);
   for (uint32_t l = 0; l < shape_.layers; l++)
-    state[l] = {layer_group_[l], wider_card(l).cache[l].blocks.size(), host_layers_[l]->slot_of,
+    state[l] = {layer_group_[l], 0, host_layers_[l]->slot_of,
                 host_layers_[l]->uncached};
-  for (const auto &r : shared::plan_cache_refills(
-           *banks_, spare, use_, state, [&](uint32_t l, size_t b) { return cache_slots(l, b); }, max))
+  for (const auto &r : cache_budget().refills(*banks_, use_, state, max))
     swap_next_.push_back({r.layer, r.expert, kNoExpert, nullptr, r.slot});
 }
 
