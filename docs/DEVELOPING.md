@@ -22,6 +22,9 @@ docker run -d --name engine-dev --label project=c0ven --device /dev/dri --group-
 docker exec engine-dev bash -c 'cmake -S /src -B /src/build -G Ninja -DENGINE_WERROR=ON && ninja -C /src/build'
 ```
 
+The development build includes tests. The serving image sets `-DBUILD_TESTING=OFF` to omit test executables
+and reference kernels. Use the same setting when reusing prebuilt kernels.
+
 The build makes:
 
 | Output | What it is |

@@ -7,6 +7,7 @@
 #include <random>
 #include <vector>
 
+#include "models/shared/kernel_layout.h"
 #include "moe_tile.h"
 #include "nemochonk_reference.h"
 #include "step.h"
@@ -54,9 +55,9 @@ static void check_attention(ze::Runtime &rt, ze::Library &lib, ze::List &list, u
   }
   auto kernel = [&](const char *name) { return lib.get(0, "attention_bf16", name); };
   list.launch(kernel("attn_transpose"), {q, qt}, heads, rows, 1, width);
-  const uint32_t g_rows = 8u / (heads / 8u);
+  const auto grid = kernel_layout::select_nano_prompt(lib.arch(0), heads, rows);
   list.launch(kernel("p_attn_xmx"), {qt, pt, k, v, heads, heads, 1u, cells, counts, prompt, prefill, pages, budget, nullptr, nullptr, budget},
-              1, (rows + g_rows - 1u) / g_rows, 1, width);
+              1, grid.groups, 1, grid.local_x);
   list.launch(kernel(heads == 8 ? "attn_split8" : "attn_split"),
               {q, k, v, pt, pages, heads, 1u, cells, counts, step, part, nullptr, nullptr, budget}, 1, rows, budget / 64, width);
   list.launch(kernel(heads == 8 ? "attn_merge8" : "attn_merge"), {heads, counts, step, part, decode},

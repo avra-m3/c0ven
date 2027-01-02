@@ -1,8 +1,24 @@
 # Kernel modules, built ahead of time by ocloc (cmake/kernels.cmake).
 
-engine_add_kernel_module(smoke SOURCE kernels/smoke.cl)
-engine_add_kernel_module(xmx_tiles_test FAMILIES xe2 SOURCE kernels/xmx_tiles_test.cl)
-engine_add_kernel_module(common SOURCE kernels/common.cl)
+engine_add_kernel_module(smoke SOURCE kernels/smoke.cl)  # Runtime::peer_access
+if(BUILD_TESTING)
+  set(test_kernels -DENGINE_TEST_KERNELS)
+  engine_add_kernel_module(xmx_tiles_test FAMILIES xe2 SOURCE kernels/xmx_tiles_test.cl)
+
+  # The SwiGLU limit (kernels/include/swiglu.h) at 10, for core/tests/swiglu_limit_test.cpp: one variant of each module
+  # that computes it, for IQ4_XS gate and up.
+  engine_add_kernel_module(common_limit10 SOURCE kernels/common.cl OPTIONS ${test_kernels} -DSWIGLU_LIMIT=10.0f)
+  engine_add_kernel_module(matvec_iq4_xs_l16_limit10 SOURCE kernels/quant/matvec.cl
+                           OPTIONS -DQTYPE=QT_IQ4_XS -DLANES=16 -DSWIGLU_LIMIT=10.0f -I${CMAKE_SOURCE_DIR}/kernels/quant)
+  engine_add_kernel_module(moe_iq4_xs_g2_limit10 SOURCE kernels/quant/moe.cl
+                           OPTIONS -DQTYPE=QT_IQ4_XS -DGROUP=2 -DSWIGLU_LIMIT=10.0f -I${CMAKE_SOURCE_DIR}/kernels/quant
+                           OPTIONS_XE_HPG -cl-intel-256-GRF-per-thread)
+  engine_add_kernel_module(qgemm_iq4_xs_file_limit10 SOURCE kernels/quant/qgemm.cl
+                           OPTIONS -DQTYPE=QT_IQ4_XS -DLAYOUT_FILE -DSWIGLU_LIMIT=10.0f -cl-intel-256-GRF-per-thread
+                           -I${CMAKE_SOURCE_DIR}/kernels/quant)
+endif()
+
+engine_add_kernel_module(common SOURCE kernels/common.cl OPTIONS ${test_kernels})
 # The same for the decode steps of up to 8 rows (STEP_NARROW_ROWS, shared/step.h).
 engine_add_kernel_module(common_r8 SOURCE kernels/common.cl OPTIONS -DSTEP_ROWS=8)
 engine_add_kernel_module(gemm_f16 SOURCE_XE2 kernels/arch/xe2/gemm.cl SOURCE_XE_HPG kernels/arch/xe_hpg/gemm.cl
@@ -40,7 +56,8 @@ foreach(type ${ENGINE_QUANT_TYPES})
     engine_add_kernel_module(matvec_${lower}_l${lanes} SOURCE kernels/quant/matvec.cl
                              OPTIONS -DQTYPE=QT_${type} -DLANES=${lanes} -I${CMAKE_SOURCE_DIR}/kernels/quant)
     engine_add_kernel_module(matvec_${lower}_l${lanes}_t16 SOURCE kernels/quant/matvec.cl
-                             OPTIONS -DQTYPE=QT_${type} -DLANES=${lanes} -DMAXT=16 -I${CMAKE_SOURCE_DIR}/kernels/quant)
+                             OPTIONS -DQTYPE=QT_${type} -DLANES=${lanes} -DMAXT=16 ${test_kernels}
+                                     -I${CMAKE_SOURCE_DIR}/kernels/quant)
   endforeach()
 endforeach()
 
@@ -94,15 +111,3 @@ foreach(type IQ2_S IQ3_XXS IQ3_S IQ4_XS IQ4_NL Q2_0 Q8_0 Q5_1 IQ2_XXS IQ2_XS IQ1
                              ${hpg_opts})
   endforeach()
 endforeach()
-
-# The SwiGLU limit (kernels/include/swiglu.h) at 10, for core/tests/swiglu_limit_test.cpp: one variant of each module
-# that computes it, for IQ4_XS gate and up.
-engine_add_kernel_module(common_limit10 SOURCE kernels/common.cl OPTIONS -DSWIGLU_LIMIT=10.0f)
-engine_add_kernel_module(matvec_iq4_xs_l16_limit10 SOURCE kernels/quant/matvec.cl
-                         OPTIONS -DQTYPE=QT_IQ4_XS -DLANES=16 -DSWIGLU_LIMIT=10.0f -I${CMAKE_SOURCE_DIR}/kernels/quant)
-engine_add_kernel_module(moe_iq4_xs_g2_limit10 SOURCE kernels/quant/moe.cl
-                         OPTIONS -DQTYPE=QT_IQ4_XS -DGROUP=2 -DSWIGLU_LIMIT=10.0f -I${CMAKE_SOURCE_DIR}/kernels/quant
-                         OPTIONS_XE_HPG -cl-intel-256-GRF-per-thread)
-engine_add_kernel_module(qgemm_iq4_xs_file_limit10 SOURCE kernels/quant/qgemm.cl
-                         OPTIONS -DQTYPE=QT_IQ4_XS -DLAYOUT_FILE -DSWIGLU_LIMIT=10.0f -cl-intel-256-GRF-per-thread
-                         -I${CMAKE_SOURCE_DIR}/kernels/quant)

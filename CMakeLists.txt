@@ -32,7 +32,10 @@ endif()
 include(cmake/kernels.cmake)
 include(cmake/ggml.cmake)
 
-enable_testing()
+option(BUILD_TESTING "Build tests and their reference kernels" ON)
+if(BUILD_TESTING)
+  enable_testing()
+endif()
 
 add_subdirectory(kernels)
 add_subdirectory(core)

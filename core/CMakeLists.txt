@@ -86,7 +86,9 @@ add_subdirectory(models/nemochonk)
 add_subdirectory(models/qwen4exp)
 add_subdirectory(models/qwen4)
 
-add_subdirectory(tests)
+if(BUILD_TESTING)
+  add_subdirectory(tests)
+endif()
 
 # The libraries the control plane loads (ctypes): the C ABI over the core, one for each CPU level, libengine-<level>.so.
 # libengine.so links to the first level's; the control plane loads, from beside it, the first level the CPU has

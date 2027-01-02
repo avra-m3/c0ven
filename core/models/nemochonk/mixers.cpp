@@ -51,7 +51,7 @@ struct GdpScratch {
   uint32_t wy_chunks = 0;
 
   GDP::Scratch scratch() const {
-    return {channels, z, a, b, channels, gb, raw, channels, projected, gated,
+    return {z, a, b, channels, gb, raw, channels, projected, gated,
             wy_u16, wy_w16, wy_u, wy_raw16, wy_kt16, wy_gb, wy_gam, wy_chunks};
   }
 };

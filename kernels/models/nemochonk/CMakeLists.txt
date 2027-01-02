@@ -5,7 +5,7 @@ engine_add_kernel_module(index_bf16 SOURCE kernels/models/nemochonk/index_bf16.c
 engine_add_kernel_module(attention_bf16 SOURCE_XE2 kernels/models/nemochonk/attention_bf16.cl
                          SOURCE_XE_HPG kernels/models/nemochonk/xe_hpg/attention_bf16.cl
                          OPTIONS ${nano_large})
-engine_add_kernel_module(gdn_bf16 SOURCE kernels/models/nemochonk/gdn_bf16.cl OPTIONS ${nano_large})
+engine_add_kernel_module(gdn_bf16 SOURCE kernels/models/nemochonk/gdn_bf16.cl OPTIONS ${nano_large} ${test_kernels})
 engine_add_kernel_module(gdp_chunk SOURCE_XE2 kernels/models/nemochonk/gdp_chunk.cl
                          SOURCE_XE_HPG kernels/models/nemochonk/xe_hpg/gdp_chunk.cl
                          OPTIONS ${nano_large})

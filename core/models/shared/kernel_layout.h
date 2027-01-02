@@ -267,6 +267,16 @@ inline PromptAttnLayout select_prompt_attn(const ze::ArchProfile &arch, uint32_t
   return {sg, arch.vector_sg * sg, sg / (hp / 8u)};
 }
 
+struct NanoPromptLayout {
+  uint32_t groups, local_x;
+};
+
+inline NanoPromptLayout select_nano_prompt(const ze::ArchProfile &arch, uint32_t heads, uint32_t rows) {
+  const uint32_t tiles = rows * (heads / 8);
+  if (arch.is_hpg()) return {tiles, 128};
+  return {(tiles + 7) / 8, 256};
+}
+
 struct VisionAttnLayout {
   uint32_t local_x = 16;
   uint32_t rows_per_wg = 16;

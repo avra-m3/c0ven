@@ -29,9 +29,9 @@ void GDP::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
                  E, input, counts, 8u, s.projected, c, s.z, s.a, s.b},
                 wgs, 1, 1, 128);
   } else {
-    mv("wq.weight", q, E, input, s.m, c, s.projected);
-    mv("wk.weight", q * updates, E, input, s.m + q, c, s.projected + q);
-    mv("wv.weight", v * updates, E, input, s.m + q * (1 + updates), c, s.projected + q * (1 + updates));
+    mv("wq.weight", q, E, input, nullptr, c, s.projected);
+    mv("wk.weight", q * updates, E, input, nullptr, c, s.projected + q);
+    mv("wv.weight", v * updates, E, input, nullptr, c, s.projected + q * (1 + updates));
     mv("wo_gate.weight", v, E, input, s.z, v);
     mv("w_decay.weight", h, E, input, s.a, h);
     mv("w_beta.weight", h * updates, E, input, s.b, h * updates);
@@ -40,8 +40,7 @@ void GDP::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
                       kernel_layout::select_gdp_prompt(lib.arch(card), lib.has_module(card, "gdp_chunk")) ==
                           kernel_layout::GdnPromptMode::chunked_wy;
   auto *norm = weight("o_norm.weight") + card * v * sizeof(uint16_t);
-  const bool fused_decode = !prompt;
-  if (fused_decode) {
+  if (!prompt) {
     list.launch(kernel("gdn_conv_save_bf16"),
                 {s.projected, weight("q_conv1d.weight"), weight("k_conv1d.weight"), weight("v_conv1d.weight"),
                  cache.history, s.u, q, cache.step, cache.slot_bytes, cache.window_history},
@@ -75,7 +74,7 @@ void GDP::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
                 {s.wy_u16, wy_nch, s.wy_gb, s.wy_u, uint64_t(total_steps), h, total_steps, s.wy_raw16, s.raw},
                 h, chunks, 1, 64);
   } else {
-    if (prompt && rows > 8) {
+    if (rows > 8) {
       list.launch(kernel("p_gdn_conv_bf16"),
                   {s.projected, weight("q_conv1d.weight"), weight("k_conv1d.weight"), weight("v_conv1d.weight"),
                    cache.history, s.u, q, rows},
@@ -86,18 +85,13 @@ void GDP::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
                    cache.history, s.u, q, cache.step, cache.slot_bytes}, c / key, rows, 1, key);
     }
     list.launch(kernel("gdn_save_bf16"), {s.projected, rows, cache.history, cache.step, cache.slot_bytes, cache.window_history},
-                c / 128, prompt ? 1 : rows, 1, 128);
+                c / 128, 1, 1, 128);
     list.launch(kernel("gdn_gates_bf16"), {s.a, s.b, weight("decay.A_log"), weight("decay.dt_bias"), s.gb, h},
                 1, rows, 1, 32);
-    if (prompt) {
-      list.launch(kernel("p_gdn_recur"), {s.u, c, s.gb, cache.state, uint64_t(v * key), h, h, prompt, s.raw},
-                  v / 16, 1, 1, 64);
-    } else {
-      list.launch(kernel("gdn_decode"), {s.u, s.gb, cache.state, s.raw, cache.step, cache.slot_bytes, cache.window_state},
-                  h, rows, 1, value * 4);
-    }
+    list.launch(kernel("p_gdn_recur"), {s.u, c, s.gb, cache.state, uint64_t(v * key), h, h, prompt, s.raw},
+                v / 16, 1, 1, 64);
   }
-  if (!fused_decode)
+  if (prompt)
     list.launch(kernel("gdn_gated_bf16"), {s.raw, s.z, norm, s.gated}, h, rows, 1, value);
   if (h != heads && s.peer_out) {
     project_bf16(list, lib, card, weight("wo.weight"), E, v, rows, counts, ntok, s.gated,

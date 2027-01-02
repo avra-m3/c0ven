@@ -7,7 +7,6 @@
 #include "math.h"
 #include "step.h"
 #include "nano_hc.h"
-#include "swiglu.h"
 #include "xmx.h"
 
 __kernel void sum_pair_bf16(__global const float *first, __global const float *second, __global ushort *out) {
@@ -519,11 +518,14 @@ REQD_SG __kernel void topk_rows(__global const float *v, uint v_stride, uint n, 
   if (get_local_id(0) == 0) count[r] = got;
 }
 
+#ifdef ENGINE_TEST_KERNELS
+#include "swiglu.h"
 // out[i] = silu(g[i]) * u[i], with the SwiGLU limit when built with one (swiglu.h).
 __kernel void swiglu(__global const float *g, __global const float *u, __global float *out, uint n) {
   uint i = get_global_id(0);
   if (i < n) out[i] = SWIGLU(g[i], u[i]);
 }
+#endif
 
 #if STEP_ROWS == 8
 static inline float mv_dec_post(float v, uint mode, float scale) {
