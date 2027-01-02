@@ -1,0 +1,125 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-1 -5 338 510" width="338" height="510" role="img" aria-labelledby="title desc">
+  <title id="title">Plan a trip to Kyoto on one or two Intel Arc Pro B60s</title>
+  <desc id="desc">Timings from request to first letter or digit of the answer and to the end of the stream on Intel Arc Pro B60 with DFlash 2. A 46-word request for a two-day itinerary in Kyoto. Goal: about 500 words. Medians of five requests. Qwen4-35B-A3B, 1 card: first text 0.11 s, total 8.07 s, 598 words, 103.0 tokens/s while writing. Qwen4-35B-A3B, 2 cards: first text 0.08 s, total 5.88 s, 553 words, 142.6 tokens/s while writing. Qwen3.8-Flash-Next, 1 card: first text 0.35 s, total 15.21 s, 579 words, 53.8 tokens/s while writing. Qwen3.8-Flash-Next, 2 cards: first text 0.14 s, total 8.53 s, 569 words, 92.1 tokens/s while writing. NemoChonk Nano, 1 card: first text 0.41 s, total 19.53 s, 336 words, 24.1 tokens/s while writing. NemoChonk Nano, 2 cards: first text 0.26 s, total 15.94 s, 383 words, 33.2 tokens/s while writing. With two cards, Nano transfers data through host memory.</desc>
+  <style>
+    text { font-family: "Avenir Next", "Segoe UI", Helvetica, sans-serif; fill: #123b32; font-size: 14px; font-variant-numeric: tabular-nums; }
+    .paper { fill: #f9fcf9; stroke: #bad3c7; }
+    .header { fill: #10352e; }
+    .kicker { fill: #aee0c8; font-size: 11.5px; letter-spacing: 1.2px; font-weight: 700; }
+    .title { fill: #fff6de; font-family: Georgia, "Times New Roman", serif; font-size: 21px; font-weight: bold; }
+    .goal { fill: #f9f1d8; font-size: 13.5px; }
+    .key { font-size: 13px; font-weight: 600; }
+    .meta { fill: #445f56; font-size: 12.5px; }
+    .model { font-size: 15px; font-weight: 700; }
+    .lab { font-size: 13px; fill: #405e54; font-weight: 600; }
+    .total, .speed { font-size: 14.5px; font-weight: 700; }
+    .speed { fill: #106b58; }
+    .line { stroke: #ceded5; fill: none; }
+    .track { fill: #e0ebe6; }
+    .wait { fill: #b46a05; }
+    .write { fill: #177965; }
+    @media (prefers-color-scheme: dark) {
+      .paper { fill: #0f201e; stroke: #396257; }
+      .header { fill: #123c33; }
+      text { fill: #f4f9ed; }
+      .meta, .lab { fill: #bacfc6; }
+      .line { stroke: #325049; }
+      .speed { fill: #68debc; }
+      .track { fill: #2b423d; }
+      .wait { fill: #ffbf52; }
+      .write { fill: #50cba7; }
+    }
+  </style>
+  <rect class="paper" x=".5" y=".5" width="335" height="499" rx="12"/>
+  <path class="header" d="M12 0H324Q336 0 336 12V86H0V12Q0 0 12 0Z"/>
+  <g transform="translate(235 8) scale(1.82)" shape-rendering="crispEdges">
+    <path fill="#ffcd72" d="M25 5h6v1h2v2h2v2h1v6h-1v2h-2v2H23v-2h-2v-2h-1v-6h1V8h2V6h2Z"/>
+    <path fill="#527f76" d="M3 24h4v-3h3v-3h4v-3h3v-2h3v-2h2v2h2v2h3v4h5v4h4v5H3Z"/>
+    <path fill="#a9d9c4" d="M14 15h3v-2h3v-2h2v2h2v2h3v3h-3v-2h-3v2h-2v-2h-3v2h-4v-1h2Z"/>
+    <path fill="#2d7061" d="M10 28h7v-2h8v-3h5v-2h4v-2h3v-2h3v-3h4v3h2v2h2v2h3v1h4v17H0v-8h10Z"/>
+    <path fill="#62ad88" d="M4 11h9v1H4ZM8 9h8v1H8ZM35 7h5v1h-5ZM39 9h8v1h-8Z"/>
+    <path fill="#143f37" d="M0 38h5v-3h4v-2h5v-2h6v1h6v2h7v-3h6v-2h7v-2h9v14H0Z"/>
+    <path fill="#45927a" d="M9 25h2v2h2v2h-1v1h2v2h-2v1h3v2H5v-2h3v-1H6v-2h2v-1H7v-2h2ZM45 20h2v2h1v2h2v2h-2v1h2v2h1v1h-3v1h2v1h2v2H40v-2h2v-1h2v-1h-3v-1h1v-2h2v-1h-2v-2h2v-2h1Z"/>
+    <path fill="#d49a47" d="M14 40h28v1H14ZM17 38h22v1H17ZM21 36h14v1H21Z"/>
+    <path fill="#eb704e" d="M15 17h26v2H15ZM21 19h3v17h-3ZM32 19h3v17h-3ZM17 23h22v2H17ZM27 19h2v4h-2Z"/>
+    <path fill="#ffbf67" d="M16 17h24v1H16ZM17 23h22v1H17ZM21 25h1v8h-1ZM32 25h1v8h-1Z"/>
+    <path fill="#0c2825" d="M13 14h3v1h24v-1h3v2h-2v1H15v-1h-2ZM20 33h5v3h-5ZM31 33h5v3h-5Z"/>
+    <path fill="#fadc95" d="M6 39h4v1H6ZM44 38h5v1h-5ZM43 40h2v1h-2Z"/>
+  </g>
+  <text class="kicker" x="15" y="21" text-anchor="start">46-WORD REQUEST</text>
+  <text class="title" x="15" y="48" text-anchor="start">Plan a trip to Kyoto</text>
+  <text class="goal" x="15" y="69" text-anchor="start">Asked for about 500 words</text>
+  <rect class="wait" x="15" y="101" width="13" height="8"/>
+  <text class="key" x="35" y="110" text-anchor="start">Wait for first text</text>
+  <rect class="write" x="184" y="101" width="13" height="8"/>
+  <text class="key" x="204" y="110" text-anchor="start">Writing time</text>
+  <path class="line" d="M15 123L321 123"/>
+  <text class="lab" x="15" y="143" text-anchor="start">B60s</text>
+  <text class="lab" x="125" y="143" text-anchor="end">First text</text>
+  <text class="lab" x="193" y="143" text-anchor="end">Total</text>
+  <text class="lab" x="249" y="143" text-anchor="end">Words</text>
+  <text class="lab" x="321" y="143" text-anchor="end">Tokens/s</text>
+  <text class="model" x="15" y="166" text-anchor="start">Qwen4-35B-A3B</text>
+  <text class="num" x="15" y="187" text-anchor="start">1 card</text>
+  <text class="num" x="125" y="187" text-anchor="end">0.11 s</text>
+  <text class="total" x="193" y="187" text-anchor="end">8.1 s</text>
+  <text class="num" x="249" y="187" text-anchor="end">598</text>
+  <text class="speed" x="321" y="187" text-anchor="end">103.0</text>
+  <rect class="track" x="15" y="193" width="306" height="6"/>
+  <rect class="write" x="15" y="193" width="41.168" height="6"/>
+  <rect class="wait" x="15" y="193" width="0.586" height="6"/>
+  <text class="num" x="15" y="220" text-anchor="start">2 cards</text>
+  <text class="num" x="125" y="220" text-anchor="end">0.08 s</text>
+  <text class="total" x="193" y="220" text-anchor="end">5.9 s</text>
+  <text class="num" x="249" y="220" text-anchor="end">553</text>
+  <text class="speed" x="321" y="220" text-anchor="end">142.6</text>
+  <rect class="track" x="15" y="226" width="306" height="6"/>
+  <rect class="write" x="15" y="226" width="30.01" height="6"/>
+  <rect class="wait" x="15" y="226" width="0.383" height="6"/>
+  <text class="model" x="15" y="264" text-anchor="start">Qwen3.8-Flash-Next</text>
+  <text class="num" x="15" y="285" text-anchor="start">1 card</text>
+  <text class="num" x="125" y="285" text-anchor="end">0.35 s</text>
+  <text class="total" x="193" y="285" text-anchor="end">15.2 s</text>
+  <text class="num" x="249" y="285" text-anchor="end">579</text>
+  <text class="speed" x="321" y="285" text-anchor="end">53.8</text>
+  <rect class="track" x="15" y="291" width="306" height="6"/>
+  <rect class="write" x="15" y="291" width="77.591" height="6"/>
+  <rect class="wait" x="15" y="291" width="1.799" height="6"/>
+  <text class="num" x="15" y="318" text-anchor="start">2 cards</text>
+  <text class="num" x="125" y="318" text-anchor="end">0.14 s</text>
+  <text class="total" x="193" y="318" text-anchor="end">8.5 s</text>
+  <text class="num" x="249" y="318" text-anchor="end">569</text>
+  <text class="speed" x="321" y="318" text-anchor="end">92.1</text>
+  <rect class="track" x="15" y="324" width="306" height="6"/>
+  <rect class="write" x="15" y="324" width="43.5" height="6"/>
+  <rect class="wait" x="15" y="324" width="0.724" height="6"/>
+  <text class="model" x="15" y="362" text-anchor="start">NemoChonk Nano</text>
+  <text class="num" x="15" y="383" text-anchor="start">1 card</text>
+  <text class="num" x="125" y="383" text-anchor="end">0.41 s</text>
+  <text class="total" x="193" y="383" text-anchor="end">19.5 s</text>
+  <text class="num" x="249" y="383" text-anchor="end">336</text>
+  <text class="speed" x="321" y="383" text-anchor="end">24.1</text>
+  <rect class="track" x="15" y="389" width="306" height="6"/>
+  <rect class="write" x="15" y="389" width="99.621" height="6"/>
+  <rect class="wait" x="15" y="389" width="2.106" height="6"/>
+  <text class="num" x="15" y="416" text-anchor="start">2 cards</text>
+  <text class="num" x="125" y="416" text-anchor="end">0.26 s</text>
+  <text class="total" x="193" y="416" text-anchor="end">15.9 s</text>
+  <text class="num" x="249" y="416" text-anchor="end">383</text>
+  <text class="speed" x="321" y="416" text-anchor="end">33.2</text>
+  <rect class="track" x="15" y="422" width="306" height="6"/>
+  <rect class="write" x="15" y="422" width="81.282" height="6"/>
+  <rect class="wait" x="15" y="422" width="1.345" height="6"/>
+  <path class="line" d="M15.0 433L15.0 438"/>
+  <text class="meta" x="15" y="453" text-anchor="start">0 s</text>
+  <path class="line" d="M91.5 433L91.5 438"/>
+  <text class="meta" x="91.5" y="453" text-anchor="middle">15 s</text>
+  <path class="line" d="M168.0 433L168.0 438"/>
+  <text class="meta" x="168" y="453" text-anchor="middle">30 s</text>
+  <path class="line" d="M244.5 433L244.5 438"/>
+  <text class="meta" x="244.5" y="453" text-anchor="middle">45 s</text>
+  <path class="line" d="M321.0 433L321.0 438"/>
+  <text class="meta" x="321" y="453" text-anchor="end">60 s</text>
+  <path class="line" d="M15 464L321 464"/>
+  <text class="meta" x="168" y="485" text-anchor="middle">Intel Arc Pro B60 · DFlash 2 · Median of 5</text>
+</svg>

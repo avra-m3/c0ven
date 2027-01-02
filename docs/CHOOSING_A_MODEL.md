@@ -1,9 +1,11 @@
 # Choosing a model
 
-C0ven runs one model, Qwen3.8-Flash-Next. You download it as one file, and the files differ in size. A smaller file
-needs less RAM, and its answers can be a little less accurate.
+The tables below compare Qwen3.8-Flash-Next files. A smaller file needs less RAM and can be less accurate.
+For [Qwen4-35B-A3B](MODEL_FILES.md#qwen4-35b-a3b) and [NemoChonk Nano](MODEL_FILES.md#nemochonk-nano),
+see the model files. Compare [time to first text and total wait](BENCHMARKS.md#whole-answers) for all
+three models on one or two B60s, with and without drafting.
 
-Two publishers make these files. ISTA-DASLab has four, and these are the ones to start with: we have run them all and
+Two publishers make Flash-Next files. ISTA-DASLab has four, and these are the ones to start with: we have run them all and
 ISTA-DASLab publishes their accuracy. Unsloth has ten: we have run one, and expect the rest to work.
 
 ![RAM each model file needs, grouped by publisher. Exact figures are in the tables below.](images/model-ram.svg)

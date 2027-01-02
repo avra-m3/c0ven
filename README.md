@@ -15,12 +15,46 @@ Just like witches, GPUs work better together in a coven. C0ven combines your Int
 and processor so large models run at high speed. It connects directly to your chat apps and coding tools through the
 OpenAI and Anthropic APIs.
 
+## Benchmarks
+
+In this test on two Intel Arc Pro B60s, Qwen4 with DFlash 2 writes a
+[553-word weekend plan in 5.9 seconds](docs/measurements/MEASUREMENTS.md#2027-01-01-b60-kyoto-qwen4).
+A [291-word summary takes 8.5 seconds](docs/measurements/MEASUREMENTS.md#2027-01-01-b60-book-qwen4).
+The model writes at almost the same speed both times. For the summary, it first reads
+*Alice’s Adventures in Wonderland* in full.
+
+**First text** is the wait before you can start reading. **Total** is the time from sending the request
+to the end of the answer. **Tokens/s** measures writing speed after the model reads your request.
+A token can be part of a word.
+
+<div align="center" markdown="1">
+
+[![Plan a trip to Kyoto: first text, total time, words and output tokens per second on one and two B60s.](docs/images/benchmark-plan.svg)](docs/measurements/MEASUREMENTS.md#2027-01-02-b60-kyoto)
+[![Summarize a novel: first text, total time, words and output tokens per second after reading all twelve chapters.](docs/images/benchmark-book.svg)](docs/measurements/MEASUREMENTS.md#2027-01-02-b60-book)
+
+</div>
+
+The tests run one request at a time on a
+[Ryzen 9 7945HX PC with 96 GiB of RAM and 24 GB per card](docs/measurements/MEASUREMENTS.md#the-test-machine).
+The model is already loaded. It reads each request from scratch and stops on its own.
+
+The charts use [DFlash 2](docs/MODEL_FILES.md#getting-the-files), a helper included in the download
+that suggests text for the model to check. With one or two cards, Nano writes both the
+[plan](docs/measurements/MEASUREMENTS.md#2027-01-02-b60-kyoto-nano) and the
+[summary](docs/measurements/MEASUREMENTS.md#2027-01-02-b60-book-nano) faster with drafting off.
+All two-card Nano tests [pass data through the PC’s RAM](docs/BENCHMARKS.md#compare-drafting-settings).
+
+[See the prompts and compare all drafting settings](docs/BENCHMARKS.md#one-or-two-b60s), or
+[run the short benchmark](docs/BENCHMARKS.md#run-it). Separate tests cover
+[long chats and concurrent requests](docs/measurements/MEASUREMENTS.md#flash-next-on-one-and-two-b60s)
+and [one Arc Pro B65](docs/measurements/MEASUREMENTS.md#one-arc-pro-b65).
+
 ## Highlights
 
 - Splits layers across one to eight Intel Arc Battlemage or Alchemist [cards of different sizes](docs/OPTIONS.md#card-groups). You can [release a card](docs/API.md#change-the-active-cards) while requests run.
 - Runs models larger than your cards' memory. The busiest parts stay on the cards while the rest wait in RAM or on a
   fast drive, and C0ven shifts them automatically as your work changes ([Choosing a model](docs/CHOOSING_A_MODEL.md)).
-- Predicts up to seven tokens ahead and checks them in one step, which makes replies much faster
+- Predicts up to seven tokens ahead and checks them in one step, which can shorten the wait for a reply
   ([Model files](docs/MODEL_FILES.md)).
 - Handles conversations up to 1,048,576 tokens and reuses earlier parts of long chats so follow-up turns start quickly
   ([Caching](docs/CACHING.md)).
@@ -33,18 +67,6 @@ OpenAI and Anthropic APIs.
   ([Share the cards](docs/guides/share-the-cards.md)).
 - Checks output quality against the original full-precision models
   ([Measurements](docs/measurements/MEASUREMENTS.md#agreement-with-references)).
-
-## Benchmarks
-
-![C0ven speed on Intel Arc Pro B60: medians from fresh server runs, tokens per second. Writing replies: Qwen4-35B-A3B on 2x B60 144; Qwen3.8-Flash-Next on 2x B60 102 (4k prompt), 99 (32k prompt), 76 (255k prompt); NemoChonk Nano on 2x B60 74; Qwen3.8-Flash-Next on 1x B60 49 (4k prompt). Reading prompts: Qwen3.8-Flash-Next on 2x B60 2,379 (4k), 2,635 (32k), 2,135 (255k); NemoChonk Nano on 2x B60 1,248 (2.5k); Qwen3.8-Flash-Next on 1x B60 1,447 (4k).](docs/images/benchmarks.svg)
-
-Medians from fresh server runs on Intel Arc Pro B60 cards (24 GB each):
-[Qwen3.8-Flash-Next](docs/measurements/MEASUREMENTS.md#2026-11-01-against-strata-and-llama-cpp),
-[Qwen4-35B-A3B](docs/measurements/MEASUREMENTS.md#2026-12-16-qwen4-q8-decode) and
-[NemoChonk Nano](docs/measurements/MEASUREMENTS.md#2026-12-28-nano-fp8).
-More results, including single-card Arc Pro B65 numbers and concurrent requests, are in
-[MEASUREMENTS.md](docs/measurements/MEASUREMENTS.md). To time C0ven on your own machine, see
-[BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## What you need
 
@@ -146,7 +168,7 @@ For users:
 - [API.md](docs/API.md): endpoints, streaming, images and video.
 - [CACHING.md](docs/CACHING.md): how C0ven reuses earlier parts of a prompt.
 - [Guides](docs/guides/index.md): step-by-step guides, including [sharing your cards](docs/guides/share-the-cards.md).
-- [BENCHMARKS.md](docs/BENCHMARKS.md): running and reading the single-user benchmark.
+- [BENCHMARKS.md](docs/BENCHMARKS.md): how long answers take and how to run the short benchmark.
 - [Showcase](docs/showcase/index.md): things built with C0ven and how to make them.
 
 For developers:

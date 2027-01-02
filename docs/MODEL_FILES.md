@@ -273,7 +273,7 @@ or any shard. The file supplies the Tekken vocabulary. The routed experts must b
 directions. The trunk takes Q8_0, BF16, F16 or F32; router biases are F32. The mixed Q2_K file is unsupported.
 The planner counts the [restored weights](adr/0111-nano-gguf.md), not the file size.
 
-For either target format, put the [Nano DFlash 2](https://huggingface.co/tlwu/NemoChonk-Nano-95B-A7B-DFlash2)
+For either target format, put the [Nano DFlash 2](https://huggingface.co/tlwu/NemoChonk-Nano-95B-A7B-DFlash2/tree/9ab9d4aa5aa89e631f4f2e8b640e96e03943abd6)
 `model.safetensors` and `config.json` in `dflash/` beside the GGUF or inside the safetensors directory.
 Use `--engine-arg=--draft-dir=/path/to/dflash` for another directory. It takes precedence over MTP.
 The [verifier](adr/0116-nano-dflash.md) takes up to seven proposals per block. The target scores every proposal. The drafter uses the target's output head and the [DFlash 2 selector](#the-dflash-2-drafter).

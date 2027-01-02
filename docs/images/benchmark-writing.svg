@@ -1,0 +1,208 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 510" width="920" height="510" role="img" aria-labelledby="title desc">
+  <title id="title">Writing speed on Intel Arc Pro B60</title>
+  <desc id="desc">Writing speed after the first token. Medians and ranges from five complete answers per request in output tokens per second. Qwen4-35B-A3B, 1 B60. Weekend plan: Off 88.0 (87.5–89.6). MTP 103.6 (102.4–106.3). DFlash 2 103.0 (97.4–104.5). Book summary: Off 79.2 (76.3–82.3). MTP 102.6 (97.3–103.3). DFlash 2 101.1 (100.0–107.4). Qwen4-35B-A3B, 2 B60s. Weekend plan: Off 116.1 (115.7–116.3). MTP 148.4 (147.6–148.6). DFlash 2 142.6 (141.9–142.9). Book summary: Off 109.0 (108.8–109.1). MTP 138.2 (138.0–138.2). DFlash 2 140.1 (139.5–140.5). Qwen3.8-Flash-Next, 1 B60. Weekend plan: Off 45.6 (44.3–46.7). MTP 58.9 (54.7–60.7). DFlash 2 53.8 (51.7–57.4). Book summary: Off 41.9 (41.2–44.3). MTP 53.4 (47.8–55.0). DFlash 2 49.7 (45.0–50.4). Qwen3.8-Flash-Next, 2 B60s. Weekend plan: Off 71.4 (70.0–71.8). MTP 103.6 (101.6–104.1). DFlash 2 92.1 (90.2–95.2). Book summary: Off 67.8 (64.7–68.2). MTP 94.9 (91.5–97.1). DFlash 2 91.1 (84.6–93.5). NemoChonk Nano, 1 B60. Weekend plan: Off 34.4 (33.8–34.5). MTP 22.4 (21.7–22.6). DFlash 2 24.1 (23.9–25.1). Book summary: Off 21.7 (21.4–21.9). MTP 17.1 (16.8–17.4). DFlash 2 17.8 (16.9–18.3). NemoChonk Nano, 2 B60s. Weekend plan: Off 46.7 (46.1–47.0). MTP 29.6 (29.2–30.6). DFlash 2 33.2 (32.7–34.9). Book summary: Off 28.3 (28.2–28.4). MTP 18.5 (18.0–19.6). DFlash 2 16.4 (15.8–20.5). Two-card Nano runs exchange data through host memory.</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; font-size: 16px; fill: #17342e; font-variant-numeric: tabular-nums; }
+    .title { font-size: 24px; font-weight: 700; }
+    .label { font-weight: 600; }
+    .sub { font-size: 15px; fill: #485f59; }
+    .note { font-size: 14px; fill: #485f59; }
+    .sheet { fill: #fcfdfc; stroke: #cddbd5; }
+    .track { fill: #dfe8e6; }
+    .rule { stroke: #d6e1dc; }
+    .plain { fill: #91a4af; }
+    .mtp { fill: #dc9c21; }
+    .dflash { fill: #238570; }
+    .interval { stroke: #102f2a; stroke-width: 1.5; fill: none; }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #f0f8f6; }
+      .note, .sub { fill: #adc5bd; }
+      .sheet { fill: #101d1c; stroke: #34504b; }
+      .track { fill: #2c4441; }
+      .rule { stroke: #304843; }
+      .plain { fill: #90a6b4; }
+      .mtp { fill: #f6be54; }
+      .dflash { fill: #47b89c; }
+      .interval { stroke: #effffb; }
+    }
+  </style>
+  <rect class="sheet" x="0.5" y="0.5" width="919" height="509" rx="14"/>
+  <text x="24" y="40" class="title" text-anchor="start">Writing speed on Intel Arc Pro B60</text>
+  <text x="895" y="38" class="sub" text-anchor="end">C0ven 0.60.4</text>
+  <text x="24" y="67" class="sub" text-anchor="start">Whole answers, in output tokens per second after the first token. Higher is faster.</text>
+  <path class="rule" d="M24 87L896 87"/>
+  <text x="24" y="143" class="label" text-anchor="start">Model</text>
+  <text x="222" y="143" class="label" text-anchor="middle">Cards</text>
+  <path class="rule" d="M581 101L581 461"/>
+  <text x="417" y="112" class="label" text-anchor="middle">Weekend plan</text>
+  <path class="rule" d="M269 121L565 121"/>
+  <text x="313" y="143" class="sub" text-anchor="middle">Off</text>
+  <text x="417" y="143" class="sub" text-anchor="middle">MTP</text>
+  <text x="521" y="143" class="sub" text-anchor="middle">DFlash 2</text>
+  <text x="747" y="112" class="label" text-anchor="middle">Book summary</text>
+  <path class="rule" d="M599 121L895 121"/>
+  <text x="643" y="143" class="sub" text-anchor="middle">Off</text>
+  <text x="747" y="143" class="sub" text-anchor="middle">MTP</text>
+  <text x="851" y="143" class="sub" text-anchor="middle">DFlash 2</text>
+  <text x="24" y="210" class="label" text-anchor="start">Qwen4-35B-A3B</text>
+  <text x="24" y="231" class="note" text-anchor="start">UD-Q4_K_XL</text>
+  <text x="222" y="186" class="label" text-anchor="middle">1</text>
+  <text x="313" y="177" class="label" text-anchor="middle">88.0</text>
+  <rect class="track" x="269" y="185" width="88" height="9" rx="1"/>
+  <rect class="plain" x="269" y="185" width="48.38" height="9" rx="1"/>
+  <path class="interval" d="M317.1 189.5H318.29 M317.1 185v9 M318.29 185v9"/>
+  <text x="417" y="177" class="label" text-anchor="middle">103.6</text>
+  <rect class="track" x="373" y="185" width="88" height="9" rx="1"/>
+  <rect class="mtp" x="373" y="185" width="56.98" height="9" rx="1"/>
+  <path class="interval" d="M429.34 189.5H431.44 M429.34 185v9 M431.44 185v9"/>
+  <text x="521" y="177" class="label" text-anchor="middle">103.0</text>
+  <rect class="track" x="477" y="185" width="88" height="9" rx="1"/>
+  <rect class="dflash" x="477" y="185" width="56.64" height="9" rx="1"/>
+  <path class="interval" d="M530.56 189.5H534.5 M530.56 185v9 M534.5 185v9"/>
+  <text x="643" y="177" class="label" text-anchor="middle">79.2</text>
+  <rect class="track" x="599" y="185" width="88" height="9" rx="1"/>
+  <rect class="plain" x="599" y="185" width="43.59" height="9" rx="1"/>
+  <path class="interval" d="M640.97 189.5H644.25 M640.97 185v9 M644.25 185v9"/>
+  <text x="747" y="177" class="label" text-anchor="middle">102.6</text>
+  <rect class="track" x="703" y="185" width="88" height="9" rx="1"/>
+  <rect class="mtp" x="703" y="185" width="56.42" height="9" rx="1"/>
+  <path class="interval" d="M756.5 189.5H759.83 M756.5 185v9 M759.83 185v9"/>
+  <text x="851" y="177" class="label" text-anchor="middle">101.1</text>
+  <rect class="track" x="807" y="185" width="88" height="9" rx="1"/>
+  <rect class="dflash" x="807" y="185" width="55.62" height="9" rx="1"/>
+  <path class="interval" d="M862.01 189.5H866.09 M862.01 185v9 M866.09 185v9"/>
+  <text x="222" y="232" class="label" text-anchor="middle">2</text>
+  <text x="313" y="223" class="label" text-anchor="middle">116.1</text>
+  <rect class="track" x="269" y="231" width="88" height="9" rx="1"/>
+  <rect class="plain" x="269" y="231" width="63.86" height="9" rx="1"/>
+  <path class="interval" d="M332.63 235.5H332.95 M332.63 231v9 M332.95 231v9"/>
+  <text x="417" y="223" class="label" text-anchor="middle">148.4</text>
+  <rect class="track" x="373" y="231" width="88" height="9" rx="1"/>
+  <rect class="mtp" x="373" y="231" width="81.62" height="9" rx="1"/>
+  <path class="interval" d="M454.17 235.5H454.74 M454.17 231v9 M454.74 231v9"/>
+  <text x="521" y="223" class="label" text-anchor="middle">142.6</text>
+  <rect class="track" x="477" y="231" width="88" height="9" rx="1"/>
+  <rect class="dflash" x="477" y="231" width="78.45" height="9" rx="1"/>
+  <path class="interval" d="M555.04 235.5H555.57 M555.04 231v9 M555.57 231v9"/>
+  <text x="643" y="223" class="label" text-anchor="middle">109.0</text>
+  <rect class="track" x="599" y="231" width="88" height="9" rx="1"/>
+  <rect class="plain" x="599" y="231" width="59.96" height="9" rx="1"/>
+  <path class="interval" d="M658.85 235.5H659.02 M658.85 231v9 M659.02 231v9"/>
+  <text x="747" y="223" class="label" text-anchor="middle">138.2</text>
+  <rect class="track" x="703" y="231" width="88" height="9" rx="1"/>
+  <rect class="mtp" x="703" y="231" width="75.99" height="9" rx="1"/>
+  <path class="interval" d="M778.92 235.5H779 M778.92 231v9 M779 231v9"/>
+  <text x="851" y="223" class="label" text-anchor="middle">140.1</text>
+  <rect class="track" x="807" y="231" width="88" height="9" rx="1"/>
+  <rect class="dflash" x="807" y="231" width="77.03" height="9" rx="1"/>
+  <path class="interval" d="M883.73 235.5H884.29 M883.73 231v9 M884.29 231v9"/>
+  <text x="24" y="319" class="label" text-anchor="start">Qwen3.8-Flash-Next</text>
+  <text x="24" y="340" class="note" text-anchor="start">IQ3_S</text>
+  <text x="222" y="295" class="label" text-anchor="middle">1</text>
+  <text x="313" y="286" class="label" text-anchor="middle">45.6</text>
+  <rect class="track" x="269" y="294" width="88" height="9" rx="1"/>
+  <rect class="plain" x="269" y="294" width="25.07" height="9" rx="1"/>
+  <path class="interval" d="M293.37 298.5H294.7 M293.37 294v9 M294.7 294v9"/>
+  <text x="417" y="286" class="label" text-anchor="middle">58.9</text>
+  <rect class="track" x="373" y="294" width="88" height="9" rx="1"/>
+  <rect class="mtp" x="373" y="294" width="32.37" height="9" rx="1"/>
+  <path class="interval" d="M403.1 298.5H406.41 M403.1 294v9 M406.41 294v9"/>
+  <text x="521" y="286" class="label" text-anchor="middle">53.8</text>
+  <rect class="track" x="477" y="294" width="88" height="9" rx="1"/>
+  <rect class="dflash" x="477" y="294" width="29.6" height="9" rx="1"/>
+  <path class="interval" d="M505.42 298.5H508.57 M505.42 294v9 M508.57 294v9"/>
+  <text x="643" y="286" class="label" text-anchor="middle">41.9</text>
+  <rect class="track" x="599" y="294" width="88" height="9" rx="1"/>
+  <rect class="plain" x="599" y="294" width="23.02" height="9" rx="1"/>
+  <path class="interval" d="M621.64 298.5H623.37 M621.64 294v9 M623.37 294v9"/>
+  <text x="747" y="286" class="label" text-anchor="middle">53.4</text>
+  <rect class="track" x="703" y="294" width="88" height="9" rx="1"/>
+  <rect class="mtp" x="703" y="294" width="29.38" height="9" rx="1"/>
+  <path class="interval" d="M729.3 298.5H733.28 M729.3 294v9 M733.28 294v9"/>
+  <text x="851" y="286" class="label" text-anchor="middle">49.7</text>
+  <rect class="track" x="807" y="294" width="88" height="9" rx="1"/>
+  <rect class="dflash" x="807" y="294" width="27.35" height="9" rx="1"/>
+  <path class="interval" d="M831.74 298.5H834.71 M831.74 294v9 M834.71 294v9"/>
+  <text x="222" y="341" class="label" text-anchor="middle">2</text>
+  <text x="313" y="332" class="label" text-anchor="middle">71.4</text>
+  <rect class="track" x="269" y="340" width="88" height="9" rx="1"/>
+  <rect class="plain" x="269" y="340" width="39.25" height="9" rx="1"/>
+  <path class="interval" d="M307.51 344.5H308.47 M307.51 340v9 M308.47 340v9"/>
+  <text x="417" y="332" class="label" text-anchor="middle">103.6</text>
+  <rect class="track" x="373" y="340" width="88" height="9" rx="1"/>
+  <rect class="mtp" x="373" y="340" width="56.97" height="9" rx="1"/>
+  <path class="interval" d="M428.9 344.5H430.27 M428.9 340v9 M430.27 340v9"/>
+  <text x="521" y="332" class="label" text-anchor="middle">92.1</text>
+  <rect class="track" x="477" y="340" width="88" height="9" rx="1"/>
+  <rect class="dflash" x="477" y="340" width="50.64" height="9" rx="1"/>
+  <path class="interval" d="M526.58 344.5H529.38 M526.58 340v9 M529.38 340v9"/>
+  <text x="643" y="332" class="label" text-anchor="middle">67.8</text>
+  <rect class="track" x="599" y="340" width="88" height="9" rx="1"/>
+  <rect class="plain" x="599" y="340" width="37.27" height="9" rx="1"/>
+  <path class="interval" d="M634.57 344.5H636.5 M634.57 340v9 M636.5 340v9"/>
+  <text x="747" y="332" class="label" text-anchor="middle">94.9</text>
+  <rect class="track" x="703" y="340" width="88" height="9" rx="1"/>
+  <rect class="mtp" x="703" y="340" width="52.21" height="9" rx="1"/>
+  <path class="interval" d="M753.35 344.5H756.4 M753.35 340v9 M756.4 340v9"/>
+  <text x="851" y="332" class="label" text-anchor="middle">91.1</text>
+  <rect class="track" x="807" y="340" width="88" height="9" rx="1"/>
+  <rect class="dflash" x="807" y="340" width="50.1" height="9" rx="1"/>
+  <path class="interval" d="M853.54 344.5H858.4 M853.54 340v9 M858.4 340v9"/>
+  <text x="24" y="418" class="label" text-anchor="start">NemoChonk Nano</text>
+  <text x="24" y="439" class="note" text-anchor="start">MXFP4</text>
+  <text x="24" y="460" class="note" text-anchor="start">Two cards: via host RAM</text>
+  <text x="222" y="404" class="label" text-anchor="middle">1</text>
+  <text x="313" y="395" class="label" text-anchor="middle">34.4</text>
+  <rect class="track" x="269" y="403" width="88" height="9" rx="1"/>
+  <rect class="plain" x="269" y="403" width="18.92" height="9" rx="1"/>
+  <path class="interval" d="M287.57 407.5H287.95 M287.57 403v9 M287.95 403v9"/>
+  <text x="417" y="395" class="label" text-anchor="middle">22.4</text>
+  <rect class="track" x="373" y="403" width="88" height="9" rx="1"/>
+  <rect class="mtp" x="373" y="403" width="12.29" height="9" rx="1"/>
+  <path class="interval" d="M384.95 407.5H385.45 M384.95 403v9 M385.45 403v9"/>
+  <text x="521" y="395" class="label" text-anchor="middle">24.1</text>
+  <rect class="track" x="477" y="403" width="88" height="9" rx="1"/>
+  <rect class="dflash" x="477" y="403" width="13.26" height="9" rx="1"/>
+  <path class="interval" d="M490.12 407.5H490.78 M490.12 403v9 M490.78 403v9"/>
+  <text x="643" y="395" class="label" text-anchor="middle">21.7</text>
+  <rect class="track" x="599" y="403" width="88" height="9" rx="1"/>
+  <rect class="plain" x="599" y="403" width="11.96" height="9" rx="1"/>
+  <path class="interval" d="M610.8 407.5H611.03 M610.8 403v9 M611.03 403v9"/>
+  <text x="747" y="395" class="label" text-anchor="middle">17.1</text>
+  <rect class="track" x="703" y="403" width="88" height="9" rx="1"/>
+  <rect class="mtp" x="703" y="403" width="9.42" height="9" rx="1"/>
+  <path class="interval" d="M712.24 407.5H712.55 M712.24 403v9 M712.55 403v9"/>
+  <text x="851" y="395" class="label" text-anchor="middle">17.8</text>
+  <rect class="track" x="807" y="403" width="88" height="9" rx="1"/>
+  <rect class="dflash" x="807" y="403" width="9.8" height="9" rx="1"/>
+  <path class="interval" d="M816.31 407.5H817.07 M816.31 403v9 M817.07 403v9"/>
+  <text x="222" y="450" class="label" text-anchor="middle">2</text>
+  <text x="313" y="441" class="label" text-anchor="middle">46.7</text>
+  <rect class="track" x="269" y="449" width="88" height="9" rx="1"/>
+  <rect class="plain" x="269" y="449" width="25.7" height="9" rx="1"/>
+  <path class="interval" d="M294.37 453.5H294.83 M294.37 449v9 M294.83 449v9"/>
+  <text x="417" y="441" class="label" text-anchor="middle">29.6</text>
+  <rect class="track" x="373" y="449" width="88" height="9" rx="1"/>
+  <rect class="mtp" x="373" y="449" width="16.27" height="9" rx="1"/>
+  <path class="interval" d="M389.05 453.5H389.83 M389.05 449v9 M389.83 449v9"/>
+  <text x="521" y="441" class="label" text-anchor="middle">33.2</text>
+  <rect class="track" x="477" y="449" width="88" height="9" rx="1"/>
+  <rect class="dflash" x="477" y="449" width="18.28" height="9" rx="1"/>
+  <path class="interval" d="M494.98 453.5H496.17 M494.98 449v9 M496.17 449v9"/>
+  <text x="643" y="441" class="label" text-anchor="middle">28.3</text>
+  <rect class="track" x="599" y="449" width="88" height="9" rx="1"/>
+  <rect class="plain" x="599" y="449" width="15.57" height="9" rx="1"/>
+  <path class="interval" d="M614.5 453.5H614.65 M614.5 449v9 M614.65 449v9"/>
+  <text x="747" y="441" class="label" text-anchor="middle">18.5</text>
+  <rect class="track" x="703" y="449" width="88" height="9" rx="1"/>
+  <rect class="mtp" x="703" y="449" width="10.15" height="9" rx="1"/>
+  <path class="interval" d="M712.91 453.5H713.77 M712.91 449v9 M713.77 449v9"/>
+  <text x="851" y="441" class="label" text-anchor="middle">16.4</text>
+  <rect class="track" x="807" y="449" width="88" height="9" rx="1"/>
+  <rect class="dflash" x="807" y="449" width="9.04" height="9" rx="1"/>
+  <path class="interval" d="M815.67 453.5H818.26 M815.67 449v9 M818.26 449v9"/>
+  <path class="rule" d="M24 259L896 259"/>
+  <path class="rule" d="M24 368L896 368"/>
+  <path class="rule" d="M24 475L896 475"/>
+  <text x="24" y="497" class="note" text-anchor="start">Medians of five runs. Marks show the full range. All bars use the same scale, from 0 to 160 tokens/s.</text>
+</svg>
