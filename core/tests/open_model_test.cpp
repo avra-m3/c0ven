@@ -51,6 +51,32 @@ void write_gguf(const std::string &path, const std::string &arch, uint32_t width
   std::fclose(f);
 }
 
+void check_bounds(const std::string &path, uint32_t alignment, uint64_t offset, uint64_t width, uint64_t rows) {
+  test::GgufWriter w;
+  w.put<uint32_t>(0x46554747u);
+  w.put<uint32_t>(3);
+  w.put<uint64_t>(1);
+  w.put<uint64_t>(1);
+  w.str("general.alignment");
+  w.put<uint32_t>(4);
+  w.put(alignment);
+  w.str("x");
+  w.put<uint32_t>(2);
+  w.put(width);
+  w.put(rows);
+  w.put<uint32_t>(QT_F32);
+  w.put(offset);
+  w.b.resize(256);
+  FILE *f = std::fopen(path.c_str(), "wb");
+  EXPECT(f && std::fwrite(w.b.data(), 1, w.b.size(), f) == w.b.size(), "write bounds fixture");
+  std::fclose(f);
+  try {
+    engine::GgufModel model(path);
+    EXPECT(false, "accepted invalid alignment or tensor range");
+  } catch (const std::runtime_error &) {
+  }
+}
+
 // The message open_model throws, or "" when it does not throw.
 std::string open_error(const std::string &path) {
   try {
@@ -90,6 +116,11 @@ int main() {
          e.c_str());
 
   const std::string qw = d + "/one.gguf";
+  check_bounds(qw, 0, 0, 1, 1);
+  check_bounds(qw, 32, UINT64_MAX, 1, 1);
+  check_bounds(qw, 32, UINT64_MAX - 130, 1, 1);
+  check_bounds(qw, 32, 0, 1ull << 62, 1);
+  check_bounds(qw, 32, 0, 1ull << 63, 2);
   write_gguf(qw, "qwen4exp");
   EXPECT(engine::gguf_architecture(qw) == "qwen4exp", "architecture after other keys");
 
