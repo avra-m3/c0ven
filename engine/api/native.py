@@ -393,6 +393,8 @@ class _Queued:
     prompt_rows: int
     decode_rows: int
     window_rows: int
+    ns: int = 0
+    chunks: int = 0
 
 
 TIMING_KEPT = 1 << 16
@@ -421,8 +423,6 @@ class NativeEngine:
         self._window_rows = 0
         """The last plan's window_rows, likewise."""
         self._events: deque[Event] = deque()
-        self._plan_ns: dict[int, int] = {}
-        self._plan_chunks: dict[int, int] = {}
         self._timing: deque[tuple[int, int, int, int]] = deque(maxlen=TIMING_KEPT)
 
     @property
@@ -671,6 +671,7 @@ class NativeEngine:
         while self._queued:
             self._core.wait(1000)
             self._collect(pump=False)
+        self._collect_timing()
         self._core.sleep()
         self._asleep = True
         self._checkpoint_len.clear()
@@ -838,6 +839,12 @@ class NativeEngine:
         self._asleep = False
         self._slots.clear()
         self._queued.clear()
+        self._events.clear()
+        self._timing.clear()
+        self._checkpoint_len.clear()
+        self._submitted = self._done = 0
+        self._serial = -1
+        self._kv_free = self._window_rows = 0
 
     def queue_stuck(self) -> bool:
         return self._core.queue_stuck()
@@ -897,14 +904,18 @@ class NativeEngine:
             self._collect()
 
     def _collect_timing(self) -> None:
-        for t in self._core.read_timing(4096):
-            duration = int(t.end_ns - t.start_ns)
-            self._plan_ns[t.plan] = self._plan_ns.get(t.plan, 0) + duration
-            rows = int(t.rows) if t.kind == abi.CTimingKind.PROMPT else 0
-            q = self._queued.get(t.plan)
-            if rows > (q.window_rows if q else WINDOW_ROWS):  # a piece read as windows has at most that many
-                self._plan_chunks[t.plan] = self._plan_chunks.get(t.plan, 0) + 1
-            self._timing.append((int(t.start_ns), duration, int(t.plan), rows))
+        while True:
+            records = self._core.read_timing(4096)
+            for t in records:
+                duration = int(t.end_ns - t.start_ns)
+                rows = int(t.rows) if t.kind == abi.CTimingKind.PROMPT else 0
+                if q := self._queued.get(t.plan):
+                    q.ns += duration
+                    if rows > q.window_rows:  # a piece read as windows has at most that many
+                        q.chunks += 1
+                self._timing.append((int(t.start_ns), duration, int(t.plan), rows))
+            if len(records) < 4096:
+                return
 
     def _collect(self, *, pump: bool = True) -> None:
         events = self._core.poll(1024)
@@ -943,8 +954,6 @@ class NativeEngine:
     def _plan_finished(self, seq: int, *, failed: bool = False) -> None:
         self._done = seq
         q = self._queued.pop(seq, None)
-        ns = self._plan_ns.pop(seq, 0)
-        chunks = self._plan_chunks.pop(seq, 0)
         if failed or q is None:
             return
-        self._events.append(Event(EventKind.STEP_DONE, NO_SLOT, seq, q.decode_rows, q.prompt_rows, ns, chunks))
+        self._events.append(Event(EventKind.STEP_DONE, NO_SLOT, seq, q.decode_rows, q.prompt_rows, q.ns, q.chunks))

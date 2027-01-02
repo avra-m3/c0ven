@@ -21,7 +21,7 @@ import pytest
 import protocol
 from engine import fit, host, process
 from engine.api import abi, native
-from engine.api.interface import EngineError, ErrorCode, EventKind, Image, OpenConfig, Rank, SlotSettings
+from engine.api.interface import EngineError, ErrorCode, Event, EventKind, Image, OpenConfig, Rank, SlotSettings
 from engine.api.native import NativeEngine
 from engine.models.qwen4 import setup
 from engine.process import report
@@ -634,20 +634,25 @@ def test_pages_on_two_cards_alternate_by_logical_page():
     assert {page % 2 for page in run.core.table[0]} == {0, 1}
 
 
+def completed_steps(run: Run) -> list[tuple[int, int, int, int]]:
+    steps: list[tuple[int, int, int, int]] = []
+    wait = run.engine.wait
+
+    def observe(timeout_s: float) -> list[Event]:
+        events = wait(timeout_s)
+        steps.extend((e.a, e.b, e.t_ns, e.c) for e in events if e.kind is EventKind.STEP_DONE)
+        return events
+
+    with patch.object(run.engine, "wait", observe):
+        run.until_idle()
+    return steps
+
+
 def test_step_done_carries_the_rows_and_the_time():
     run = make(prompt_chunk=256)
     run.add(1, prompt_of(50), 3)
     run.add(2, prompt_of(100), 3)
-    steps: list[tuple[int, int, int, int]] = []
-    for _ in range(1000):
-        if run.scheduler.idle:
-            break
-        for e in run.engine.wait(0):
-            if e.kind is EventKind.STEP_DONE:
-                steps.append((e.a, e.b, e.t_ns, e.c))
-            run.scheduler._handle(e, run.events)  # pyright: ignore[reportPrivateUsage]
-        run.scheduler._admit(run.events)  # pyright: ignore[reportPrivateUsage]
-        run.scheduler._plan()  # pyright: ignore[reportPrivateUsage]
+    steps = completed_steps(run)
     assert (0, 150, 150_000, 1) in steps, "two pieces, the 50-row one read as windows"
     assert (2, 0, 10_000_000, 0) in steps
 
@@ -656,17 +661,34 @@ def test_step_done_counts_the_draft_pass_after_the_step():
     run = make()
     run.core.draft_ns = 4_000_000
     run.add(1, prompt_of(50), 3)
-    steps: list[tuple[int, int, int]] = []
-    for _ in range(1000):
-        if run.scheduler.idle:
-            break
-        for e in run.engine.wait(0):
-            if e.kind is EventKind.STEP_DONE:
-                steps.append((e.a, e.b, e.t_ns))
-            run.scheduler._handle(e, run.events)  # pyright: ignore[reportPrivateUsage]
-        run.scheduler._admit(run.events)  # pyright: ignore[reportPrivateUsage]
-        run.scheduler._plan()  # pyright: ignore[reportPrivateUsage]
-    assert (1, 0, 14_000_000) in steps, "a step's 10 ms and its draft pass's 4 ms"
+    assert (1, 0, 14_000_000, 0) in completed_steps(run), "a step's 10 ms and its draft pass's 4 ms"
+
+
+def test_full_timing_batch_cannot_hide_the_finishing_plans_records():
+    run = make()
+    run.core.timing.extend(abi.CTiming(abi.CTimingKind.PROMPT, 9999, 100, 0, 0, 10) for _ in range(4096))
+    run.add(1, prompt_of(50), 3)
+    assert (0, 50, 50_000, 0) in completed_steps(run)
+    assert len(run.engine.read_timing()) == 4096
+    assert len(run.engine.read_timing()) > 0
+
+
+def test_late_timing_is_history_only_and_close_starts_a_new_plan_sequence():
+    run = make()
+    run.core.timing.append(abi.CTiming(abi.CTimingKind.PROMPT, 1, 100, 0, 0, 10))
+    run.engine.sleep()
+    assert not run.core.timing
+    run.scheduler = Scheduler(run.engine, run.engine.wake())
+    run.add(1, prompt_of(50), 3)
+    assert (0, 50, 50_000, 0) in completed_steps(run)
+    run.engine.sleep()
+    run.engine.close()
+    run.core.seq = 0
+    facts = run.engine.open(replace(open_config(), shard_paths=("model.gguf",)))
+    assert not len(run.engine.read_timing())
+    run.scheduler = Scheduler(run.engine, facts)
+    run.add(2, prompt_of(50), 3)
+    assert (0, 50, 50_000, 0) in completed_steps(run)
 
 
 def test_done_carries_the_slots_counters_and_the_queue_wait():
