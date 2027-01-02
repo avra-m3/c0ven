@@ -44,6 +44,12 @@ def test_nano_tekken_turn_and_long_system_boundaries(tmp_path: Path) -> None:
     assert marks[prompt.index(4)] is False
 
 
+def test_overlapping_markers_and_incomplete_tails() -> None:
+    rule = boundary_checkpoint_rule(turn_markers=((), (7, 7), (4, 5), (8,), (7, 7, 7, 7)))
+    assert rule((1, 7, 7, 7, 8, 4)) == [(1, False), (2, False), (4, False)]
+    assert rule((7,)) == []
+
+
 def test_boundary_rule_ignores_short_system_and_edges() -> None:
     rule = boundary_checkpoint_rule(
         turn_markers=((4,),),

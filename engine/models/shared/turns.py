@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from typing import TYPE_CHECKING
 
 from engine.scheduler import every_16k
@@ -12,15 +13,19 @@ if TYPE_CHECKING:
 LONG_SYSTEM = 2048
 
 
-def _find_subseq(prompt: tuple[int, ...], seq: tuple[int, ...], start: int = 0) -> int:
+def _matches(prompt: tuple[int, ...], seq: tuple[int, ...], start: int = 0) -> Iterator[int]:
     n = len(seq)
     if not n:
-        return -1
-    limit = len(prompt) - n + 1
-    for i in range(start, limit):
-        if prompt[i : i + n] == seq:
-            return i
-    return -1
+        return
+    stop = len(prompt) - n + 1
+    while start < stop:
+        try:
+            i = prompt.index(seq[0], start, stop)
+        except ValueError:
+            return
+        if n == 1 or prompt[i : i + n] == seq:
+            yield i
+        start = i + 1
 
 
 def boundary_checkpoint_rule(
@@ -45,23 +50,18 @@ def boundary_checkpoint_rule(
     def positions(prompt: tuple[int, ...]) -> list[tuple[int, bool]]:
         marks: dict[int, bool] = dict(every_16k(prompt))
         for seq in turn_markers:
-            n = len(seq)
-            if not n:
-                continue
-            for i in range(len(prompt) - n + 1):
-                if prompt[i : i + n] == seq:
-                    pos = i + n if mark_after else i
-                    marks[pos] = marks.get(pos, False)
+            for i in _matches(prompt, seq):
+                marks.setdefault(i + len(seq) if mark_after else i, False)
         if system_prefixes and system_end:
             prefix = next((p for p in system_prefixes if prompt[: len(p)] == p), None)
             if prefix is not None:
-                idx = _find_subseq(prompt, system_end, len(prefix))
+                idx = next(_matches(prompt, system_end, len(prefix)), -1)
                 end = idx + len(system_end) if idx >= 0 else -1
                 if end >= 0:
                     if system_after and prompt[end : end + len(system_after)] == system_after:
                         end += len(system_after)
                     if system_trailing:
-                        trail = _find_subseq(prompt, system_trailing, end)
+                        trail = next(_matches(prompt, system_trailing, end), -1)
                         if trail >= 0:
                             end = trail + len(system_trailing)
                     if end >= long_system:

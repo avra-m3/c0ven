@@ -86,17 +86,23 @@ def chain_of(tokens: Sequence[int], blocks: int | None = None, *, private_tail: 
     wide = np.asarray(tokens[: n * BLOCK + extra], dtype=np.int64)
     if (images := np.flatnonzero(wide < 0)).size:
         n = _block_count(int(images[0]), private_tail)
-    ids = wide[: n * BLOCK + extra].astype("<i4")
+    return _chain(wide[: n * BLOCK + extra].astype("<i4"), n, extra)
+
+
+def _chain(ids: np.ndarray, blocks: int, extra: int) -> Chain:
     out: Chain = []
     h = b""
-    for b in range(n):
-        h = hashlib.blake2b(h + ids[b * BLOCK : (b + 1) * BLOCK + extra].tobytes(), digest_size=16).digest()
+    for b in range(blocks):
+        digest = hashlib.blake2b(h, digest_size=16)
+        digest.update(ids[b * BLOCK : (b + 1) * BLOCK + extra])
+        h = digest.digest()
         out.append(h)
     return out
 
 
-def entry_name(tokens: Sequence[int]) -> str:
-    return hashlib.blake2b(np.asarray(tokens, dtype=np.int64).astype("<i4").tobytes(), digest_size=16).hexdigest()
+def entry_name(tokens: Sequence[int] | np.ndarray) -> str:
+    """File key for a storable token sequence, in little-endian int32 order."""
+    return hashlib.blake2b(np.ascontiguousarray(tokens, dtype="<i4"), digest_size=16).hexdigest()
 
 
 def storable(tokens: Sequence[int]) -> bool:
@@ -302,12 +308,12 @@ class DiskTier:
         finally:
             self.held = None
 
-    def _estimate(self, tokens: tuple[int, ...]) -> int:
-        """The bytes a save of `tokens` would add, from the files already there; 0 when there are none."""
+    def _estimate(self, chain: Chain) -> int:
+        """Estimate bytes for new blocks and their tail from files on disk. Zero for an empty folder."""
         if not self._entries:
             return 0
         block = max(self._blocks.values(), default=0)
-        new = sum(h not in self._blocks for h in self.chain(tokens))
+        new = sum(h not in self._blocks for h in chain)
         return new * block + min(e.bytes for e in self._entries.values())
 
     # Writes and reads.
@@ -329,16 +335,17 @@ class DiskTier:
         no room without removing one. A later save without `ahead`, at its eviction, makes it the newest."""
         if not storable(tokens):
             return False
-        name = entry_name(tokens)
+        ids = np.asarray(tokens, dtype="<i4")
+        name = entry_name(ids)
         if (existing := self._entries.get(name)) is not None:
             if not ahead:
                 self.touch(existing)
             return True
-        if ahead and self.total + self._estimate(tokens) > self.cap:
-            return False
         t0 = time.monotonic()
-        chain = self.chain(tokens)
-        nb = len(chain)
+        nb = self.shared_blocks(len(tokens))
+        chain = _chain(ids, nb, int(self._private_tail))
+        if ahead and self.total + self._estimate(chain) > self.cap:
+            return False
         tail_pages = len(pages) - nb * BLOCK_PAGES
         pending: list[tuple[Path, Path, bytes | None]] = []
         written: list[Path] = []

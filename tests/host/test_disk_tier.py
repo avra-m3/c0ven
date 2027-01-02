@@ -3,6 +3,8 @@ a checkpoint read back from disk gives the same tokens as one computed from the 
 
 from __future__ import annotations
 
+import hashlib
+import struct
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -221,6 +223,18 @@ def test_a_chain_names_each_block_by_every_token_before_its_end():
     assert ca[1] != cb[1]
     assert ca[2] != cb[2]
     assert chain_of(a, 2) == ca[:2]
+
+
+@pytest.mark.parametrize("private", [False, True])
+def test_disk_keys_match_the_packed_file_format(private: bool):
+    tokens = prompt(2 * BLOCK + 5, start=65536)
+    packed = struct.pack(f"<{len(tokens)}i", *tokens)
+    assert entry_name(tokens) == hashlib.blake2b(packed, digest_size=16).hexdigest()
+    extra = 4 * int(private)
+    end = 4 * BLOCK
+    first = hashlib.blake2b(packed[: end + extra], digest_size=16).digest()
+    second = hashlib.blake2b(first + packed[end : 2 * end + extra], digest_size=16).digest()
+    assert chain_of(tokens, private_tail=private) == [first, second]
 
 
 def test_spread_evictions_within_a_long_prompt_do_not_spill_to_disk(tmp_path: Path):

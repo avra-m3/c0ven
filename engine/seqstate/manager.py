@@ -17,7 +17,7 @@ Every evicted checkpoint goes to `spill` first, while it still holds its pages, 
 from __future__ import annotations
 
 import logging
-from collections import abc
+from collections import abc, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
@@ -76,7 +76,7 @@ class SeqState:
         self.checkpoints = CheckpointPool(checkpoints, self.pool, max_kept)
         self.sequences: dict[int, Sequence] = {}
         self._free_slots = list(range(slots - 1, -1, -1))
-        self._changes: list[PageChange] = []
+        self._changes: deque[PageChange] = deque()
         self.drops: list[int] = []
         """Checkpoint ids evicted here; the scheduler passes each to the core's `drop`."""
         self.evicted_for_pages = 0
@@ -140,7 +140,7 @@ class SeqState:
             reserved = list(pool.split(len(ids), len(ids) + sum(seq.reserved)))
             pool.reserve(reserved)
             slots.append((seq, ids, reserved))
-        changes = [
+        changes = deque(
             change
             if change.op == PageOp.UNASSIGN
             else replace(
@@ -149,7 +149,7 @@ class SeqState:
                 source=mapping[change.source] if change.op == PageOp.COPY else change.source,
             )
             for change in self._changes
-        ]
+        )
 
         def commit() -> None:
             self.pool = pool
@@ -295,8 +295,7 @@ class SeqState:
 
     def take_changes(self, limit: int) -> list[PageChange]:
         """Page changes for the next plan, in order, at most `limit`; the rest wait for the plan after."""
-        out, self._changes = self._changes[:limit], self._changes[limit:]
-        return out
+        return [self._changes.popleft() for _ in range(min(limit, len(self._changes)))]
 
     @property
     def pending_changes(self) -> int:
@@ -373,7 +372,7 @@ class SeqState:
         self.pool.unreserve(seq.reserved)
         if seq.source is not None:
             seq.source.users.discard(slot)
-        self._changes = [c for c in self._changes if c.slot != slot]
+        self._changes = deque(c for c in self._changes if c.slot != slot)
         if self.private_prefix_tail:
             self._changes.append(PageChange(PageOp.UNASSIGN, slot, 0))
         self._free_slots.append(slot)

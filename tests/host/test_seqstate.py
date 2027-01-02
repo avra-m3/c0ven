@@ -4,7 +4,7 @@ import random
 
 import pytest
 
-from engine.api.interface import PageOp
+from engine.api.interface import PageChange, PageOp
 from engine.seqstate.checkpoints import CheckpointPool
 from engine.seqstate.manager import SeqState, Sequence, pages_for
 from engine.seqstate.pages import HIGH_BLOCK, PagePool, PoolExhausted
@@ -52,6 +52,22 @@ def admit(s: SeqState, prompt: tuple[int, ...], max_new: int) -> Sequence:
     a = s.plan_admission(prompt, max_new)
     assert a is not None
     return s.admit(a, prompt, max_new)
+
+
+def test_page_changes_drain_in_order_across_many_plans():
+    s = SeqState(slots=2, pages=4096, checkpoints=2)
+    a = admit(s, (1,) * (4092 * 4), 1)
+    b = admit(s, (2,) * 4, 1)
+    assert s.grow(a.slot, len(a.prompt))
+    assert s.grow(b.slot, len(b.prompt))
+    assert not s.take_changes(0)
+    assert s.pending_changes == 4093
+    s.release(b.slot)
+    changes: list[PageChange] = []
+    while s.pending_changes:
+        changes.extend(s.take_changes(31))
+    assert [change.logical for change in changes] == list(range(4092))
+    assert [change.physical for change in changes] == a.pages
 
 
 def test_admission_reserves_the_prompt_and_a_block():
