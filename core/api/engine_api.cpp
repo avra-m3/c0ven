@@ -46,7 +46,7 @@ using engine::kNoToken;
 using engine::penalised;
 using engine::row_after;
 using engine::row_at;
-using engine::sample_p;
+using engine::sample_token;
 using engine::StepIn;
 using engine::StepInput;
 
@@ -402,7 +402,7 @@ struct engine_ctx {
   // samples, emits and ends the request if it must. Under mu.
   void produce(uint32_t s, const std::vector<Candidate> &cand) {
     Slot &sl = slots[s];
-    const auto token = sample_p(cand, sl.settings, sl.fed, penalty_window(sl.tokens, sl.settings)).first;
+    const auto token = sample_token(cand, sl.settings, sl.fed, penalty_window(sl.tokens, sl.settings));
     if (audit_picks) {
       // Record the sampled ID separately: the frontend consumes control tokens and merges byte fragments.
       std::string scores;
@@ -1106,7 +1106,7 @@ struct engine_ctx {
     uint32_t a = 0;
     for (; a <= k; a++) {
       if (pen) hist.push_back(rows[a].token);
-      picks.push_back(sample_p(out[a], settings, p + a + 1, hist).first);
+      picks.push_back(sample_token(out[a], settings, p + a + 1, hist));
       if (a == k || drafts[a] != picks[a]) break;
     }
     model->commit(s, p, a + 1);
@@ -1220,7 +1220,7 @@ struct engine_ctx {
       uint32_t a = 0;
       for (; a <= k[i]; a++) {
         if (pen) hist[i].push_back(rows[start[i] + a].token);
-        picks[i].push_back(sample_p(out[start[i] + a], settings[i], p + a + 1, hist[i]).first);
+        picks[i].push_back(sample_token(out[start[i] + a], settings[i], p + a + 1, hist[i]));
         if (a == k[i] || drafts[i][a] != picks[i][a]) break;
       }
       acc[i] = a;

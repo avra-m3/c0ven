@@ -13,6 +13,7 @@
 
 using engine::Candidate;
 using engine::sample_p;
+using engine::sample_token;
 
 namespace {
 
@@ -40,6 +41,19 @@ int main() {
     double sum = 0;
     for (const Candidate &x : c) sum += std::exp((double)x.logit - 5.0);
     EXPECT(tok == 10 && std::fabs(p - 1.0 / sum) < 1e-12, "greedy: %d %g", tok, p);
+  }
+
+  {
+    EXPECT(sample_token(c, greedy(), 0, {}) == 10, "greedy target");
+    EXPECT(sample_token({}, greedy(), 0, {}) == engine::kNoToken, "empty target");
+    std::vector<Candidate> wide;
+    for (int i = 0; i < 97; ++i) wide.push_back({i, -i * 0.01f});
+    auto s = greedy();
+    s.temperature = 0.7f;
+    s.top_p = 0.9f;
+    s.top_k = 0;
+    for (uint32_t i = 0; i < 32; ++i)
+      EXPECT(sample_token(wide, s, i, {}) == sample_p(wide, s, i, {}).first, "wide nucleus target");
   }
 
   // Keep the probability under the request's sampler, only for picks actually proposed.
@@ -163,6 +177,7 @@ int main() {
     EXPECT(throws([&] { sample_p(all_nan, greedy(), 0, {}); }), "all-NaN greedy");
     EXPECT(throws([&] { sample_p(one_nan, s, 0, {}); }), "mixed NaN");
     EXPECT(throws([&] { sample_p(one_inf, s, 0, {}); }), "Inf logit");
+    EXPECT(throws([&] { sample_token(one_inf, greedy(), 0, {}); }), "greedy target skipped validation");
     std::vector<engine::DraftSampling> ds{{s, {}}};
     engine::SampleProposals proposals(ds, 0.5);
     EXPECT(throws([&] { proposals.pick(0, 0, all_nan); }), "SampleProposals rejects NaN");
