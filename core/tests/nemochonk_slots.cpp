@@ -1030,7 +1030,7 @@ void histories(Model &m, Trace &trace, const char *path) {
   Model::PromptRun pieces[]{{1, 0, tokens.data(), 27, -1, -1, -1},
                             {0, 2020, tokens.data() + 2020, 27, -1, -1, -1}};
   trace.record(m.prompt_runs(pieces, 2), 2);
-  runs[1].append(trace, 27 * 73, tokens.data(), 27);
+  runs[1].append(trace, 54, tokens.data(), 27);
   runs[0].append(trace, 27, tokens.data() + 2020, 27);
   std::array<uint32_t, 2> pos{2047, 27};
   std::vector<Replay> references;
@@ -1083,7 +1083,10 @@ void histories(Model &m, Trace &trace, const char *path) {
       for (uint32_t j = 1; j <= 3; ++j)
         plan[row + j] = {s, pos[s] + j, trace.rows[runs[s].predictions[j - 1]][0].token};
     }
+    const auto path = trace.dir / "residuals.bin";
+    const auto before = fs::file_size(path);
     const auto base = trace.record(m.step(plan, 8, true), 8);
+    require(fs::file_size(path) == before + 8 * Replay::width * sizeof(uint16_t), "target window trace layout");
     CommitRun bad[]{commits[0], commits[0]};
     invalid([&] { m.commit_runs(bad, 2); });
     bad[1] = commits[1];
@@ -1258,7 +1261,7 @@ int main(int argc, char **argv) try {
   Trace trace;
   trace.start(history);
   const engine::SafetensorsSource source(argv[1]);
-  auto model = argc == 6 ? engine::nemochonk::open_verifier(source, opt) : engine::nemochonk::open(source, opt);
+  auto model = argc == 6 ? engine::nemochonk::open_verifier(source, opt, history) : engine::nemochonk::open(source, opt);
   const auto info = check_model(*model, opt);
   if (serving) {
     prompt_windows(*model, trace);

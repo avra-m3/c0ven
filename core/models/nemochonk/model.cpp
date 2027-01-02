@@ -287,11 +287,15 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     }
   }
 
-  void dump(std::ofstream &out, const void *src, size_t bytes) {
-    if (!out.is_open()) return;
+  void readback(const void *src, size_t bytes) {
     staging.resize(bytes);
     list.copy(staging.data(), src, bytes);
     list.synchronize();
+  }
+
+  void dump(std::ofstream &out, const void *src, size_t bytes) {
+    if (!out.is_open()) return;
+    readback(src, bytes);
     out.write(staging.data(), bytes);
   }
 
@@ -395,6 +399,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       missed |= stage->missed;
     }
     compute(slot, pos, tokens, n, input, result, batch, compact, *this);
+    if (final_residuals_only && trace.is_open()) trace.flush();
     check(slot, input == StepInput::decode ? "decode" : "prompt", pos, n, batch);
   }
 
@@ -673,18 +678,23 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
           h.write(q, n, d.residual, base + "_connection.writer", d.block);
         });
       }
-      if (trace.is_open() && chain) {
+      if (!trace.is_open()) continue;
+      // For independent replay, keep one final residual per row even when the verifier runs rows serially.
+      // Both ranks must still agree at every layer.
+      const bool save = !final_residuals_only || i + 1 == end_;
+      if (chain) {
         std::vector<char> both(2 * bytes);
         chain->list(0).copy(both.data(), a.residual, bytes);
         chain->list(1).copy(both.data() + bytes, b.residual, bytes);
-        chain->after([this, both = std::move(both), bytes, i] {
+        chain->after([this, both = std::move(both), bytes, i, save] {
           if (std::memcmp(both.data(), both.data() + bytes, bytes))
             throw std::runtime_error("Nano residual replicas differ at " + std::to_string(i));
-          trace.write(both.data(), bytes);
+          if (save) trace.write(both.data(), bytes);
         });
-      } else if (trace.is_open()) {
+      } else if (save || pair) {
         if (pair) flush();
-        dump(trace, a.residual, bytes);
+        readback(a.residual, bytes);
+        if (save) trace.write(staging.data(), bytes);
         if (pair) {
           std::vector<char> peer(bytes);
           pair->list(1).copy(peer.data(), b.residual, bytes);
@@ -1209,6 +1219,8 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
   }
 
  public:
+  bool final_residuals_only = false;
+
   Candidates draft(const uint16_t *target, const int32_t *next, uint32_t pos, uint32_t n, uint32_t depth) {
     if (!trace.is_open() || !n || n > capacity || (depth && n != 1)) unsupported();
     auto result = draft_pass(next, pos, n, nullptr, 0, true, target, depth);
@@ -2529,8 +2541,10 @@ std::unique_ptr<Model> open(const SafetensorsSource &src, const Options &opt) {
   return build(src, opt, draft);
 }
 
-std::unique_ptr<Model> open_verifier(const SafetensorsSource &src, const Options &opt) {
-  return build(src, opt, true);
+std::unique_ptr<Model> open_verifier(const SafetensorsSource &src, const Options &opt, bool final_residuals_only) {
+  auto model = build(src, opt, true);
+  model->final_residuals_only = final_residuals_only;
+  return model;
 }
 
 NativeDraft &native_draft(Model &model) { return dynamic_cast<Nano &>(model); }

@@ -34,7 +34,9 @@ std::unique_ptr<Model> open(const SafetensorsSource &source, const Options &opt)
 // eight snapshot rows. Map pages after each reset, including a private final
 // prefix page. Call step(window=true), commit_runs and then mtp_catchup with
 // the actual shifted tokens. Only the last committed row per slot may predict.
-std::unique_ptr<Model> open_verifier(const SafetensorsSource &source, const Options &opt);
+// With final_residuals_only the target trace holds the last layer of each row in input order.
+std::unique_ptr<Model> open_verifier(const SafetensorsSource &source, const Options &opt,
+                                     bool final_residuals_only = false);
 // Offline readback of committed K/V replicas and striped index keys, without page slack.
 std::vector<uint8_t> target_cells(Model &model, uint32_t slot);
 // Read the last paired decode or MTP verifier head before a later pass reuses its logits.
