@@ -98,7 +98,7 @@ make it worth deciding again.
 | [0093](0093-hugetlb-host-pool.md) | One `HostPool` owns all `MAP_HUGETLB` slabs in priority order (arena, n-gram, streamed KV, checkpoints) with staged `zeMemAllocHost` transfers and no external pointer imports; ABI version 27; supersedes ADR-0070 item 7 | draft; item 2 in part superseded by [ADR-0132](0132-streamed-kv.md) | Level Zero imports `MAP_HUGETLB` safely on two cards or a new large host pool is added outside `HostPool` |
 | [0095](0095-terminal-sibling.md) | Verify one terminal Qwen4 DFlash sibling in the same KV page | superseded by [0130](0130-linear-verification.md) | the branch has descendants or crosses pages |
 | [0096](0096-spare-terminal-row.md) | Rank same-page siblings and allow a spare row after a probability stop | superseded by [0130](0130-linear-verification.md) | the scheduler prices the row from recent windows |
-| [0097](0097-huge-page-padding.md) | Use reserved page padding for the token embedding and n-gram cache | draft | KV and the embedding have different lifetimes |
+| [0097](0097-huge-page-padding.md) | Use reserved page padding for the token embedding and n-gram cache | draft; cache placement superseded by [ADR-0146](0146-direct-ngram-rows.md) | KV and the embedding have different lifetimes |
 | [0098](0098-stream-vision-weights.md) | Stream Qwen4 image weights through two pinned host slots on request at build time | draft | the projector can share a reserved slab without reducing the KV budget |
 | [0099](0099-vision-in-spare-pages.md) | Pack Qwen4 image weights once in spare reserved pages; supersedes ADR-0098 | draft | the driver can safely read the slab on both cards |
 | [0100](0100-qwen4-resident-pool.md) | Keep the Qwen4 target KV pool on the cards when all experts still fit; supersedes ADR-0008 item 3 in part | draft; decision superseded by [ADR-0132](0132-streamed-kv.md) | another working buffer needs the spare space |
@@ -142,3 +142,4 @@ make it worth deciding again.
 | [0141](0141-shared-kernel-sources.md) | Share OpenCL sources across modules with the same launch contract | draft | a caller needs a different signature or work-group layout |
 | [0142](0142-host-event-decode.md) | Submit one Qwen decode list per card per group with host events; supersedes Qwen's host polling fallback in ADR-0082 item 3 | draft | a supported driver delays a mid-list host signal until list completion |
 | [0143](0143-adapt-verification-for-one-writer.md) | Adapt verification for one writer | draft | the target can verify a tail on its own or a shorter draft request saves enough time to offset changes in matches |
+| [0146](0146-direct-ngram-rows.md) | Read a resident n-gram table in place | draft | a resident row can move during a gather |

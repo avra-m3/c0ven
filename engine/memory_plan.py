@@ -595,9 +595,11 @@ class MemoryPlan:
 
     @property
     def ngram_cache_rows(self) -> int:
-        """The rows of the n-gram table's cache: as many as its reserved huge pages hold, or the core's default."""
+        """Rows cached for a file-backed table. A RAM table uses no row cache."""
         o = self.options
-        if o.ngram_in_ram or not o.ngram_hugetlb or not self.ngram_row_bytes:
+        if o.ngram_in_ram:
+            return 0
+        if not o.ngram_hugetlb or not self.ngram_row_bytes:
             return NGRAM_CACHE_ROWS
         return max(NGRAM_CACHE_ROWS, o.ngram_hugetlb // (self.ngram_row_bytes + NGRAM_TAG_BYTES))
 

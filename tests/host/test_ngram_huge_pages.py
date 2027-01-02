@@ -96,6 +96,7 @@ def test_the_whole_table_goes_in_huge_pages_when_they_hold_it(tmp_path: Path):
     assert p.options.ngram_in_ram
     assert p.options.ngram_hugetlb == 27 * GIB
     assert p.ngram_host_bytes == 0
+    assert p.ngram_cache_rows == 0
     assert p.host_bytes == plan(MODEL, options_for(a_host(tmp_path / "b", free_pages=60))).host_bytes
 
 
@@ -105,6 +106,7 @@ def test_the_table_is_split_when_the_host_holds_the_rest_under_the_margin(tmp_pa
     assert p.options.ngram_in_ram
     assert p.options.ngram_hugetlb == 16 * GIB
     assert p.ngram_host_bytes == MODEL.ngram_bytes - 16 * GIB
+    assert p.ngram_cache_rows == 0
     # The margin covers only the part outside the reserved pages: the whole table would not fit in ordinary memory.
     assert not ngram_fits(plan(MODEL, options_for(h)), MEM_TOTAL)
 

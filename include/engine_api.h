@@ -199,7 +199,7 @@ typedef struct {
                                   one way (all experts cached, or a model with one path) */
   uint32_t decode_weight;      /* what a decode token is worth in prompt rows when the scheduler sizes a prompt piece
                                   beside writers; 0: decode does not count */
-  uint64_t ngram_cache_rows;   /* rows the n-gram table's cache holds */
+  uint64_t ngram_cache_rows;   /* rows in the file-backed table's cache; zero for a RAM table */
   uint64_t ngram_huge_bytes;   /* the n-gram table's or its cache's bytes in reserved huge pages */
   uint32_t page_classes;       /* KV page pool classes: logical page i maps to p with p % page_classes == i % page_classes */
   uint32_t private_prefix_tail; /* 1: the model rewrites the last cell of a reused prefix. Give each slot its own
@@ -365,7 +365,7 @@ typedef struct {
   uint64_t checkpoints_taken;
   uint64_t restores;
   uint64_t ngram_rows;         /* the n-gram table's rows asked for (ADR-0015) */
-  uint64_t ngram_hits;         /* of them, served by its cache */
+  uint64_t ngram_hits;         /* of them, served by the RAM table or its row cache */
   uint64_t ngram_reads;        /* rows read from the SSD */
   uint64_t experts_cached;     /* experts cached per layer at the last plan's end, the mean over the layers */
   uint64_t experts_floor;      /* the fewest the load keeps room for, whatever the KV pool holds (ENGINE_CONFIG_SHARE_KV) */
