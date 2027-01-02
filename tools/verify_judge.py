@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import subprocess
@@ -11,6 +10,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import mean, median
 from typing import TYPE_CHECKING, cast
+
+from tools.verify_files import file_digest, git_output
 
 if TYPE_CHECKING:
     from tools.check import Rec, Run
@@ -80,16 +81,13 @@ def exit_code(regression: str, benefit: str) -> int:
 
 
 def _sources(tree: Path) -> dict[str, str]:
-    def git(*args: str) -> str:
-        return subprocess.check_output(["git", "-C", str(tree), *args], text=True, stderr=subprocess.PIPE)
-
-    if Path(git("rev-parse", "--show-toplevel").strip()).resolve() != tree or git(
-        "status", "--porcelain", "--untracked-files=normal"
+    if Path(git_output(tree, "rev-parse", "--show-toplevel").strip()).resolve() != tree or git_output(
+        tree, "status", "--porcelain", "--untracked-files=normal"
     ):
         raise ValueError("dirty checkout")
     # Compare the trees themselves: a baseline checkout need not contain the candidate commit.
     files: dict[str, str] = {}
-    for entry in git("ls-tree", "-rz", "HEAD").split("\0"):
+    for entry in git_output(tree, "ls-tree", "-rz", "HEAD").split("\0"):
         if not entry:
             continue
         obj, name = entry.split("\t", 1)
@@ -120,15 +118,11 @@ def _settings(tree: Path) -> set[str]:
     return flags
 
 
-def _binaries(tree: Path) -> dict[Path, bytes]:
+def _binaries(tree: Path) -> dict[Path, str]:
     build = tree / "build"
     libraries = list((build / "core").glob("libengine*.so"))
     kernels = [p for p in (build / "kernels").rglob("*") if p.suffix in {".bin", ".spv", ".options"}]
-    result: dict[Path, bytes] = {}
-    for path in libraries + kernels:
-        with path.open("rb") as stream:
-            result[path.relative_to(build)] = hashlib.file_digest(stream, "sha256").digest()
-    return result
+    return {path.relative_to(build): file_digest(path) for path in libraries + kernels}
 
 
 def impact(a: Path, b: Path, *, mock: bool = False) -> tuple[str, list[str]]:

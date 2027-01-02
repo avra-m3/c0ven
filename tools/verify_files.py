@@ -1,9 +1,10 @@
-"""Canonical JSON and write-once private files for verification plans and receipts."""
+"""Checkout inputs, host counters and private files for checks and verification."""
 
 import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 from collections.abc import Generator
@@ -29,6 +30,17 @@ def require(condition: bool, message: str) -> None:
     """Raise ValueError with message unless condition holds."""
     if not condition:
         raise ValueError(message)
+
+
+def write_report(path: Path, data: bytes) -> None:
+    """Replace one private report atomically without following a link into its evidence. I/O errors propagate."""
+    with NamedTemporaryFile(dir=path.parent, delete_on_close=False) as tmp:
+        tmp.write(data)
+        tmp.flush()
+        os.fchmod(tmp.fileno(), 0o600)
+        os.fsync(tmp.fileno())
+        tmp.close()
+        Path(tmp.name).replace(path)
 
 
 def publish(path: Path, data: bytes) -> None:
@@ -64,6 +76,30 @@ def sync_directory(directory: Path) -> None:
         os.close(fd)
 
 
+def git_output(tree: Path, *args: str, mounted: bool = False) -> str:
+    """Return stdout verbatim. Only the check's mounted checkout accepts another owner and missing Git metadata."""
+    options = ["-c", f"safe.directory={tree.resolve()}"] if mounted else []
+    return subprocess.run(
+        ["git", "--no-optional-locks", *options, "-C", str(tree), *args],
+        check=not mounted,
+        capture_output=True,
+        text=True,
+    ).stdout
+
+
+def meminfo() -> dict[str, int]:
+    """Read one Linux memory snapshot. Sizes are KiB; page counts have no unit suffix."""
+    return {name[:-1]: int(value) for name, value, *_ in map(str.split, Path("/proc/meminfo").read_text().splitlines())}
+
+
+def swap_pages() -> int | None:
+    """Cumulative pages swapped out, or None if the counter is absent. Read and parse errors propagate."""
+    for line in Path("/proc/vmstat").read_text().splitlines():
+        if line.startswith("pswpout "):
+            return int(line.split()[1])
+    return None
+
+
 def mock_host() -> tuple[int, int]:
     """Return cumulative pages out and available GiB for a mock worker or its kill observer.
     Tests may atomically replace a two-integer sample. Missing or malformed samples raise OSError or ValueError.
@@ -85,11 +121,8 @@ if __name__ == "__main__":
         observation = {"boot_ns": detected}
         if sys.argv[2:] == ["mock-piece"]:
             observation["pswpout"] = mock_host()[0]
-        elif sys.argv[2:] == ["piece"]:
-            for line in Path("/proc/vmstat").read_text().splitlines():
-                if line.startswith("pswpout "):
-                    observation["pswpout"] = int(line.split()[1])
-                    break
+        elif sys.argv[2:] == ["piece"] and (pages := swap_pages()) is not None:
+            observation["pswpout"] = pages
         publish(directory / "detected.json", encode(observation))
 
 
@@ -149,7 +182,8 @@ def draft_cache(name: str) -> bool:
     return re.fullmatch(r"mtp-experts-[0-9a-f]{16}-card[0-9]+\.bin", name) is not None
 
 
-def _file_digest(path: Path) -> str:
+def file_digest(path: Path) -> str:
+    """SHA-256 hex digest of a file read in blocks. I/O errors propagate."""
     with path.open("rb") as src:
         return hashlib.file_digest(src, "sha256").hexdigest()
 
@@ -157,7 +191,7 @@ def _file_digest(path: Path) -> str:
 @lru_cache(maxsize=128)
 def _draft_digest(path: Path, _identity: tuple[int, ...]) -> str:
     # Replaying each receipt after every leg must not reread gigabytes of unchanged experts.
-    return _file_digest(path)
+    return file_digest(path)
 
 
 _EXPERTS: ContextVar[dict[Path, tuple[tuple[int, ...], str]]] = ContextVar("verified_experts")
@@ -206,7 +240,7 @@ def files(path: Path, *, inherited: bool = False, experts_from: Path | None = No
             else:
                 result[name] = _draft_digest(child, identity)
         else:
-            result[name] = _file_digest(child)
+            result[name] = file_digest(child)
     return result
 
 

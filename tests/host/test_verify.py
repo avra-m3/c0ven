@@ -15,7 +15,7 @@ from unittest.mock import patch
 import pytest
 
 from tools import check, verify
-from tools.verify_files import digest, encode
+from tools.verify_files import digest, encode, write_report
 from tools.verify_metrics import Snapshot
 
 
@@ -37,6 +37,41 @@ def test_verification_inventory_covers_the_comparison_tools():
         text=True,
     )
     assert set(imports.split()) == {name for name, role in roles.items() if role in {"import", "shared"}}
+
+
+def test_memory_guards(monkeypatch: pytest.MonkeyPatch):
+    samples = {"/proc/meminfo": "MemAvailable:   2621440 kB\nHugePages_Free: 3\n", "/proc/vmstat": "pswpout 7\n"}
+
+    def read(path: Path):
+        return samples[str(path)]
+
+    monkeypatch.setattr(Path, "read_text", read)
+    guard = verify.HostGuard.start(2.5, 0)
+    assert check.meminfo_gib() == 2.5
+    assert guard.guard() == 5 << 29
+    assert check.swapped_out() == guard.started_pages == 7
+    samples["/proc/meminfo"] = "MemTotal: 123 kB\n"
+    with pytest.raises(ValueError, match="missing MemAvailable"):
+        guard.guard()
+    samples["/proc/vmstat"] = "pswpin 8\n"
+    assert check.meminfo_gib() == check.swapped_out() == 0
+    with pytest.raises(ValueError, match="missing pswpout"):
+        guard.guard()
+
+
+def test_report_replaces_link_not_evidence(tmp_path: Path):
+    source, path = tmp_path / "source", tmp_path / "report"
+    source.write_bytes(b"evidence")
+    path.symlink_to(source)
+    write_report(path, b"report")
+    assert path.read_bytes() == b"report"
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert source.read_bytes() == b"evidence"
+    target = tmp_path / "dir"
+    target.mkdir()
+    with pytest.raises(IsADirectoryError):
+        write_report(target, b"not a file")
+    assert set(tmp_path.iterdir()) == {source, path, target}
 
 
 def test_visible_order_and_mask(monkeypatch: pytest.MonkeyPatch):

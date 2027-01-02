@@ -148,11 +148,13 @@ from tools.verify_files import (
     encode,
     files,
     files_digest,
+    meminfo,
     mock_host,
     parse,
     publish,
     raw,
     require,
+    swap_pages,
     verified_experts,
 )
 from tools.verify_resume import Attempt, Boundary, Comparison, Progress, Served, Stream
@@ -1185,17 +1187,17 @@ class _BytesPolicy:
 
 
 def _available_gib() -> float:
-    for line in Path("/proc/meminfo").read_text().splitlines():
-        if line.startswith("MemAvailable:"):
-            return int(line.split()[1]) / (1 << 20)
-    raise ValueError("missing MemAvailable")
+    available = meminfo().get("MemAvailable")
+    if available is None:
+        raise ValueError("missing MemAvailable")
+    return available / (1 << 20)
 
 
 def _swap_pages() -> int:
-    for line in Path("/proc/vmstat").read_text().splitlines():
-        if line.startswith("pswpout "):
-            return int(line.split()[1])
-    raise ValueError("missing pswpout")
+    pages = swap_pages()
+    if pages is None:
+        raise ValueError("missing pswpout")
+    return pages
 
 
 @dataclass
