@@ -1,19 +1,6 @@
-// Chunked GDP on Xe2.
+// GDP expands each prompt token to three updates. Only the last produces output.
 #include "gdp_pack.h"
-#include "gdn_wy.h"
-
-static inline float f8_get(float8 v, uint m) {
-  switch (m) {
-    case 0: return v.s0;
-    case 1: return v.s1;
-    case 2: return v.s2;
-    case 3: return v.s3;
-    case 4: return v.s4;
-    case 5: return v.s5;
-    case 6: return v.s6;
-    default: return v.s7;
-  }
-}
+#include "wy_chunk.h"
 
 // Grid: (nvh, ceil(3*rows / 64), 1), local: 128 (8 sub-groups x 16 lanes).
 REQD_SG __kernel void p_gdp_wy_prep(__global const half *u16, uint nch, __global const float *gb, uint nvh,
@@ -23,168 +10,8 @@ REQD_SG __kernel void p_gdp_wy_prep(__global const half *u16, uint nch, __global
   if (chunk0 >= total_steps) return;
   const uint len = min((uint)GDN_CHUNK, total_steps - chunk0);
   const uint first = chunk0;
-  const uint h = get_group_id(0);
-  const uint lid = get_local_id(0), sg = sg_id(), lane = sg_lane();
-
-  __local float lL[GDN_CHUNK][GDN_CHUNK + 1];
-  __local float lTmp[32][33];
-  __local float exp_g[GDN_CHUNK], gam_in[GDN_CHUNK], bval[GDN_CHUNK];
-  __local ushort lKt[8][16][17];
-
-  if (lid < GDN_CHUNK) {
-    if (lid < len) {
-      exp_g[lid] = exp(gb[(ulong)(first + lid) * 2 * nvh + h]);
-      bval[lid] = gb[(ulong)(first + lid) * 2 * nvh + nvh + h];
-    } else {
-      exp_g[lid] = 1.0f;
-      bval[lid] = 0.0f;
-    }
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
-
-  if (lid < GDN_CHUNK) {
-    const uint i = lid;
-    float p = 1.0f;
-    for (int j = (int)i - 1; j >= 0; j--) {
-      p *= exp_g[j + 1];
-      lL[i][j] = (i < len) ? p : 0.0f;
-    }
-    lL[i][i] = 1.0f;
-    for (uint j = i + 1; j < GDN_CHUNK; j++) lL[i][j] = 0.0f;
-    gam_in[i] = (i < len) ? (p * exp_g[0]) : 0.0f;
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
-
-  const uint chunk_idx = get_group_id(1);
-  if (lid < GDN_CHUNK) {
-    __global float *g_dst = gam + ((ulong)h * max_chunks + chunk_idx) * (2 * GDN_CHUNK);
-    g_dst[lid] = gam_in[lid];
-    g_dst[GDN_CHUNK + lid] = (lid < len) ? lL[len - 1][lid] : 0.0f;
-  }
-
-  const uint t0 = sg * 8;
-  const uint pitch_u = nch * 2, w_k = GDN_K * 2, w_v = GDN_V * 2, kt_p = GDN_CHUNK * 2;
-  __global const half *k_base = u16 + (ulong)first * nch + (nvh + h) * GDN_K;
-
-  // Emit chunk-local fp16 K^T[128][64].
-  {
-    __global half *kt_base = kt16 + ((ulong)h * max_chunks + chunk_idx) * GDN_K * GDN_CHUNK;
-    const uint dd = sg * 16;
-    for (uint tb = 0; tb < GDN_CHUNK; tb += 16) {
-      const ushort8 kr0 = as_ushort8(sg_load_16b_8x16(k_base, w_k, len, pitch_u, (int)dd, (int)tb));
-      const ushort8 kr1 = as_ushort8(sg_load_16b_8x16(k_base, w_k, len, pitch_u, (int)dd, (int)(tb + 8)));
-      lKt[sg][lane][0] = kr0.s0; lKt[sg][lane][1] = kr0.s1; lKt[sg][lane][2] = kr0.s2; lKt[sg][lane][3] = kr0.s3;
-      lKt[sg][lane][4] = kr0.s4; lKt[sg][lane][5] = kr0.s5; lKt[sg][lane][6] = kr0.s6; lKt[sg][lane][7] = kr0.s7;
-      lKt[sg][lane][8] = kr1.s0; lKt[sg][lane][9] = kr1.s1; lKt[sg][lane][10] = kr1.s2; lKt[sg][lane][11] = kr1.s3;
-      lKt[sg][lane][12] = kr1.s4; lKt[sg][lane][13] = kr1.s5; lKt[sg][lane][14] = kr1.s6; lKt[sg][lane][15] = kr1.s7;
-      sub_group_barrier(CLK_LOCAL_MEM_FENCE);
-      ushort out0[8] = {lKt[sg][0][lane], lKt[sg][1][lane], lKt[sg][2][lane], lKt[sg][3][lane],
-                        lKt[sg][4][lane], lKt[sg][5][lane], lKt[sg][6][lane], lKt[sg][7][lane]};
-      ushort out1[8] = {lKt[sg][8][lane], lKt[sg][9][lane], lKt[sg][10][lane], lKt[sg][11][lane],
-                        lKt[sg][12][lane], lKt[sg][13][lane], lKt[sg][14][lane], lKt[sg][15][lane]};
-      sub_group_barrier(CLK_LOCAL_MEM_FENCE);
-      sg_store_rows8((__global ushort *)kt_base, kt_p, GDN_K, kt_p, tb, dd + 0, out0);
-      sg_store_rows8((__global ushort *)kt_base, kt_p, GDN_K, kt_p, tb, dd + 8, out1);
-    }
-  }
-
-  // 1. M_kk = tril_strict(K @ K^T) scaled by beta * dec via dpas_f16 (k=16).
-  float8 kk0 = (float8)(0.0f), kk1 = (float8)(0.0f), kk2 = (float8)(0.0f), kk3 = (float8)(0.0f);
-  if (t0 < len) {
-    for (uint dd = 0; dd < GDN_K; dd += 16) {
-      const short8 aK = sg_load_16b_8x16(k_base, w_k, len, pitch_u, (int)dd, (int)t0);
-      kk0 = dpas_f16(aK, sg_load_16b_t16x16(k_base, w_k, len, pitch_u, dd, 0), kk0);
-      if (16 <= t0 + 7) kk1 = dpas_f16(aK, sg_load_16b_t16x16(k_base, w_k, len, pitch_u, dd, 16), kk1);
-      if (32 <= t0 + 7) kk2 = dpas_f16(aK, sg_load_16b_t16x16(k_base, w_k, len, pitch_u, dd, 32), kk2);
-      if (48 <= t0 + 7) kk3 = dpas_f16(aK, sg_load_16b_t16x16(k_base, w_k, len, pitch_u, dd, 48), kk3);
-    }
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
-  #define WRITE_L(cp, acc)                                        \
-    if (t0 < len && (cp) * 16 <= t0 + 7) {                        \
-      const uint j = (cp) * 16 + lane;                            \
-      for (uint m = 0; m < 8; m++) {                              \
-        const uint ti = t0 + m;                                   \
-        if (ti < len && j < ti && fmax(bval[ti], 0.0f) >= 0.0f) { \
-          lL[ti][j] *= bval[ti] * f8_get((acc), m);               \
-        } else if (j < ti) {                                      \
-          lL[ti][j] = 0.0f;                                       \
-        }                                                         \
-      }                                                           \
-    }
-  WRITE_L(0, kk0);
-  WRITE_L(1, kk1);
-  WRITE_L(2, kk2);
-  WRITE_L(3, kk3);
-  #undef WRITE_L
-  barrier(CLK_LOCAL_MEM_FENCE);
-
-  gdn_wy_invert64(lL, lTmp);
-
-  // 3. W = T_inv @ (beta * gam_in * K) [64x128] and U = T_inv @ (beta * V) [64x64].
-  if (t0 < len) {
-    __global const half *v_base = u16 + (ulong)first * nch + 2 * nvh * GDN_K + h * GDN_V;
-    __global half *w_dst = w16 + ((ulong)h * wu_stride + first) * GDN_K;
-    __global half *u_dst = u_wy + ((ulong)h * wu_stride + first) * GDN_V;
-    for (uint d_half = 0; d_half < GDN_K; d_half += 64) {
-      float8 w0 = (float8)(0.0f), w1 = (float8)(0.0f), w2 = (float8)(0.0f), w3 = (float8)(0.0f);
-      float8 u0 = (float8)(0.0f), u1 = (float8)(0.0f), u2 = (float8)(0.0f), u3 = (float8)(0.0f);
-      for (uint kk = 0; kk <= t0; kk += 16) {
-        const uint c_t = kk + lane;
-        const short8 aT = as_short8(convert_half8((float8)(
-            lL[t0 + 0][c_t], lL[t0 + 1][c_t], lL[t0 + 2][c_t], lL[t0 + 3][c_t],
-            lL[t0 + 4][c_t], lL[t0 + 5][c_t], lL[t0 + 6][c_t], lL[t0 + 7][c_t])));
-        const float8 bgw0 = (float8)(bval[kk + 0] * gam_in[kk + 0], bval[kk + 1] * gam_in[kk + 1],
-                                     bval[kk + 2] * gam_in[kk + 2], bval[kk + 3] * gam_in[kk + 3],
-                                     bval[kk + 4] * gam_in[kk + 4], bval[kk + 5] * gam_in[kk + 5],
-                                     bval[kk + 6] * gam_in[kk + 6], bval[kk + 7] * gam_in[kk + 7]);
-        const float8 bgw1 = (float8)(bval[kk + 8] * gam_in[kk + 8], bval[kk + 9] * gam_in[kk + 9],
-                                     bval[kk + 10] * gam_in[kk + 10], bval[kk + 11] * gam_in[kk + 11],
-                                     bval[kk + 12] * gam_in[kk + 12], bval[kk + 13] * gam_in[kk + 13],
-                                     bval[kk + 14] * gam_in[kk + 14], bval[kk + 15] * gam_in[kk + 15]);
-        #define DO_W_COL(cb, wacc)                                                                                 \
-          do {                                                                                                     \
-            const int x_pos = (int)(d_half + (cb) * 16);                                                           \
-            const float8 k0 = convert_float8(as_half8(sg_load_16b_8x16(k_base, w_k, len, pitch_u, x_pos, (int)kk))) * bgw0; \
-            const float8 k1 = convert_float8(as_half8(sg_load_16b_8x16(k_base, w_k, len, pitch_u, x_pos, (int)(kk + 8)))) * bgw1; \
-            (wacc) = dpas_f16(aT, xmx_pack_f16_b(k0, k1), (wacc));                                              \
-          } while (0)
-        DO_W_COL(0, w0);
-        DO_W_COL(1, w1);
-        DO_W_COL(2, w2);
-        DO_W_COL(3, w3);
-        #undef DO_W_COL
-        if (d_half == 0) {
-          const float8 bgu0 = (float8)(bval[kk + 0], bval[kk + 1], bval[kk + 2], bval[kk + 3],
-                                       bval[kk + 4], bval[kk + 5], bval[kk + 6], bval[kk + 7]);
-          const float8 bgu1 = (float8)(bval[kk + 8], bval[kk + 9], bval[kk + 10], bval[kk + 11],
-                                       bval[kk + 12], bval[kk + 13], bval[kk + 14], bval[kk + 15]);
-          #define DO_U_COL(cb, uacc)                                                                               \
-            do {                                                                                                   \
-              const int x_pos = (int)((cb) * 16);                                                                  \
-              const float8 v0 = convert_float8(as_half8(sg_load_16b_8x16(v_base, w_v, len, pitch_u, x_pos, (int)kk))) * bgu0; \
-              const float8 v1 = convert_float8(as_half8(sg_load_16b_8x16(v_base, w_v, len, pitch_u, x_pos, (int)(kk + 8)))) * bgu1; \
-              (uacc) = dpas_f16(aT, xmx_pack_f16_b(v0, v1), (uacc));                                            \
-            } while (0)
-          DO_U_COL(0, u0);
-          DO_U_COL(1, u1);
-          DO_U_COL(2, u2);
-          DO_U_COL(3, u3);
-          #undef DO_U_COL
-        }
-      }
-      sg_store_f16_8x16(w_dst, w_k, len, w_k, (int)(d_half + 0),  (int)t0, w0);
-      sg_store_f16_8x16(w_dst, w_k, len, w_k, (int)(d_half + 16), (int)t0, w1);
-      sg_store_f16_8x16(w_dst, w_k, len, w_k, (int)(d_half + 32), (int)t0, w2);
-      sg_store_f16_8x16(w_dst, w_k, len, w_k, (int)(d_half + 48), (int)t0, w3);
-      if (d_half == 0) {
-        sg_store_f16_8x16(u_dst, w_v, len, w_v, 0,  (int)t0, u0);
-        sg_store_f16_8x16(u_dst, w_v, len, w_v, 16, (int)t0, u1);
-        sg_store_f16_8x16(u_dst, w_v, len, w_v, 32, (int)t0, u2);
-        sg_store_f16_8x16(u_dst, w_v, len, w_v, 48, (int)t0, u3);
-      }
-    }
-  }
+  __local WyScratch scratch;
+  wy_prepare(u16, nch, gb, nvh, nvh, first, len, get_group_id(1), w16, u_wy, wu_stride, kt16, gam, max_chunks, &scratch);
 }
 
 // Grid: (nvh, GDN_V / 32, 1), local: 64 (4 sub-groups x 16 lanes).
@@ -192,88 +19,9 @@ REQD_SG __kernel void p_gdp_state_recur(__global const half *u16, uint nch, __gl
                                         __global half *u_wy, ulong wu_stride, __global float *S, uint nvh,
                                         uint total_steps, __global half *raw16, __global const half *kt16,
                                         __global const float *gam, uint max_chunks) {
-  if (!total_steps) return;
-  const uint h = get_group_id(0), cb = get_group_id(1);
-  const uint sg_d = sg_id(), lane = sg_lane();
-  const uint d0 = sg_d * 32, c_a = cb * 32 + lane;
-  const int c_xa = (int)(cb * 32), c_xb = (int)(cb * 32 + 16);
-
-  __global float *sc_a = S + ((ulong)h * GDN_V + c_a) * GDN_K + d0;
-  __global float *sc_b = sc_a + 16 * GDN_K;
-  float8 s0a = vload8(0, sc_a), s1a = vload8(1, sc_a), s2a = vload8(2, sc_a), s3a = vload8(3, sc_a);
-  float8 s0b = vload8(0, sc_b), s1b = vload8(1, sc_b), s2b = vload8(2, sc_b), s3b = vload8(3, sc_b);
-
-  __local float lRed[2][4][32][16];
-  const uint pitch_u = nch * 2, pitch_raw = nvh * GDN_V * 2, w_k = GDN_K * 2, w_v = GDN_V * 2, kt_p = GDN_CHUNK * 2;
-  const uint rb = sg_d * 8;
-
-  for (uint t = 0; t < total_steps; t += GDN_CHUNK) {
-    const uint n = min((uint)GDN_CHUNK, total_steps - t), first = t;
-    const uint chunk_idx = t / GDN_CHUNK;
-    __global const half *q_base = u16 + (ulong)first * nch + h * GDN_K;
-    __global const half *w_base = w16 + ((ulong)h * wu_stride + first) * GDN_K;
-    __global half *u_base = u_wy + ((ulong)h * wu_stride + first) * GDN_V;
-    __global half *r_base = raw16 + ((ulong)first * nvh + h) * GDN_V;
-    __global const half *kt_base = kt16 + ((ulong)h * max_chunks + chunk_idx) * GDN_K * GDN_CHUNK;
-    __global const float *g_in = gam + ((ulong)h * max_chunks + chunk_idx) * (2 * GDN_CHUNK);
-    __global const float *g_ex = g_in + GDN_CHUNK;
-
-    const int8 sb01a = xmx_pack_f16_b(s0a, s1a), sb23a = xmx_pack_f16_b(s2a, s3a);
-    const int8 sb01b = xmx_pack_f16_b(s0b, s1b), sb23b = xmx_pack_f16_b(s2b, s3b);
-
-    GDN_REDUCE_CHUNK_HALF16(w_base, w_k, w_k, 0,  1, u_base, w_v, w_v, 1);
-    GDN_REDUCE_CHUNK_HALF16(w_base, w_k, w_k, 32, 1, u_base, w_v, w_v, 1);
-    GDN_REDUCE_CHUNK_HALF16(q_base, w_k, pitch_u, 0,  0, r_base, w_v, pitch_raw, 1);
-    GDN_REDUCE_CHUNK_HALF16(q_base, w_k, pitch_u, 32, 0, r_base, w_v, pitch_raw, 0);
-
-    barrier(CLK_GLOBAL_MEM_FENCE | CLK_LOCAL_MEM_FENCE);
-    const float bdec = g_in[n - 1];
-    s0a *= bdec; s1a *= bdec; s2a *= bdec; s3a *= bdec;
-    s0b *= bdec; s1b *= bdec; s2b *= bdec; s3b *= bdec;
-    for (uint t0 = 0; t0 < n; t0 += 16) {
-      ushort kt_buf[32];
-      sg_load_rows32((__global const ushort *)kt_base, kt_p, GDN_K, kt_p, t0, d0, kt_buf);
-      const short8 ak0 = as_short8(vload8(0, kt_buf));
-      const short8 ak1 = as_short8(vload8(1, kt_buf));
-      const short8 ak2 = as_short8(vload8(2, kt_buf));
-      const short8 ak3 = as_short8(vload8(3, kt_buf));
-      const float8 ge0 = vload8(t0 >> 3, g_ex);
-      const float8 da0 = convert_float8(as_half8(sg_load_16b_8x16(u_base, w_v, n, w_v, c_xa, (int)t0))) * ge0;
-      const float8 db0 = convert_float8(as_half8(sg_load_16b_8x16(u_base, w_v, n, w_v, c_xb, (int)t0))) * ge0;
-      const float8 ge1 = (t0 + 8 < n) ? vload8((t0 + 8) >> 3, g_ex) : (float8)(0.0f);
-      const float8 da1 = (t0 + 8 < n)
-          ? convert_float8(as_half8(sg_load_16b_8x16(u_base, w_v, n, w_v, c_xa, (int)(t0 + 8)))) * ge1
-          : (float8)(0.0f);
-      const float8 db1 = (t0 + 8 < n)
-          ? convert_float8(as_half8(sg_load_16b_8x16(u_base, w_v, n, w_v, c_xb, (int)(t0 + 8)))) * ge1
-          : (float8)(0.0f);
-      const int8 bDa = xmx_pack_f16_b(da0, da1);
-      const int8 bDb = xmx_pack_f16_b(db0, db1);
-      s0a = dpas_f16(ak0, bDa, s0a);
-      s1a = dpas_f16(ak1, bDa, s1a);
-      s2a = dpas_f16(ak2, bDa, s2a);
-      s3a = dpas_f16(ak3, bDa, s3a);
-      s0b = dpas_f16(ak0, bDb, s0b);
-      s1b = dpas_f16(ak1, bDb, s1b);
-      s2b = dpas_f16(ak2, bDb, s2b);
-      s3b = dpas_f16(ak3, bDb, s3b);
-    }
-  }
-
-  vstore8(s0a, 0, sc_a);
-  vstore8(s1a, 1, sc_a);
-  vstore8(s2a, 2, sc_a);
-  vstore8(s3a, 3, sc_a);
-  vstore8(s0b, 0, sc_b);
-  vstore8(s1b, 1, sc_b);
-  vstore8(s2b, 2, sc_b);
-  vstore8(s3b, 3, sc_b);
+  __local float red[2][4][32][16];
+  wy_recur(u16, nch, w16, u_wy, wu_stride, S, nvh, nvh, 0, total_steps, 0, raw16, kt16, gam, max_chunks, red);
 }
-
-#undef MAT_SLM_STEP16
-#undef SLM_REDUCE_ROW
-#undef STORE_REDUCED_TILE16
-#undef REDUCE_CHUNK_HALF16
 
 // Grid: (nvh, ceil(3*rows / 64), 1), local: 64 (4 sub-groups x 16 lanes).
 // Writes FP32 raw[token][h][0..63] for each step with step % 3 == 2.
@@ -291,66 +39,17 @@ REQD_SG __kernel void p_gdp_intra_raw(__global const half *u16, uint nch, __glob
   exp_g[lid] = (lid < len) ? exp(gb[(ulong)(first + lid) * 2 * nvh + h]) : 1.0f;
   barrier(CLK_LOCAL_MEM_FENCE);
 
-  const uint pitch_u = nch * 2, pitch_raw = nvh * GDN_V * 2, w_k = GDN_K * 2, w_v = GDN_V * 2;
-  __global const half *q_base = u16 + (ulong)first * nch + h * GDN_K;
-  __global const half *k_base = q_base + nvh * GDN_K;
-  __global const half *d_base = u_wy + ((ulong)h * wu_stride + first) * GDN_V;
-  __global const half *r_base = raw16 + ((ulong)first * nvh + h) * GDN_V;
-
   for (uint pass = 0; pass < 2; pass++) {
     const uint rb_idx = pass ? (7 - sg) : sg;
     const uint r_sg = rb_idx * 8;
     if (r_sg >= len) continue;
-    const uint c_lim = rb_idx >> 1;
-
-    float8 mq0 = (float8)(0.0f), mq1 = (float8)(0.0f), mq2 = (float8)(0.0f), mq3 = (float8)(0.0f);
-    for (uint dd = 0; dd < GDN_K; dd += 16) {
-      const short8 aQ = sg_load_16b_8x16(q_base, w_k, len, pitch_u, (int)dd, (int)r_sg);
-      mq0 = dpas_f16(aQ, sg_load_16b_t16x16(k_base, w_k, len, pitch_u, dd, 0), mq0);
-      if (1 <= c_lim) mq1 = dpas_f16(aQ, sg_load_16b_t16x16(k_base, w_k, len, pitch_u, dd, 16), mq1);
-      if (2 <= c_lim) mq2 = dpas_f16(aQ, sg_load_16b_t16x16(k_base, w_k, len, pitch_u, dd, 32), mq2);
-      if (3 <= c_lim) mq3 = dpas_f16(aQ, sg_load_16b_t16x16(k_base, w_k, len, pitch_u, dd, 48), mq3);
-    }
-
-    GDN_SCALE_MQ(0, mq0);
-    GDN_SCALE_MQ(1, mq1);
-    GDN_SCALE_MQ(2, mq2);
-    GDN_SCALE_MQ(3, mq3);
-
-    float8 o0 = convert_float8(as_half8(sg_load_16b_8x16(r_base, w_v, len, pitch_raw, 0,  (int)r_sg)));
-    float8 o1 = convert_float8(as_half8(sg_load_16b_8x16(r_base, w_v, len, pitch_raw, 16, (int)r_sg)));
-    float8 o2 = convert_float8(as_half8(sg_load_16b_8x16(r_base, w_v, len, pitch_raw, 32, (int)r_sg)));
-    float8 o3 = convert_float8(as_half8(sg_load_16b_8x16(r_base, w_v, len, pitch_raw, 48, (int)r_sg)));
-
-    #define DO_MQ_DELTA(cp, mqv)                                                                 \
-      if ((cp) <= c_lim) {                                                                       \
-        const short8 aM = as_short8(convert_half8((mqv)));                                       \
-        const int k0 = (int)((cp) * 16);                                                         \
-        o0 = dpas_f16(aM, sg_load_16b_vnni(d_base, w_v, len, w_v, 0,  k0), o0);                  \
-        o1 = dpas_f16(aM, sg_load_16b_vnni(d_base, w_v, len, w_v, 16, k0), o1);                  \
-        o2 = dpas_f16(aM, sg_load_16b_vnni(d_base, w_v, len, w_v, 32, k0), o2);                  \
-        o3 = dpas_f16(aM, sg_load_16b_vnni(d_base, w_v, len, w_v, 48, k0), o3);                  \
-      }
-    DO_MQ_DELTA(0, mq0);
-    DO_MQ_DELTA(1, mq1);
-    DO_MQ_DELTA(2, mq2);
-    DO_MQ_DELTA(3, mq3);
-    #undef DO_MQ_DELTA
-
-    const float scale = rsqrt((float)GDN_K);
-    o0 *= scale; o1 *= scale; o2 *= scale; o3 *= scale;
-
-    float r0[8], r1[8], r2[8], r3[8];
-    vstore8(o0, 0, r0); vstore8(o1, 0, r1); vstore8(o2, 0, r2); vstore8(o3, 0, r3);
-    for (uint m = 0; m < 8; m++) {
+    float8 out[GDN_V / 16];
+    wy_intra(u16, nch, u_wy, wu_stride, nvh, nvh, first, len, raw16, exp_g, r_sg, out);
+    for (uint m = 0; m < 8; ++m) {
       const uint step = first + r_sg + m;
-      if (step < total_steps && (step % GDN_U) == (GDN_U - 1)) {
-        const ulong tok = step / GDN_U;
-        __global float *dst = raw + (tok * nvh + h) * GDN_V;
-        dst[0  + lane] = r0[m];
-        dst[16 + lane] = r1[m];
-        dst[32 + lane] = r2[m];
-        dst[48 + lane] = r3[m];
+      if (step < total_steps && step % GDN_U == GDN_U - 1) {
+        __global float *dst = raw + ((ulong)(step / GDN_U) * nvh + h) * GDN_V;
+        for (uint c = 0; c < GDN_V / 16; ++c) dst[c * 16 + lane] = out[c][m];
       }
     }
   }
