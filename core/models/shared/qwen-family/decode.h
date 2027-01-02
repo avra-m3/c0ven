@@ -165,12 +165,8 @@ std::vector<std::vector<Candidate>> Runtime::step_rows(const StepIn *rows, uint3
   if (!step_fits(rows, n)) throw std::logic_error("the ring cannot hold the step's claims");
   wait_commit();
   const uint32_t W = step_width(n);
-  // Streamed: the claim runs unless every row's pages are claimed already (kvs_to_), which only the rows that read
-  // every cell (a context within the indexer's width) can be.
-  bool kvs = false;
   const uint32_t idx_cells = shape_.idx_cells();
-  for (uint32_t r = 0; kv_res_ && r < n && !kvs; r++)
-    kvs = rows[r].pos + 1 > idx_cells || kvs_to_[rows[r].slot] <= rows[r].pos;
+  const bool kvs = kv_res_ && begin_kv_claim({rows, n}, idx_cells, kvs_to_, stuck_, ncards_);
   bool apart = !window;
   for (uint32_t r = 0; r < n && apart; r++)
     for (uint32_t q = 0; q < r && apart; q++) apart = rows[q].slot != rows[r].slot;
@@ -201,9 +197,7 @@ std::vector<std::vector<Candidate>> Runtime::step_rows(const StepIn *rows, uint3
     throw std::runtime_error(kv_staged_ ? "a card gave up waiting for the host (experts or staged KV)"
                                         : "card 0 gave up waiting for the CPU's experts");
   if (kvs) {
-    // The claim may have taken any other slot's pages; a step's slot that read every cell is claimed through its
-    // position and kKvsAhead pages past it (one past the indexer's width claimed only the cells it chose).
-    std::fill(kvs_to_.begin(), kvs_to_.end(), 0);
+    // Only rows within the indexer's width read every cell up to their position.
     for (uint32_t r = 0; r < n; r++) {
       uint32_t &to = kvs_to_[rows[r].slot];
       if (rows[r].pos + 1 <= idx_cells)

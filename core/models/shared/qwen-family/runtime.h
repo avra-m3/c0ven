@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -62,6 +63,9 @@ using shared::MtpScores;
 // fits where its claims come to less than the ring of ring pages a layer (layer.cl's kvs_claim): each slot's rows
 // claim row_claims pages each at most (kvs_row_claims), and none past its last row's page and the kKvsAhead after it.
 bool step_fits_ring(const StepIn *rows, uint32_t n, bool streamed, uint32_t row_claims, uint32_t ring);
+// Invalidate prior coverage and reset the device flags only when this step needs a fresh claim.
+bool begin_kv_claim(std::span<const StepIn> rows, uint32_t idx_cells, std::span<uint32_t> claimed_to,
+                    uint32_t *stuck, uint32_t cards);
 
 struct DfConfig {
   shared::DflashShape shape{};

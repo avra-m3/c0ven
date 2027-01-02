@@ -13,6 +13,7 @@
 #include "models/qwen4exp/kernel_sizes.h"
 #include "models/qwen4exp/layout.h"
 #include "models/shared/kernel_layout.h"
+#include "models/shared/qwen-family/runtime.h"
 #include "moe_tile.h"
 #include "step.h"
 #include "quant_reference.h"
@@ -99,14 +100,14 @@ void check_cache(ze::Runtime &rt, ze::Library &lib, ze::List &list, uint32_t car
 void check_stream(ze::Runtime &rt, ze::Library &lib, ze::List &list, uint32_t card) {
   struct Claim {
     StepPlan plan;
-    uint32_t cells[3], n, where[3], spage[3], ref[3], mark[3], state[5], miss[6], failed, req[5];
+    uint32_t cells[3], n, where[3], spage[3], ref[3], mark[3], state[5], miss[6], flags[2], req[5];
   };
   auto *p = static_cast<Claim *>(rt.alloc_host(sizeof(Claim)));
   for (auto module : {"qwen4exp", "qwen4_35b"}) {
-    auto claim = [&](uint32_t ring, uint32_t capacity, uint32_t epoch, bool staged) {
+    auto reset = [&](uint32_t ring, uint32_t epoch) {
       *p = {};
       p->plan.nrows = 1;
-      p->plan.step = 7;
+      p->plan.step = 6;
       p->plan.rows[0].pos = 8;
       p->n = 3;
       for (uint32_t i = 0; i < 3; ++i) {
@@ -116,25 +117,40 @@ void check_stream(ze::Runtime &rt, ze::Library &lib, ze::List &list, uint32_t ca
       }
       p->state[1] = epoch;
       p->state[4] = ring;
+    };
+    auto claim = [&](uint32_t capacity, bool staged) {
+      ++p->plan.step;
+      const StepIn row{0, p->plan.rows[0].pos};
+      uint32_t covered[]{0};
+      EXPECT(qwen_family::begin_kv_claim({&row, 1}, 32, covered, p->flags, 1), "skipped claim");
       if (staged)
         list.launch(lib.get(card, module, "kvs_claim_staged"),
                     {nullptr, 3u, 3u, &p->cells[0], &p->n, &p->plan, &p->where[0], &p->spage[0],
-                     &p->ref[0], &p->mark[0], &p->state[0], 0u, &p->miss[0], capacity, &p->req[0], &p->failed}, 1, 1, 1, 1024);
+                     &p->ref[0], &p->mark[0], &p->state[0], 0u, &p->miss[0], capacity, &p->req[0], &p->flags[1]}, 1, 1, 1, 1024);
       else
         list.launch(lib.get(card, module, "kvs_claim"),
                     {nullptr, 3u, 3u, &p->cells[0], &p->n, &p->plan, &p->where[0], &p->spage[0],
-                     &p->ref[0], &p->mark[0], &p->state[0], 0u, &p->miss[0], capacity, &p->failed}, 1, 1, 1, 1024);
+                     &p->ref[0], &p->mark[0], &p->state[0], 0u, &p->miss[0], capacity, &p->flags[1]}, 1, 1, 1, 1024);
       list.synchronize();
-      if (staged) EXPECT(p->req[0] == 7 && p->req[1] == p->state[2], "missing claim doorbell");
+      if (staged) EXPECT(p->req[0] == p->plan.step && p->req[1] == p->state[2], "missing claim doorbell");
     };
-    claim(3, 3, UINT32_MAX, false);
-    EXPECT(!p->failed && p->state[1] == 2 && p->state[2] == 3 && p->n == 3, "claim epoch wrapped");
+    reset(3, UINT32_MAX);
+    claim(3, false);
+    EXPECT(!p->flags[1] && p->state[1] == 2 && p->state[2] == 3 && p->n == 3, "claim epoch wrapped");
     for (uint32_t i = 0; i < 3; ++i)
       EXPECT(p->where[i] < 3 && p->spage[p->where[i]] == i, "claim map mismatch");
-    claim(3, 2, 1, true);
-    EXPECT(p->failed && !p->n && !p->state[2], "claim overflow exposed a missing page");
-    claim(2, 3, 1, true);
-    EXPECT(p->failed && !p->n && p->state[2] == 2, "exhausted ring did not stop");
+    reset(3, 1);
+    claim(2, true);
+    EXPECT(p->flags[1] && !p->n && !p->state[2], "claim overflow exposed a missing page");
+    p->n = 3;
+    claim(3, true);
+    EXPECT(!p->flags[1] && p->n == 3 && p->state[2] == 3, "staged claim failed after overflow");
+    reset(2, 1);
+    claim(3, true);
+    EXPECT(p->flags[1] && !p->n && p->state[2] == 2, "exhausted ring did not stop");
+    p->n = 2;
+    claim(3, false);
+    EXPECT(!p->flags[1] && p->n == 2 && p->where[0] < 2 && p->where[1] < 2, "failed to reclaim a partial ring");
   }
   rt.free(p);
 }

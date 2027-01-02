@@ -669,6 +669,18 @@ bool step_fits_ring(const StepIn *rows, uint32_t n, bool streamed, uint32_t row_
   return claims < ring;
 }
 
+bool begin_kv_claim(std::span<const StepIn> rows, uint32_t idx_cells, std::span<uint32_t> claimed_to,
+                    uint32_t *stuck, uint32_t cards) {
+  for (const auto &row : rows) {
+    if (row.pos < idx_cells && row.pos < claimed_to[row.slot]) continue;
+    // Even a failed claim can evict another slot's pages. Publish new coverage only after success.
+    std::fill(claimed_to.begin(), claimed_to.end(), 0u);
+    std::fill_n(stuck + 1, cards, 0u);  // stuck[0] is the host timeout, not a claim failure.
+    return true;
+  }
+  return false;
+}
+
 void Runtime::init_decode_events() {
   decode_ = {};
   miss_events_.reset();
