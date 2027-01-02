@@ -95,6 +95,10 @@ the committed recurrent state and KV against serial replay, including after slee
 `--streamed` keeps eight KV cells per slot for slots, MTP or DFlash. Pass `--cards N` for a
 [larger group](OPTIONS.md#card-groups).
 
+On one card, `--case slots` compares a writer beside a prompt with standalone decode. Its
+logits, KV and recurrent state must match. With one group and direct KV access,
+`--case dflash` compares every target logit with serial replay, even for rejected rows.
+
 ## Tolerances
 
 A tensor's error is its largest absolute difference divided by the largest absolute reference value, unless a row

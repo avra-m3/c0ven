@@ -274,6 +274,24 @@ prompt tokens and the last 95 of 96 output tokens.
 | Off | 333 | 1,349.37 (1,286.89-1,397.44) | 50.75 (50.59-50.85) | <a id="2026-12-28-nano-fp8"></a>[2026-12-28](#2026-12-28-nano-fp8) |
 | MTP | 306 | 1,247.82 (1,237.69-1,292.47) | 74.03 (70.32-74.38) | [2026-12-28](#2026-12-28-nano-fp8) |
 
+On one B60, `f98396f7` → [one verification tile](../adr/0145-nano-verification.md).
+Linux 7.0.0-56, indexed Nano `734979ee`, built-in MTP or DFlash 2 `9ab9d4aa`. One slot at
+8,192 tokens, 34 GiB of huge pages in the plan, deterministic fixed work, no checkpoints.
+Three ABBA rounds per drafter. Each fresh server gets the [benchmark](../BENCHMARKS.md)
+warm-ups, then the first writing, math, code and summary requests in order, greedy,
+128 tokens each. DFlash 2 also gets the fifth request in each category at up to 64 tokens
+before the warm-ups. The output rate includes prompts and drafting, from the first send
+to the last content delta. Window time covers target verification, sampling and commit.
+Accepted drafts include lookup. The responses and acceptance counts match across builds.
+
+| Draft | ms/window | Accepted drafts/window | Output tokens/s | Measured |
+| --- | --- | --- | --- | --- |
+| MTP | 105.652 (104.039–112.070) → 47.059 (43.798–51.109) | 1.60345 | 19.66 (18.80–20.02) → 32.60 (30.16–33.97) | <a id="2027-01-02-nano-verification"></a>[2027-01-02](#2027-01-02-nano-verification) |
+| DFlash 2 | 106.332 (103.739–108.744) → 43.282 (42.579–44.993) | 1.95070 | 21.44 (21.04–21.92) → 34.01 (33.67–34.58) | [2027-01-02](#2027-01-02-nano-verification) |
+
+The [Nano reference inputs](REFERENCE_OUTPUTS.md#the-nemochonk-base) give identical FP32 logits
+on both builds at all 4,995 scored positions.
+
 ### Other quants
 
 The [Flash-Next file tests](../adr/0038-the-other-quants-load.md) use C0ven `88e81f4` on two B60s,
