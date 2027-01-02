@@ -81,6 +81,23 @@ def test_area_resizing():
     assert row.tolist() == [0] * 9 + [140] + [210] * 4
 
 
+@pytest.mark.parametrize(("height", "width"), [(3, 1), (15, 75), (155, 37), (93, 107), (1, 12289)])
+def test_area_projection_matches_pixel_coverage(height: int, width: int):
+    def weights(old: int, size: int) -> np.ndarray:
+        left = np.arange(size)[:, None] * old
+        edges = np.arange(old) * size
+        return np.maximum(0, np.minimum(left + old, edges + size) - np.maximum(left, edges)) / old
+
+    rgb = np.random.default_rng(433).integers(0, 256, (height, width, 3), dtype=np.uint8)
+    out = io.BytesIO()
+    PILImage.fromarray(rgb).save(out, "PNG")
+    layout = protocol.ROW_IMAGE_LAYOUT
+    gh, gw, data = images.prepare(out.getvalue(), 4, layout)
+    vertical, horizontal = weights(height, gh * layout.side), weights(width, gw * layout.side)
+    expected = np.stack([vertical @ channel @ horizontal.T for channel in rgb.transpose(2, 0, 1)], axis=-1)
+    assert data == images.patches(np.rint(expected).astype(np.uint8), layout.side)
+
+
 def test_row_image(tmp_path: Path):
     layout = protocol.ROW_IMAGE_LAYOUT
     gh, gw, pixels = images.prepare(png(80, 41), 64, layout)
