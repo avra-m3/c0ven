@@ -700,6 +700,28 @@ def test_uniform_plan_counts_only_whole_cache_columns():
     assert p.arena_bytes == (100 - width) * 40 * MIB
 
 
+def test_ranked_cache_uses_the_shared_staging_rate_when_no_card_overrides_it():
+    model = replace(
+        bank_ledger((32, 32)),
+        cards=2,
+        uniform_cache=True,
+        rank_slot_bytes=((MIB // 4, 3 * MIB // 4), (MIB // 2, 3 * MIB // 2)),
+        ssd_tier=False,
+    )
+    opts = replace(options(None), cards=2, usable_vram=24 * MIB, card_vram=(24 * MIB, 58 * MIB), vm_blocks=(MIB, MIB))
+    # Rank 1 fits 25 columns without staging. At 24, 54 MiB of weights and 4 MiB of staging fit exactly.
+    assert plan(model, opts).experts_cached == 50
+    scalar = replace(model, staging_per_uncached=MIB // 2)
+    cards = replace(model, uniform_cache=False, card_staging_per_uncached=(MIB // 2,) * 2)
+    p = plan(scalar, opts)
+    assert p == plan(cards, opts)
+    assert p.experts_cached == 48
+    assert p.prompt_staging_per_card == 4 * MIB
+    assert p.arena_bytes == 24 * MIB
+    with pytest.raises(ValueError, match="staging"):
+        replace(model, card_staging_per_uncached=(MIB,))
+
+
 def test_smaller_common_cache_must_still_fit_both_staging_slots():
     model = replace(
         bank_ledger((32, 32)),

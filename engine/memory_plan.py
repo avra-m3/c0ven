@@ -200,7 +200,9 @@ class ModelMemory:
             raise ValueError("expected one rank-slot vector per bank instead of cache_slot_bytes")
         if self.ranks and len(self.ranks) != self.cards:
             raise ValueError("expected one rank per card")
-        if (self.uniform_cache or self.staging_per_uncached) and len(set(self.expert_counts)) != 1:
+        if len(self.staging_rates) != self.cards or any(rate < 0 for rate in self.staging_rates):
+            raise ValueError("expected a nonnegative prompt staging rate for each card")
+        if self.coupled_cache and len(set(self.expert_counts)) != 1:
             raise ValueError("coupled prompt staging requires uniform bank counts")
         if self.groups:
             start = 0
@@ -247,6 +249,16 @@ class ModelMemory:
         if self.rank_slot_bytes:
             return tuple(row[rank] for row in self.rank_slot_bytes[lo:hi])
         return self.cache_slot_bytes[lo:hi] or tuple(-(-b // width) for b in self.expert_sizes[lo:hi])
+
+    @property
+    def staging_rates(self) -> tuple[int, ...]:
+        """Prompt staging bytes per uncached expert on each physical card."""
+        return self.card_staging_per_uncached or (self.staging_per_uncached,) * self.cards
+
+    @property
+    def coupled_cache(self) -> bool:
+        """Whether every bank in a group needs the same cache width."""
+        return self.uniform_cache or any(self.staging_rates)
 
     @property
     def weights(self) -> tuple[int, ...]:
@@ -1033,7 +1045,7 @@ def _arena_budget(m: ModelMemory, o: PlanOptions, pinned_outside_arena: int) -> 
     """What a model with an SSD tier may give its arena: the reserved huge pages' whole pieces, and what the host can
     spare; the host's part is 0 when it has none to spare, or is not known."""
     payload = m.arena_piece_payload
-    if m.uniform_cache:
+    if m.coupled_cache:
         # At a piece boundary the next variable-sized expert may not fit. Include 256-byte alignment.
         largest = max(m.layer_expert_bytes, default=m.expert_bytes)
         payload = max(0, payload - (-(-largest // 256) * 256 - 1))
@@ -1116,7 +1128,7 @@ def _kv_placement(
                 full &= experts + cell[d] * pages * PAGE_CELLS <= available
                 if cell[d]:
                     width = cell[d] * stripe * o.slots
-                    stage = m.card_staging_per_uncached[d] if m.card_staging_per_uncached else m.staging_per_uncached
+                    stage = m.staging_rates[d]
                     # Preserve all experts if they leave space for a legal ring. Otherwise leave at least
                     # enough room to stage uncached experts even on a small card.
                     spare = min(spare, (available - experts) // width)
@@ -1251,15 +1263,14 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
     tiers: Tiers | None = None
     staging_per_card = 0
     vram_layers: list[int] = []
-    # A prompt staging slot per uncached expert couples every layer in the group to the same cache width.
-    uniform = m.uniform_cache or bool(m.staging_per_uncached)
+    rates = m.staging_rates
     draft_kv_bytes = o.slots * m.draft_kv_host if host_pages else 0
     pinned = streamed + checkpoints + staging
     if o.kv_hugetlb:
         pinned -= streamed - draft_kv_bytes
     if o.checkpoint_hugetlb and o.checkpoints:
         pinned -= checkpoints - m.checkpoint_bytes
-    if not uniform:
+    if not m.coupled_cache:
         on_cards, tiers = _layer_experts(m, o, card_free, pinned)
         cached = sum(tiers.vram)
         arena = tiers.bytes_of(tiers.arena)
@@ -1281,7 +1292,7 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
                         if m.packed_cache
                         else sum(-(-(n * size) // block) * block for size in sizes)
                     )
-                    cost += (largest - n) * m.card_staging_per_uncached[d]
+                    cost += (largest - n) * rates[d]
                     if cost > card_free[d]:
                         if not n:
                             raise PlanError(f"card {d}: insufficient memory for aligned experts and prompt staging")
@@ -1291,7 +1302,7 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
                     break
             vram_layers.extend([n] * (hi - lo))
             cached += n * (hi - lo)
-            staging_per_card = max(staging_per_card, max(m.card_staging_per_uncached[d] for d in devs) * (largest - n))
+            staging_per_card = max(staging_per_card, max(rates[d] for d in devs) * (largest - n))
         arena = sum((largest - n) * size for n, size in zip(vram_layers, m.expert_sizes, strict=True))
     else:
         for devs, (lo, hi) in _groups(m):
@@ -1300,7 +1311,7 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
             costs: list[tuple[int, int, int]] = []
             for rank, d in enumerate(devs):
                 column = sum(m.slots_for(lo, hi, rank, len(devs)))
-                stage = m.card_staging_per_uncached[d] if m.card_staging_per_uncached else m.staging_per_uncached
+                stage = rates[d]
                 costs.append((d, column, stage))
                 available = card_free[d]
                 if available >= largest * column:
@@ -1322,7 +1333,7 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         cached = sum(vram_layers)
         arena = sum((largest - n) * size for n, size in zip(vram_layers, m.expert_sizes, strict=True))
     ring_bytes = m.ssd_staging_ring
-    if m.ssd_tier and uniform:
+    if m.ssd_tier and m.coupled_cache:
         # The two-tier path needs neither disk staging nor an arena cap. Only pay for the ring when it spills.
         ring_bytes = 0
         limit = _plan_limit(m, o)
