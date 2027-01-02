@@ -5,12 +5,51 @@
 #include <string_view>
 
 #include "models/qwen4/layout.h"
+#include "models/shared/dflash_record.h"
 #include "test_util.h"
 #include "ze/library.h"
 
 using namespace engine;
 
 namespace {
+
+// A rank fills its own KV ring before it has a peer's block buffers.
+void nano_context(ze::Runtime &rt, ze::Library &lib, ze::List &q) {
+  constexpr uint32_t E = 256, dim = 128;
+  constexpr shared::DflashShape shape{1, E, 4, 2, dim, 512, 4, 2, 64, 10000.f, 8, 1e-6f};
+  shared::DflashCardBuffers d;
+  shared::df_dimensions(d, shape, 0, 2, 1);
+  auto zero = [&](const void *, size_t bytes) { return std::memset(rt.alloc_host(bytes), 0, bytes); };
+  shared::df_scratch(d, shape, zero);
+  d.cplan->nrows = 1;
+  d.fc = static_cast<uint16_t *>(zero(nullptr, E * E * 2));
+  d.hnorm = static_cast<float *>(rt.alloc_host(E * sizeof(float)));
+  std::fill_n(d.hnorm, E, 1.f);
+  const auto one = ggml_fp32_to_bf16(1.f).bits;
+  std::fill_n(d.feat, E, one);
+  for (uint32_t i = 0; i < E; ++i) d.fc[i * E + i] = one;
+  auto &layer = d.layers.front();
+  layer.kn = layer.qn = d.hnorm;
+  layer.qkv = static_cast<uint16_t *>(zero(nullptr, (d.nq + 2) * dim * E * 2));
+  for (uint32_t i = 0; i < 2 * dim; ++i) layer.qkv[(d.nq * dim + i) * E + i] = one;
+  layer.rk = static_cast<uint16_t *>(zero(nullptr, shape.ring_len() * dim * 2));
+  layer.rv = static_cast<uint16_t *>(zero(nullptr, shape.ring_len() * dim * 2));
+
+  shared::DflashHostBuffers host(rt, shape, 2, 1, shared::DflashHostBuffers::Input::sharded, true);
+  const shared::DflashRecorder recorder{lib, shape, "nano_dflash", 0, 0, 2};
+  EXPECT(!host.staged, "unexpected host exchange for direct peers");
+  recorder.record(q, d, 1, false, host.events, host.staged);
+  q.synchronize();
+  const auto expected = ggml_fp32_to_fp16(1.f);
+  for (uint32_t i = 0; i < dim; ++i)
+    EXPECT(layer.rk[i] == expected && layer.rv[i] == expected, "missing context K/V at %u", i);
+  ze::List block(rt, 0, ze::List::regular);
+  try {
+    recorder.record(block, d, 1, true, host.events, host.staged);
+    EXPECT(false, "two-rank block accepted without exchange buffers");
+  } catch (const std::invalid_argument &) {
+  }
+}
 
 // Exercise the Nano-specific boundaries with rejected context rows and both possible embedding shard widths.
 void nano_io(ze::Runtime &rt, ze::Library &lib, ze::List &q, uint32_t taps) {
@@ -56,6 +95,7 @@ int main() {
   ze::Runtime rt;
   ze::Library lib(rt);
   ze::List list(rt, 0, ze::List::immediate);
+  nano_context(rt, lib, list);
   for (uint32_t taps : {2u, 5u}) nano_io(rt, lib, list, taps);
   auto check = [&](uint32_t dim, uint32_t tile, const char *module) {
     const bool small = std::string_view(module) != "qwen4exp_dflash";

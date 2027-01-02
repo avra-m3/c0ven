@@ -49,9 +49,8 @@ void DflashRecorder::record(ze::List &L, DflashCardBuffers &D, uint32_t W, bool 
                             ze::EventPool &events, float *staged, float *local, float *remote) const {
   const uint32_t c = card, C = cards, E = shape.embd;
   const uint32_t splits = shape.splits(), attn_heads = shape.tile_heads();
-  if (shape.layers != std::size(D.layers) || C > 2 || c >= C || !attn_heads || D.nq % attn_heads ||
-      (local || remote ? !local || !remote || C != 2 : C > 1 && !staged))
-    throw std::invalid_argument("incompatible DFlash 2 recorder geometry or exchange buffers");
+  if (shape.layers != std::size(D.layers) || C > 2 || c >= C || !attn_heads || D.nq % attn_heads)
+    throw std::invalid_argument("incompatible DFlash 2 recorder geometry");
   auto df = [&](const char *name) { return lib.get(device, module, name); };
   auto common = [&](const char *name) { return lib.get(device, W <= STEP_NARROW_ROWS ? "common_r8" : "common", name); };
   const uint32_t zero = 0, nq = D.nq, nkv = D.nkv, qd = nq * shape.head_dim, kd = nkv * shape.head_dim;
@@ -83,6 +82,8 @@ void DflashRecorder::record(ze::List &L, DflashCardBuffers &D, uint32_t W, bool 
     }
     return;
   }
+  if (local || remote ? !local || !remote || C != 2 : C > 1 && !staged)
+    throw std::invalid_argument("incompatible DFlash 2 exchange buffers");
   const DecodeGroup group{c, C};
   const size_t stride = (size_t)STEP_MAX_ROWS * E;
   uint32_t x = 0;
