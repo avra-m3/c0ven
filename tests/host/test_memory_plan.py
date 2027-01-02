@@ -552,9 +552,12 @@ def test_kv_and_checkpoints_in_reserved_huge_pages_subtract_payload_only():
             checkpoint_hugetlb=budget.checkpoints,
         ),
     )
-    assert (
-        with_slab.host_bytes
-        == base.host_bytes - (with_slab.streamed_kv_bytes - with_slab.draft_kv_bytes) - with_slab.checkpoint_bytes
+    assert with_slab.pinned_bytes == base.pinned_bytes + MODEL.checkpoint_bytes
+    assert with_slab.host_bytes == (
+        base.host_bytes
+        - (with_slab.streamed_kv_bytes - with_slab.draft_kv_bytes)
+        - with_slab.checkpoint_bytes
+        + MODEL.checkpoint_bytes
     )
     rows = dict(with_slab.rows())
     assert "streamed KV in reserved huge pages" in rows

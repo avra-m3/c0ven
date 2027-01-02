@@ -529,7 +529,12 @@ class MemoryPlan:
     @property
     def pinned_bytes(self) -> int:
         """Everything `open` pins in host memory, which a wake pins again after a sleep but for the arena."""
-        return self.arena_bytes + self.streamed_kv_bytes + self.checkpoint_bytes
+        return self.arena_bytes + self.streamed_kv_bytes + self.checkpoint_bytes + self.checkpoint_staging_bytes
+
+    @property
+    def checkpoint_staging_bytes(self) -> int:
+        """One ordinary pinned slot shared by all checkpoints on reserved pages."""
+        return self.checkpoint_reserved_bytes // self.options.checkpoints if self.options.checkpoints else 0
 
     @property
     def experts_per_layer(self) -> int:
@@ -1254,8 +1259,8 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
     pinned = streamed + checkpoints + staging
     if o.kv_hugetlb:
         pinned -= streamed - draft_kv_bytes
-    if o.checkpoint_hugetlb:
-        pinned -= checkpoints
+    if o.checkpoint_hugetlb and o.checkpoints:
+        pinned -= checkpoints - m.checkpoint_bytes
     if not uniform:
         on_cards, tiers = _layer_experts(m, o, card_free, pinned)
         cached = sum(tiers.vram)

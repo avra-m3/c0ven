@@ -18,6 +18,7 @@
 #include "models/shared/checkpoints.h"
 #include "models/shared/kv_stream.h"
 #include "models/shared/scratch_layout.h"
+#include "models/shared/transfer.h"
 #include "ze/allocation.h"
 
 namespace engine::nemochonk {
@@ -400,13 +401,14 @@ void Mixers::Impl::publish() {
   if (!ring) return;
   const auto changes = ring->changes();
   if (changes.empty()) return;
-  for (auto &c : cards) {
-    for (auto [slot, first, count] : changes) {
-      auto *dest = static_cast<uint32_t *>(c->table.ptr) + size_t(slot) * npp + first;
-      c->list.copy(dest, ring->table(slot) + first, count * sizeof(uint32_t));
+  shared::transfer_all(cards.size(), [&] {
+    for (auto &c : cards) {
+      for (auto [slot, first, count] : changes) {
+        auto *dest = static_cast<uint32_t *>(c->table.ptr) + size_t(slot) * npp + first;
+        c->list.copy(dest, ring->table(slot) + first, count * sizeof(uint32_t));
+      }
     }
-    c->list.synchronize();
-  }
+  }, [&](size_t c) { cards[c]->list.synchronize(); });
 }
 
 void Mixers::Impl::invalidate(std::span<const uint32_t> ids) {

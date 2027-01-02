@@ -41,11 +41,10 @@ class CheckpointSlab {
   }
 
   // Allocate `count` checkpoint buffers of `slot_bytes` each (256-byte aligned in the slab).
-  // `bounce_need_fn` is invoked only when a HugeTLB slab is actually allocated (returning 0 defaults to `slot_bytes`).
   // On failure, releases any partial allocation, leaves `out` empty, and resets backing to none.
-  template <class Rt, class BounceNeedFn>
+  template <class Rt>
   void allocate(Rt &rt, HostPool *pool, uint64_t budget, uint64_t fallback, LoadInfo &info, uint32_t count,
-                uint64_t slot_bytes, std::vector<uint8_t *> &out, BounceNeedFn &&bounce_need_fn) {
+                uint64_t slot_bytes, std::vector<uint8_t *> &out) {
     if (backing_ != Backing::none) throw std::logic_error("checkpoints: already allocated");
     out.assign(count, nullptr);
     if (!count) return report(pool, info);
@@ -54,16 +53,9 @@ class CheckpointSlab {
     if (!slab && pool && budget > 0) pool->check_fallback(HostPoolTag::checkpoints, total, fallback);
     backing_ = slab ? Backing::hugetlb : Backing::pinned;
     try {
-      if (slab) {
-        const uint64_t requested = static_cast<uint64_t>(bounce_need_fn());
-        const uint64_t need = requested ? requested : slot_bytes;
-        if (need > bounce_bytes_) {
-          if (bounce_) rt.free(bounce_);
-          bounce_ = nullptr;
-          bounce_bytes_ = 0;
-          bounce_ = static_cast<uint8_t *>(rt.alloc_host(need));
-          bounce_bytes_ = need;
-        }
+      if (slab && slot_bytes) {
+        bounce_ = static_cast<uint8_t *>(rt.alloc_host(slot_bytes));
+        bounce_bytes_ = slot_bytes;
       }
       for (auto &p : out) p = slab ? slab->carve(slot_bytes, 256) : static_cast<uint8_t *>(rt.alloc_host(slot_bytes));
     } catch (...) {
@@ -71,12 +63,6 @@ class CheckpointSlab {
       throw;
     }
     report(pool, info);
-  }
-
-  template <class Rt>
-  void allocate(Rt &rt, HostPool *pool, uint64_t budget, uint64_t fallback, LoadInfo &info, uint32_t count,
-                uint64_t slot_bytes, std::vector<uint8_t *> &out) {
-    allocate(rt, pool, budget, fallback, info, count, slot_bytes, out, [] { return uint64_t{0}; });
   }
 
   template <class Rt>

@@ -851,7 +851,7 @@ def main(argv: list[str] | None = None) -> int:
                 "--hugepages: checkpoints fell back from reserved huge pages to ordinary pinned host memory (%.2f GiB)",
                 plan.checkpoint_reserved_bytes / GIB,
             )
-            fell_back += plan.checkpoint_reserved_bytes
+            fell_back += plan.checkpoint_reserved_bytes - plan.checkpoint_staging_bytes
         limit = plan.ordinary_host_limit
         if fell_back > 0 and limit is not None and plan.host_bytes + fell_back > limit:
             return (

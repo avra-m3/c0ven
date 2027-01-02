@@ -17,6 +17,7 @@
 #include "api/model.h"
 #include "models/shared/banks.h"
 #include "models/shared/expert_residency.h"
+#include "models/shared/transfer.h"
 
 namespace engine::shared {
 
@@ -49,30 +50,11 @@ class ExpertMovement {
     if (move_.valid()) critical([&] { std::exchange(move_, {}).get(); });
   }
 
-  // A submission may fail after an earlier rank started reading its source. Keep that source
-  // alive through every wait. The wait hook owns the driver's stuck-queue policy.
-  static void transfer(size_t ranks, auto submit, auto wait) {
-    std::exception_ptr error;
-    try {
-      submit();
-    } catch (...) {
-      error = std::current_exception();
-    }
-    for (size_t i = 0; i < ranks; ++i) {
-      try {
-        wait(i);
-      } catch (...) {
-        if (!error) error = std::current_exception();
-      }
-    }
-    if (error) std::rethrow_exception(error);
-  }
-
   // Only between steps. A failed write can leave a live slot half overwritten: keep the
   // previous map for teardown but never let a new step address it.
   void publish(size_t ranks, auto submit, auto wait, auto commit) {
     critical([&] {
-      transfer(ranks, std::move(submit), std::move(wait));
+      transfer_all(ranks, std::move(submit), std::move(wait));
       commit();
     });
   }

@@ -25,6 +25,7 @@
 #include "models/nemochonk/staging.h"
 #include "models/nemochonk/submission.h"
 #include "models/shared/expert_movement.h"
+#include "models/shared/transfer.h"
 #include "models/shared/expert_transfer.h"
 #include "models/shared/kernel_layout.h"
 #include "models/shared/event_decode.h"
@@ -249,7 +250,7 @@ struct Moe::Impl {
   void read_slots(auto issue) {
     const uint32_t cards = second ? 2 : 1;
     const size_t bytes = weights.parts.bytes(0);
-    shared::ExpertMovement::transfer(cards, [&] {
+    shared::transfer_all(cards, [&] {
       issue([&](const ResidentExpert &e, uint8_t *dst) {
         swap_copy[0]->copy(dst, e.data, bytes);
         if (second) swap_copy[1]->copy(dst + bytes, e.data1, weights.parts.bytes(1));
@@ -1206,7 +1207,7 @@ void Moe::prepare_refills(std::span<const shared::RefillChoice> choices) {
     size_t i = 0;
     while (i < batch.size()) {
       // Empty slots have no readers. A disk source is reusable only after both uploads.
-      shared::ExpertMovement::transfer(cards, [&] {
+      shared::transfer_all(cards, [&] {
         size_t next = 0;
         for (; i < batch.size(); ++i) {
           const auto &r = batch[i];

@@ -1,6 +1,8 @@
 // Qwen checkpoint runs for one card, two cards and a group that holds only part of the model.
 #include <array>
 #include <cstdint>
+#include <cstring>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -104,6 +106,54 @@ void check_group() {
   EXPECT(fixed_state_bytes(cards) == (16 + 32 + 64) * 4, "card holding layer 1 includes PLE");
 }
 
+void check_checkpoint() {
+  struct Queue {
+    unsigned &issued;
+    unsigned waits = 0;
+    bool fail = false;
+    void copy(void *dst, const void *src, size_t n) {
+      ++issued;
+      std::memcpy(dst, src, n);
+    }
+    void synchronize() {
+      ++waits;
+      EXPECT(issued == 6, "wait before both ranks submitted");
+      if (fail) throw std::runtime_error("wait");
+    }
+  };
+  struct Card {
+    Queue *up;
+    uint32_t l0 = 0, l1 = 1, ple_stride = 1;
+    uint32_t data[3]{}, *ple_hist = data + 2;
+    struct Layer {
+      uint32_t *conv_state, *S;
+      uint32_t conv_stride = 1, S_stride = 1;
+      bool attn = false;
+    } layers[1]{{data, data + 1}};
+    bool holds(uint32_t) const { return true; }
+  };
+  unsigned issued = 0;
+  Queue a{issued}, b{issued};
+  Card first{&a}, second{&b};
+  std::array cards{&first, &second};
+  std::array<uint32_t, 6> input{1, 2, 3, 4, 5, 6}, output{};
+  uint8_t bounce[sizeof(input)];
+  write_fixed_state_staged(cards, 0, reinterpret_cast<uint8_t *>(input.data()), bounce);
+  EXPECT(first.data[2] == 3 && second.data[0] == 4, "checkpoint is not card-major");
+  issued = 0;
+  read_fixed_state_staged(cards, 0, reinterpret_cast<uint8_t *>(output.data()), bounce);
+  EXPECT(input == output && a.waits == 2 && b.waits == 2, "checkpoint did not round trip in one batch");
+  a.fail = true;
+  try {
+    upload_all(cards, [&](Card *card) {
+      if (card == &second) throw std::invalid_argument("append");
+    });
+    EXPECT(false, "lost append failure");
+  } catch (const std::invalid_argument &) {
+    EXPECT(a.waits == 3 && b.waits == 3, "failed submission or wait skipped another rank");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -111,5 +161,6 @@ int main() {
     for (uint32_t c = 0; c < cards; c++)
       for (bool streamed : {false, true}) check(cards, c, streamed);
   check_group();
+  check_checkpoint();
   return 0;
 }

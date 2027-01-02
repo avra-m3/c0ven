@@ -203,6 +203,7 @@ def overlap(
         - plan.kv_reserved_bytes
         + plan.checkpoint_bytes
         - plan.checkpoint_reserved_bytes
+        + plan.checkpoint_staging_bytes
         + plan.kv_staging_bytes
         + plan.prompt_host_ring_bytes
     )

@@ -8,6 +8,7 @@
 #include <string>
 
 #include "models/shared/qwen-family/card.h"
+#include "models/shared/qwen-family/upload.h"
 
 #include "models/shared/checkpoints.h"
 #include "models/shared/qwen-family/fixed_state.h"
@@ -50,7 +51,7 @@ void Runtime::free_pinned(void *p) {
 
 void Runtime::alloc_checkpoints(uint32_t count, uint64_t slot_bytes, std::vector<uint8_t *> &out) {
   ckpt_slab_.allocate(*rt_, host_pool_.get(), opt_.checkpoint_huge_bytes, opt_.huge_fallback_bytes, info_, count,
-                      slot_bytes, out, [&] { return qwen_family::max_fixed_state_region(cards_); });
+                      slot_bytes, out);
 }
 
 void Runtime::free_checkpoints(std::vector<uint8_t *> &ptrs) {
@@ -65,10 +66,9 @@ void Runtime::set_pages(uint32_t slot, uint32_t first, const uint32_t *pages, ui
   if (n == 0) return;
   if (!ptab_host_.empty()) std::memcpy(ptab_host_.data() + (size_t)slot * npp_ + first, pages, (size_t)n * 4);
   // The immediate list copies from the caller's memory before it returns.
-  for (auto &card : cards_) {
+  upload_all(cards_, [&](const auto &card) {
     card->up->copy(card->ptab + (size_t)slot * npp_ + first, pages, (size_t)n * 4);
-    card->up->synchronize();
-  }
+  });
 }
 
 void Runtime::copy_cells(uint32_t from, uint32_t to, uint32_t cells) {
@@ -77,7 +77,7 @@ void Runtime::copy_cells(uint32_t from, uint32_t to, uint32_t cells) {
   if (cells == 0 || from == to) return;
   if (kv_res_) std::fill(kvs_to_.begin(), kvs_to_.end(), 0);  // `to` loses its resident copy
   const uint32_t none = KV_NO_PAGE;
-  for (auto &card : cards_) {
+  upload_all(cards_, [&](const auto &card) {
     const uint32_t C = card->C;
     const uint64_t kvb = (uint64_t)card->nkv * shape_.kv_head_bytes();
     const uint64_t ikb = shape_.idx_key_bytes();
@@ -101,8 +101,7 @@ void Runtime::copy_cells(uint32_t from, uint32_t to, uint32_t cells) {
       if (from % C == card->c)
         card->up->copy(L.raw + kv_cell(to / C, 0) * ikb, L.raw + kv_cell(from / C, 0) * ikb, cells * ikb);
     }
-    card->up->synchronize();
-  }
+  });
 }
 
 void Runtime::kv_back(uint32_t pages) {

@@ -16,6 +16,7 @@
 #include "api/model.h"
 #include "load/mxfp8.h"
 #include "models/shared/fixed_cache.h"
+#include "models/shared/transfer.h"
 #include "models/nemochonk/experts.h"
 #include "models/nemochonk/gguf.h"
 #include "models/nemochonk/router.h"
@@ -242,13 +243,17 @@ void load_trunk(DirectReader &reader, const Copies &copy, uint8_t *scratch, uint
       });
     }
     if (!part.stride) std::memcpy(stage, src, n);
-    for (uint32_t card = 0; card < copy.size(); ++card) {
-      if (halves && pos / part.bytes != card) continue;
-      if (part.stride) gather_columns(stage, {src, n}, part.stride, card);
-      const auto offset = part.stride ? pos / 2 : pos % part.bytes;
-      copy[card]->copy(dst[card] + offset, stage, part.stride ? n / 2 : n);
-      copy[card]->synchronize();
-    }
+    const uint32_t first = halves ? pos / part.bytes : 0;
+    const size_t count = halves ? 1 : copy.size();
+    shared::transfer_all(count, [&] {
+      for (uint32_t card = first; card < first + count; ++card) {
+        // Split columns occupy disjoint halves of the source-sized staging buffer.
+        auto *data = part.stride ? stage + card * (n / 2) : stage;
+        if (part.stride) gather_columns(data, {src, n}, part.stride, card);
+        const auto offset = part.stride ? pos / 2 : pos % part.bytes;
+        copy[card]->copy(dst[card] + offset, data, part.stride ? n / 2 : n);
+      }
+    }, [&](size_t c) { copy[first + c]->synchronize(); });
     pos += n;
   }
 }
@@ -281,11 +286,11 @@ void load_batch(DirectReader &reader, DiskBacking &backing, const Copies &copy, 
     }
   });
   if (gpu) {
-    for (uint32_t card = 0; card < cards; ++card) {
-      copy[card]->copy(card ? batch.front().data1 : batch.front().data,
-                       stage + batch.size() * parts.offset(card), batch.size() * parts.bytes(card));
-      copy[card]->synchronize();
-    }
+    shared::transfer_all(cards, [&] {
+      for (uint32_t card = 0; card < cards; ++card)
+        copy[card]->copy(card ? batch.front().data1 : batch.front().data,
+                         stage + batch.size() * parts.offset(card), batch.size() * parts.bytes(card));
+    }, [&](size_t c) { copy[c]->synchronize(); });
   }
 }
 

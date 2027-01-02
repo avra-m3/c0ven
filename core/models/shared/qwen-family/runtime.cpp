@@ -23,6 +23,7 @@
 #include "models/shared/decode_exchange.h"
 #include "models/shared/qwen-family/banks.h"
 #include "models/shared/qwen-family/expert_budget.h"
+#include "models/shared/qwen-family/fixed_state.h"
 #include "models/shared/qwen-family/token_embedding.h"
 #include "quant.h"
 #include "util/cache_dir.h"
@@ -721,16 +722,9 @@ void Runtime::reset_slot(uint32_t slot) {
   images_[slot].clear();
   blocks_[slot].clear();
   const uint32_t zero = 0;
-  for (auto &card : cards_) {
-    for (uint32_t l = card->l0; l < card->l1; l++) {
-      auto &L = card->layers[l];
-      if (L.attn) continue;
-      card->up->fill(L.conv_state + slot * L.conv_stride, &zero, 4, L.conv_stride * 4);
-      card->up->fill(L.S + slot * L.S_stride, &zero, 4, L.S_stride * 4);
-    }
-    if (card->holds(1)) card->up->fill(card->ple_hist + slot * card->ple_stride, &zero, 4, card->ple_stride * 4);
-    card->up->synchronize();
-  }
+  upload_all(cards_, [&](const auto &card) {
+    for_regions(*card, slot, [&](uint8_t *p, uint64_t bytes) { card->up->fill(p, &zero, 4, bytes); });
+  });
 }
 
 std::vector<Candidate> Runtime::step(uint32_t slot, uint32_t pos, int32_t token, int32_t p1, int32_t p2) {

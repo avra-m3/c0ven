@@ -291,8 +291,9 @@ def test_host_page_budget_qwen4_streamed_pool_saves_ordinary_ram(tmp_path: Path)
     )
     assert not tight.hugetlb_vision
     saved = base.host_bytes - with_budget.host_bytes
-    assert saved == with_budget.streamed_kv_bytes + with_budget.checkpoint_bytes
-    assert 5.5 * GIB < saved < 6.0 * GIB
+    assert with_budget.checkpoint_staging_bytes == with_budget.checkpoint_bytes // opts.checkpoints
+    assert saved == with_budget.streamed_kv_bytes + with_budget.checkpoint_bytes - with_budget.checkpoint_staging_bytes
+    assert 5.5 * GIB < saved + with_budget.checkpoint_staging_bytes < 6.0 * GIB
     # Verify payload-only subtraction: never subtract page-rounded padding from host_bytes.
     assert with_budget.kv_reserved_bytes == with_budget.streamed_kv_bytes < budget.kv
     assert with_budget.checkpoint_reserved_bytes == with_budget.checkpoint_bytes < budget.checkpoints
@@ -358,7 +359,7 @@ def test_disabling_staging_leaves_kv_in_ordinary_ram():
     assert budget.kv == 0
     assert budget.checkpoints == GIB
     placed = plan(MODEL, replace(p.options, checkpoint_hugetlb=budget.checkpoints))
-    assert placed.host_bytes == p.host_bytes - p.checkpoint_bytes
+    assert placed.host_bytes == p.host_bytes - p.checkpoint_bytes + MODEL.checkpoint_bytes
     with pytest.raises(ValueError, match="host memory"):
         plan(MODEL, replace(placed.options, ram_max=placed.host_bytes - 1))
 

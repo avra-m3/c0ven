@@ -93,22 +93,14 @@ int main() {
                  info.huge_pages_mapped_bytes == page && pool.total_mapped_bytes() == page, "failed allocation leaked");
     }
   }
-  // Direct CheckpointSlab: bounce_need_fn is NOT called for pinned fallback, only for HugeTLB slabs.
   {
     shared::CheckpointSlab slab;
-    unsigned bounce_calls = 0;
     rt.limit = UINT32_MAX;
-    slab.allocate(rt, &pool, 0, 0, info, 1, 256, ptrs, [&] {
-      ++bounce_calls;
-      return uint64_t{64};
-    });
-    EXPECT(bounce_calls == 0 && !slab.bounce() && slab.allocated(), "pinned fallback skips bounce_need_fn");
+    slab.allocate(rt, &pool, 0, 0, info, 1, bytes, ptrs);
+    EXPECT(!slab.bounce() && slab.allocated(), "ordinary checkpoints need no bridge");
     slab.release(rt, &pool, info, ptrs);
-    slab.allocate(rt, &pool, page, 0, info, 1, 256, ptrs, [&] {
-      ++bounce_calls;
-      return uint64_t{64};
-    });
-    EXPECT(bounce_calls == 1 && slab.bounce() && slab.bounce_bytes() == 64, "hugetlb uses smaller bounce buffer");
+    slab.allocate(rt, &pool, page, 0, info, 2, bytes, ptrs);
+    EXPECT(slab.bounce() && slab.bounce_bytes() == bytes, "one full slot shared across staged checkpoints");
     slab.release(rt, &pool, info, ptrs);
     EXPECT(!slab.allocated() && !slab.bounce(), "released slab clears bounce");
   }
