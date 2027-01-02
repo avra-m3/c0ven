@@ -380,8 +380,6 @@ class List {
   bool in_order_, together_ = false, owns_queue_ = true;
   ze_command_list_handle_t list_ = nullptr;
   ze_command_queue_handle_t queue_ = nullptr;
-  ze_fence_handle_t fence_ = nullptr;
-  bool submitted_ = false;
   std::vector<Part> parts_;
   std::vector<ze_event_pool_handle_t> split_pools_;
   std::vector<ze_event_handle_t> split_events_;

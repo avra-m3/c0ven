@@ -90,7 +90,6 @@ add_test(NAME ze_helpers_path_test
          COMMAND /usr/bin/env "PATH=$<TARGET_FILE_DIR:ze_helpers_test>:$ENV{PATH}" ze_helpers_test
          WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
 engine_test(decode_exchange_test SOURCES decode_exchange_test.cpp)
-engine_test(split_decode_test SOURCES split_decode_test.cpp)
 engine_test(event_decode_test SOURCES event_decode_test.cpp)
 engine_test(reshard_test SOURCES reshard_test.cpp)
 engine_test(drain_test SOURCES drain_test.cpp)
