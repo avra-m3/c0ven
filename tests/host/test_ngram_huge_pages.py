@@ -73,7 +73,7 @@ def test_the_host_gives_the_huge_page_size(tmp_path: Path):
 
 def test_the_arena_keeps_its_pieces_at_its_largest(tmp_path: Path):
     p = plan(MODEL, options_for(a_host(tmp_path)))
-    assert 16 * GIB < p.arena_bytes < 17 * GIB
+    assert p.arena_bytes == (512 - 326) * 48 * MODEL.expert_bytes
     # The bound: 16 experts a layer (5% of 326, rounded) fewer cached than the plan's count.
     assert p.experts_per_layer == 326
     assert p.arena_bound_bytes == (512 - 310) * 48 * MODEL.expert_bytes

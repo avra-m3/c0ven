@@ -1293,50 +1293,34 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
             cached += n * (hi - lo)
             staging_per_card = max(staging_per_card, max(m.card_staging_per_uncached[d] for d in devs) * (largest - n))
         arena = sum((largest - n) * size for n, size in zip(vram_layers, m.expert_sizes, strict=True))
-    elif m.groups:
-        in_layer = largest
-        cached = 0
-        for devs, (l0, l1) in zip(m.groups, m.group_layers, strict=True):
-            nl = l1 - l0
-            w_g = len(devs)
-            g_free = min(card_free[d] for d in devs)
-            share = -(-m.expert_bytes // w_g)
-            stage = m.card_staging_per_uncached[devs[0]] if m.card_staging_per_uncached else m.staging_per_uncached
-            if g_free >= in_layer * share * nl:
-                per_l = in_layer
-            elif g_free < in_layer * stage:
-                raise PlanError(
-                    f"the cards are {in_layer * stage - g_free:,} B short of the prompt path's staging: "
-                    f"{in_layer * stage / GIB:.2f} GiB with no expert cached, and {g_free / GIB:.2f} GiB is free."
-                )
-            elif share * nl <= stage:
-                per_l = 0
-            else:
-                per_l = min(in_layer, (g_free - in_layer * stage) // (share * nl - stage))
-            if o.experts_per_layer is not None:
-                per_l = min(per_l, o.experts_per_layer)
-                if per_l * share * nl + (in_layer - per_l) * stage > g_free:
-                    raise PlanError("--experts leaves too little memory for prompt staging")
-            vram_layers.extend([per_l] * nl)
-            cached += per_l * nl
-            staging_per_card = max(staging_per_card, (in_layer - per_l) * stage)
-        arena = (m.experts - cached) * m.expert_bytes
     else:
-        share = -(-m.expert_bytes // m.cards)
-        stage = m.staging_per_uncached
-        in_layer = largest
-        if free < in_layer * stage:
-            raise PlanError(
-                f"the cards are {in_layer * stage - free:,} B short of the prompt path's staging: "
-                f"{in_layer * stage / GIB:.2f} GiB with no expert cached, and {free / GIB:.2f} GiB is free."
-            )
-        # n experts a layer take n x layers x share + (in_layer - n) x stage.
-        cached = min(m.experts, (free - in_layer * stage) * m.layers // (share * m.layers - stage))
-        if o.experts_per_layer is not None:
-            cached = min(cached, o.experts_per_layer * m.layers)
-        vram_layers = [cached // m.layers] * m.layers
-        staging_per_card = (m.experts - cached) * stage // m.layers
-        arena = (m.experts - cached) * m.expert_bytes
+        for devs, (lo, hi) in _groups(m):
+            # One more cached expert per bank replaces one staging slot on every rank.
+            width = largest if o.experts_per_layer is None else o.experts_per_layer
+            costs: list[tuple[int, int, int]] = []
+            for rank, d in enumerate(devs):
+                column = sum(m.slots_for(lo, hi, rank, len(devs)))
+                stage = m.card_staging_per_uncached[d] if m.card_staging_per_uncached else m.staging_per_uncached
+                costs.append((d, column, stage))
+                available = card_free[d]
+                if available >= largest * column:
+                    continue
+                if column <= stage or available < largest * stage:
+                    minimum = largest * min(column, stage)
+                    raise PlanError(
+                        f"the cards are {minimum - available:,} B short of the cache and prompt staging on card {d}"
+                    )
+                width = min(width, (available - largest * stage) // (column - stage))
+            # A narrower cap or another card can raise the cost where staging exceeds a column.
+            for d, column, stage in costs:
+                prompt_stage = (largest - width) * stage
+                if width * column + prompt_stage > card_free[d]:
+                    why = "--experts" if o.experts_per_layer is not None else "the shared cache width"
+                    raise PlanError(f"{why} leaves too little memory for prompt staging on card {d}")
+                staging_per_card = max(staging_per_card, prompt_stage)
+            vram_layers.extend([width] * (hi - lo))
+        cached = sum(vram_layers)
+        arena = sum((largest - n) * size for n, size in zip(vram_layers, m.expert_sizes, strict=True))
     ring_bytes = m.ssd_staging_ring
     if m.ssd_tier and uniform:
         # The two-tier path needs neither disk staging nor an arena cap. Only pay for the ring when it spills.

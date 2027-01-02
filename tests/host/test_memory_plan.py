@@ -116,7 +116,7 @@ def test_reserve_per_sequence(context: int, expected: int):
     [(1, 32_768, 18_939), (2, 32_768, 18_629), (4, 32_768, 18_008), (1, 262_144, 18_756), (4, 262_144, 17_276)],
 )
 def test_experts_with_every_weight_halved(slots: int, context: int, cached: int):
-    """MEMORY_BUDGET.md halves every weight outside the experts; with its figures the plan gives its counts."""
+    """MEMORY_BUDGET.md halves nonexpert weights. A uniform cache rounds its count down to whole columns."""
     halves = (
         TABLE.bytes_of(Category.DENSE) + TABLE.bytes_of(Category.PLE) + TABLE.bytes_of(Category.EMBEDDING)
     ) // 2 + TABLE.bytes_of(Category.HEAD) // 2
@@ -124,7 +124,7 @@ def test_experts_with_every_weight_halved(slots: int, context: int, cached: int)
         MODEL, weights_per_card=halves, working_per_card=1_600_663_296, working_of=None, staging_per_uncached=0
     )
     p = plan(model, plan_options(slots=slots, context=context))
-    assert p.experts_cached == cached
+    assert p.experts_cached == cached // model.layers * model.layers
 
 
 def test_the_split_rules_keep_some_weights_whole():
