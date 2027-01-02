@@ -81,6 +81,9 @@ Use these results to compare output rates on a fixed set of prompts.
 The next chart shows mean time from sending a request to the last output, even when the client
 cuts the answer short. On [one B60 with Nano](measurements/MEASUREMENTS.md#2027-01-01-b60-baselines-nano),
 DFlash 2 gives an earlier first token than drafting off, but the last token arrives later.
+In the build used for these charts, Nano verifies one row at a time on one card.
+The [verification comparison](measurements/MEASUREMENTS.md#2027-01-02-nano-verification)
+measures the effect of grouping those rows with the same drafter on both builds.
 
 [![Mean seconds to the last output by model, card count, drafting setting and task, with a 128-token limit.](images/benchmark-latency.svg)](measurements/MEASUREMENTS.md#2027-01-01-b60-baselines-tasks)
 

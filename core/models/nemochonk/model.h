@@ -37,7 +37,7 @@ std::unique_ptr<Model> open(const SafetensorsSource &source, const Options &opt)
 std::unique_ptr<Model> open_verifier(const SafetensorsSource &source, const Options &opt);
 // Offline readback of committed K/V replicas and striped index keys, without page slack.
 std::vector<uint8_t> target_cells(Model &model, uint32_t slot);
-// Read the last paired decode or MTP verifier head before a later pass reuses its logits.
+// Read the last decode or MTP verifier head before a later pass reuses its logits.
 struct DecodeReadback {
   std::vector<float> logits;
   bool replayed;

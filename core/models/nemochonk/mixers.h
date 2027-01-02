@@ -90,10 +90,11 @@ class Mixers {
   // optional host_scores [n,pos+n] receives raw scores, zero after pos+r.
   void capture_cells(uint32_t *host_cells, float *host_scores = nullptr);
 
-  // Append n consecutive tokens at pos to the M or * at schedule_index. Decode takes one row.
+  // Append n consecutive tokens at pos to the M or * at schedule_index. Decode takes one row
+  // or a batch of distinct slots or verification runs, as in run_pair.
   // Both device BF16 buffers have 3072 columns and capacity rounded up to eight rows.
   void run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool prompt, const uint16_t *normalized,
-           uint16_t *output, const GdpCapture *capture = nullptr, uint32_t slot = 0);
+           uint16_t *output, const GdpCapture *capture = nullptr, uint32_t slot = 0, const StepPlan *batch = nullptr);
   // Split decode takes distinct slots or, for a window, one consecutive run per slot. Capture stride is the
   // longest prefix. All mixers on chain share that plan and borrow buffers until wait().
   void run_pair(uint32_t schedule_index, uint32_t pos, uint32_t n, bool prompt, const uint16_t *normalized0,

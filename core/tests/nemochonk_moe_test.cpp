@@ -24,6 +24,7 @@ const uint8_t *decode_cache[2]{};
 bool stuck, probe_timeout, fail_free, lose_stage;
 void *stage;
 bool reject_recording, fail_upload;
+bool decode_product;
 int fail_copy_rank = -1;
 const ResidentExpert *check_before_wait;
 unsigned gates;
@@ -245,7 +246,7 @@ void decode_norms(ze::Runtime &rt, Router router, Residency &w) {
 }
 
 void single_shortcut(ze::Runtime &rt, Router router, Residency &w) {
-  Moe moe(rt, router, w, 1, 1);
+  Moe moe(rt, router, w, 8, 1);
   const auto *pre = moe.shortcut_norm_buf(0), *post = moe.norm_buf(0);
   EXPECT(pre != post, "post-mixer norm aliases its shortcut");
   const int32_t ids[Router::used]{};
@@ -272,6 +273,10 @@ void single_shortcut(ze::Runtime &rt, Router router, Residency &w) {
       EXPECT(norm_writes[0] == expected, "incorrect normalization writes");
       EXPECT(in.size() >= 3 && in[1] == pre && in[2] == post, "projection used the wrong residual");
     }
+    decode_product = false;
+    const auto batch = moe.run(0, 8, nullptr, nullptr, nullptr, nullptr, nullptr, false);
+    EXPECT(batch.disk + batch.gpu == 8 * Router::used && !batch.staged_disk, "staged a decode miss");
+    EXPECT(decode_product == resident, "wrong product for batched GPU hits");
   }
 }
 
@@ -562,6 +567,7 @@ void List::launch(ze_kernel_handle_t, std::initializer_list<Arg> args, uint32_t,
   if (kernel == "mv_xmx_bf16_ks" || kernel == "mv_xmx_bf16")
     projection_inputs[card_].push_back(*static_cast<const uint16_t *const *>(args.begin()[4].value));
   if (kernel == "route_sigmoid") ++gates;
+  if (kernel == "moe_down_g") decode_product = true;
   if (kernel == "moe_w1_act_a8") decode_cache[card_] = *static_cast<const uint8_t *const *>(args.begin()[0].value);
   if (kernel == "moe_decode_join") ++joins;
   if (kernel != "moe_decode_groups") return;

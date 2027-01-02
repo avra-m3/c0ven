@@ -112,7 +112,7 @@ void layout_mqa(shared::ScratchLayout &L, MqaScratch &m, uint32_t context) {
         s.take(m.scores, std::min<uint64_t>(uint64_t(tile) * context, score_floats));
       },
       [&](auto &s) {
-        s.take(m.part, size_t(cards == 2 ? kRows : 1) * MQA::parts / cards);
+        s.take(m.part, size_t(kRows) * MQA::parts / cards);
         s.take(m.query, size_t(tile) * q);
         s.take(m.key, size_t(tile) * MQA::D);
         s.take(m.value, size_t(tile) * MQA::D);
@@ -794,8 +794,8 @@ void Mixers::capture_cells(uint32_t *host_cells, float *host_scores) {
 }
 
 void Mixers::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool prompt, const uint16_t *normalized,
-                 uint16_t *output, const GdpCapture *capture, uint32_t slot) {
-  impl_->run<1>(schedule_index, pos, n, prompt, &normalized, &output, capture, slot, nullptr, nullptr, nullptr);
+                 uint16_t *output, const GdpCapture *capture, uint32_t slot, const StepPlan *batch) {
+  impl_->run<1>(schedule_index, pos, n, prompt, &normalized, &output, capture, slot, nullptr, nullptr, batch);
 }
 
 void Mixers::store_history(uint32_t slot, uint32_t pos, uint32_t n, const uint16_t *first, const uint16_t *second) {
@@ -847,12 +847,12 @@ void Mixers::store_history(uint32_t slot, uint32_t pos, uint32_t n, const uint16
 
 void Mixers::store_history_batch(const StepPlan &batch, const uint16_t *first, const uint16_t *second) {
   auto &m = *impl_;
-  if ((!m.pair || m.staged) && batch.nrows && batch.nrows <= kRows) {
+  if (m.staged && batch.nrows && batch.nrows <= kRows) {
     for (uint32_t r = 0; r < batch.nrows; ++r)
       store_history(batch.rows[r].slot, batch.rows[r].pos, 1, first + r * MQA::E, m.pair ? second + r * MQA::E : nullptr);
     return;
   }
-  if (!m.pair || !m.cards.front()->layers[draft_layer].index || !batch.nrows || batch.nrows > kRows)
+  if (!m.cards.front()->layers[draft_layer].is_mqa() || !batch.nrows || batch.nrows > kRows)
     throw std::invalid_argument("invalid Nano draft batch span");
   for (uint32_t i = 0; i < batch.nrows; ++i) {
     const auto &row = batch.rows[i];
@@ -863,18 +863,20 @@ void Mixers::store_history_batch(const StepPlan &batch, const uint16_t *first, c
   *decode = batch;
   auto *plan = static_cast<Plans *>(m.plans.ptr);
   plan->counts[0] = batch.nrows;
-  m.pair->begin();
-  for (uint32_t c = 0; c < 2; ++c) {
+  if (m.pair) m.pair->begin();
+  for (uint32_t c = 0; c < m.cards.size(); ++c) {
     auto &card = *m.cards[c];
     const auto &layer = card.layers[draft_layer];
     auto *s = &card.mqa_scratch;
-    auto &list = m.pair->list(c);
+    auto &list = m.pair ? m.pair->list(c) : card.list;
     const auto *input = c ? second : first;
-    card.mqa.store_index(list, draft_layer, batch.nrows, plan->counts, 0, 0, input, layer.kv, layer.index,
-                         s->index(), decode);
+    if (m.uses_index())
+      card.mqa.store_index(list, draft_layer, batch.nrows, plan->counts, 0, 0, input, layer.kv, layer.index,
+                           s->index(), decode);
     card.mqa.store(list, draft_layer, batch.nrows, plan->counts, nullptr, decode, input, layer.kv, s->scratch());
   }
-  m.pair->run();
+  if (m.pair) m.pair->run();
+  else m.cards.front()->list.synchronize();
 }
 
 void Mixers::run_pair(uint32_t schedule_index, uint32_t pos, uint32_t n, bool prompt, const uint16_t *normalized0,
@@ -917,7 +919,6 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
   const auto &first = cards.front()->layers[schedule_index];
   if (first.gdp == gdp_layers && !first.is_mqa()) throw std::invalid_argument("expected a Nano mixer schedule index");
   // A writer packed beside a prompt needs decode's attention sum order (ADR-0016).
-  // The caller still stages its expert misses as prompt rows.
   if (first.is_mqa() && n == 1) prompt = false;
   if (first.is_mqa() && staged) {
     if (batch || chain) throw std::logic_error("staged Nano KV must run a contiguous slot");

@@ -39,9 +39,11 @@ The tests run one request at a time on a
 The model is already loaded. It reads each request from scratch and stops on its own.
 
 The charts use [DFlash 2](docs/MODEL_FILES.md#getting-the-files), a helper included in the download
-that suggests text for the model to check. With one or two cards, Nano writes both the
+that suggests text for the model to check. On the build used for these charts, Nano writes both the
 [plan](docs/measurements/MEASUREMENTS.md#2027-01-02-b60-kyoto-nano) and the
-[summary](docs/measurements/MEASUREMENTS.md#2027-01-02-b60-book-nano) faster with drafting off.
+[summary](docs/measurements/MEASUREMENTS.md#2027-01-02-b60-book-nano) faster with drafting off on one or two cards.
+The [one-card verification comparison](docs/measurements/MEASUREMENTS.md#2027-01-02-nano-verification)
+uses shorter replies and keeps drafting on.
 All two-card Nano tests [pass data through the PC’s RAM](docs/BENCHMARKS.md#compare-drafting-settings).
 
 [See the prompts and compare all drafting settings](docs/BENCHMARKS.md#one-or-two-b60s), or

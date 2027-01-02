@@ -3,6 +3,7 @@
 **Status:** draft, 2026-12-28. Extends [ADR-0102](0102-qwen4-dflash-prompt-window.md)
 and [ADR-0107](0107-shared-model-abstractions.md).
 Superseded in part by [ADR-0131](0131-dflash-window.md).
+Item 3 superseded in part by [ADR-0145](0145-nano-verification.md) for one card.
 **Revisit when:** the verifier accepts the full trained block or a Nano drafter needs another readout.
 
 ## Context

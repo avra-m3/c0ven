@@ -134,7 +134,7 @@ struct Checkpoints {
   }
 };
 
-size_t draft_cell_bytes(Model &m) {
+size_t cell_bytes(Model &m) {
   const auto width = shared::configured_group_widths(m.info().cards).back();
   const bool indexed = width == 2 || m.pages_per_slot() * KV_PAGE_CELLS > 2048;
   return sizeof(uint16_t) * (width * 2 * 256 + (indexed ? 128 : 0));
@@ -156,7 +156,7 @@ void prompt_windows(Model &m, Trace &trace) {
     if (last) trace.record({batch.back()});
     m.commit(0, pos, n);
     pos += n;
-    if (m.drafter()) require(nemochonk::draft_cells(m, 0).size() == (pos - 1) * draft_cell_bytes(m), "missing prompt pairs");
+    if (m.drafter()) require(nemochonk::draft_cells(m, 0).size() == (pos - 1) * cell_bytes(m), "missing prompt pairs");
   }
   Checkpoints cp{m};
   const auto expected = cp.save(0, pos);
@@ -282,17 +282,18 @@ WriterCheck packed_writer(Model &m, Trace &trace) {
   const auto before = cp.save(1, prefix);
   const auto row = row_at(1, prefix, tokens.back(), tokens);
   auto decode = trace.record(m.step(&row, 1));
+  State decode_state, decode_cells;
   if (m.info().cards == 1) {
-    const auto after = cp.save(1, prefix + 1);
-    const auto cells = nemochonk::target_cells(m, 1);
-    require(m.pages_per_slot() * KV_PAGE_CELLS == 2048 && cells.size() == (prefix + 1) * 8 * 2 * 256 * 2,
+    decode_state = cp.save(1, prefix + 1);
+    decode_cells = nemochonk::target_cells(m, 1);
+    require(m.pages_per_slot() * KV_PAGE_CELLS == 2048 && decode_cells.size() == (prefix + 1) * 8 * 2 * 256 * 2,
             "inactive index included in dense KV");
     cp.restore(1, prefix, before);
     const auto replay = trace.record(m.step(&row, 1));
     trace.comparisons.emplace_back(decode, replay);
     decode = replay;
-    require(nemochonk::target_cells(m, 1) == cells, "dense replay KV changed");
-    require(cp.save(1, prefix + 1) == after, "dense replay GDP changed");
+    require(nemochonk::target_cells(m, 1) == decode_cells, "dense replay KV changed");
+    require(cp.save(1, prefix + 1) == decode_state, "dense replay GDP changed");
   }
   auto greedy = [&](size_t first) {
     Continuation ids{trace.rows[first].at(0).token};
@@ -305,14 +306,16 @@ WriterCheck packed_writer(Model &m, Trace &trace) {
     return ids;
   };
   const auto decoded = greedy(decode);
-  // A one-row prompt uses decode attention but prompt expert products (ADR-0053).
-  // Its greedy continuation must match decode; packing must preserve every bit.
+  // Packing must preserve every bit. A local writer also uses the same expert
+  // products as standalone decode, down to the last logit.
   const Model::PromptRun packed[]{{0, 0, tokens.data() + 1, prefix, -1, -1, -1},
-                                  {1, prefix, &row.token, 1, row.p1, row.p2, row.p3}};
+                                  {1, prefix, &row.token, 1, row.p1, row.p2, row.p3, 1, true}};
   cp.restore(1, prefix, before);
   const auto solo = trace.record(m.prompt_runs(&packed[1], 1));
   const auto after = cp.save(1, prefix + 1);
   const auto cells = nemochonk::target_cells(m, 1);
+  if (m.info().cards == 1)
+    require(cells == decode_cells && after == decode_state, "writer state differs from decode");
   // Restore hides the solo writer's cell without clearing it. Replace it while it is still visible.
   const auto base = m.pages_per_slot();
   m.copy_cells(base, base + prefix / KV_PAGE_CELLS, 1);
@@ -322,6 +325,8 @@ WriterCheck packed_writer(Model &m, Trace &trace) {
   const auto writer = trace.record(m.prompt_runs(packed, 2), 2) + 1;
   const bool same_cells = nemochonk::target_cells(m, 1) == cells;
   const bool same_gdp = cp.save(1, prefix + 1) == after;
+  if (m.info().cards == 1)
+    for (size_t i = 0; i < decoded.size(); ++i) trace.comparisons.emplace_back(decode + i, writer + i);
   return {solo, writer, decode, greedy(writer), decoded, same_cells, same_gdp};
 }
 
@@ -675,6 +680,12 @@ void dflash_window(Model &m, uint64_t incarnation, uint32_t window, uint32_t acc
   for (uint32_t i = 1; i < STEP_MAX_RUN; ++i) rows[i] = {0, n + i, proposals[0].tokens[i - 1]};
   const uint32_t keep = accepted + 1;  // the anchor and the accepted proposals
   const auto next = m.step(rows, STEP_MAX_RUN, true).at(accepted).at(0).token;
+  std::vector<float> logits;
+  const size_t width = m.info().vocab;
+  if (shared::configured_group_widths(m.info().cards).size() == 1 && !m.info().kv_huge_bytes) {
+    logits = nemochonk::decode_readback(m).logits;
+    require(logits.size() == STEP_MAX_RUN * width, "missing DFlash verification rows");
+  }
   m.commit(0, n, keep);
   confirmed = {seq, 0, keep, next};
   request = {seq, n + keep, next, 2};
@@ -685,9 +696,19 @@ void dflash_window(Model &m, uint64_t incarnation, uint32_t window, uint32_t acc
   const auto state = cp.save(0, n + keep);
   const auto cells = nemochonk::target_cells(m, 0);
   require(start() == anchor, "changed prompt anchor");
-  for (uint32_t i = 0; i < accepted; ++i) m.step(rows + i, 1, false);
-  require(m.step(rows + accepted, 1, false).at(0).at(0).token == next, "changed target after verification");
-  require(cp.save(0, n + keep) == state && nemochonk::target_cells(m, 0) == cells, "rejected rows changed target state");
+  for (uint32_t i = 0; i < (logits.empty() ? keep : STEP_MAX_RUN); ++i) {
+    const auto token = m.step(rows + i, 1, false).at(0).at(0).token;
+    if (!logits.empty()) {
+      const auto solo = nemochonk::decode_readback(m);
+      require(solo.logits.size() == width &&
+                  !std::memcmp(solo.logits.data(), logits.data() + i * width, width * sizeof(float)),
+              "DFlash verification logits at row " + std::to_string(i));
+    }
+    if (i == accepted) {
+      require(token == next, "changed target after verification");
+      require(cp.save(0, n + keep) == state && nemochonk::target_cells(m, 0) == cells, "rejected rows changed target state");
+    }
+  }
 }
 
 ReplayRun serving_drafts(Model &m, Trace *trace) {
@@ -715,7 +736,7 @@ ReplayRun serving_drafts(Model &m, Trace *trace) {
     ConfirmedRun run{seq[s], 0, 4, anchor[s]};
     DraftRequest request{seq[s], 4, anchor[s], 3};
     auto stalled = draft->advance({RowSource::prompt, 0, rows}, {&run, 1}, {&request, 1}, sampler);
-    require(stalled.at(0).tokens.empty() && nemochonk::draft_cells(m, s).size() == 4 * draft_cell_bytes(m),
+    require(stalled.at(0).tokens.empty() && nemochonk::draft_cells(m, s).size() == 4 * cell_bytes(m),
             "unmapped draft or missing confirmed pair");
     m.set_pages(s, 1, pages.data() + 1, 5);
   }
@@ -865,7 +886,7 @@ void windows(Model &m, Trace &trace, const char *path, uint32_t slots) {
       if (i == accept) {
         r.accepted = cp.save(r.slot, row.pos + 1);
         r.cells = target_cells(m, r.slot);
-        require(r.cells.size() == size_t(row.pos + 1) * 8 * (4 * 256 + 128) * 2, "valid cell bytes");
+        require(r.cells.size() == size_t(row.pos + 1) * 8 * cell_bytes(m), "valid cell bytes");
       }
       row = row_after(row, trace.rows[id].front().token);
     }
@@ -993,7 +1014,7 @@ struct Replay {
   void check(Model &m, Trace &trace) const {
     State fresh;
     const auto n = uint32_t(tokens.size() - 1);
-    require(residual.size() == n * width && cells.size() == n * (4 * 256 + 128) * 2, "draft replay size");
+    require(residual.size() == n * width && cells.size() == n * cell_bytes(m), "draft replay size");
     const auto start = trace.record(nemochonk::replay_draft(m, residual.data(), tokens.data(), n, fresh), 3);
     require(cells.size() == fresh.size(), "draft replay byte count");
     const auto diff = std::mismatch(cells.begin(), cells.end(), fresh.begin());
@@ -1002,7 +1023,7 @@ struct Replay {
                                " rows, byte " + std::to_string(diff.first - cells.begin()) +
                                ": live " + std::to_string(*diff.first) + ", replay " + std::to_string(*diff.second));
     for (size_t j = 0; j < 3; ++j) trace.comparisons.emplace_back(predictions[j], start + j);
-    std::printf("full replay rows=%u live_bytes=%zu both K/V replicas and striped index exact\n", n, cells.size());
+    std::printf("full replay rows=%u live_bytes=%zu K/V and index exact\n", n, cells.size());
   }
 };
 
@@ -1026,7 +1047,7 @@ void histories(Model &m, Trace &trace, const char *path) {
   Model::PromptRun first{0, 0, tokens.data(), 2020, -1, -1, -1};
   trace.record(m.prompt_runs(&first, 1));
   runs[0].append(trace, first.n, tokens.data(), first.n);
-  require(draft_cells(m, 0).size() == 2019 * draft_cell_bytes(m), "missing early prompt pairs");
+  require(draft_cells(m, 0).size() == 2019 * cell_bytes(m), "missing early prompt pairs");
   Model::PromptRun pieces[]{{1, 0, tokens.data(), 27, -1, -1, -1},
                             {0, 2020, tokens.data() + 2020, 27, -1, -1, -1}};
   trace.record(m.prompt_runs(pieces, 2), 2);
@@ -1163,7 +1184,7 @@ void histories(Model &m, Trace &trace, const char *path) {
   const uint32_t index = 3;
   trace.record(nemochonk::native_draft(m).mtp_catchup(&final, 1, {0}, &index));
   invalid([&] { nemochonk::native_draft(m).mtp_draft(0, 2056, 1, 0); });
-  require(draft_cells(m, 0).size() == 2056 * draft_cell_bytes(m), "context end");
+  require(draft_cells(m, 0).size() == 2056 * cell_bytes(m), "context end");
   std::puts("checkpoint, aligned/partial copy, reset, reuse, isolation, unmapped and context limits OK");
   m.reset_slot(0);
   m.set_pages(0, 0, a.data(), pages);

@@ -278,7 +278,7 @@ struct Moe::Impl {
 
   Impl(ze::Runtime &rt, Router r, Residency &w, uint32_t rows, unsigned threads, bool rare)
       : weights(w), first(rt, r, rows, r.hc.card, !w.trunk1.empty()), pool(threads - 1),
-        host_rows(rare && w.trunk1.empty() ? std::min(rows, short_chunk) : 1),
+        host_rows(w.trunk1.empty() ? std::min(cap, rare ? short_chunk : kRows) : 1),
         rare_on_cpu(rare && w.trunk1.empty()) {
     first.scratch.ntok = ffn_counts;
     if (!w.trunk1.empty()) {
@@ -540,9 +540,15 @@ struct Moe::Impl {
     else immediate->synchronize();
   }
 
+  // Paired decode has its own packets. A local verification tile needs the same
+  // CPU misses and A8 resident products as its rows would get one at a time.
+  bool prompt_tiles(uint32_t n, bool prompt) const {
+    return prompt || n > (pair ? 1u : kRows);
+  }
+
   Shortcut route(uint32_t layer, uint32_t n, std::span<const IO> io, const Routes *forced, bool prompt_rows,
                  bool norm_ready = false) {
-    const bool prompt = prompt_rows || n > 1;
+    const bool prompt = prompt_tiles(n, prompt_rows);
     if (io.size() != (pair ? 2u : 1u)) throw std::invalid_argument("Nano MoE card count mismatch");
     prefetched.active = false;
     if (prefetched.copy_done.valid()) prefetched.copy_done.get();
@@ -614,7 +620,7 @@ struct Moe::Impl {
   MoeTimes complete(Shortcut &&work, std::span<const IO> io, bool norm_ready = false) {
     const auto start = Clock::now();
     const uint32_t layer = work.layer, n = work.rows;
-    const bool prompt = work.prompt || n > 1, draft = layer == draft_layer;
+    const bool prompt = prompt_tiles(n, work.prompt), draft = layer == draft_layer;
     auto &t = work.times;
     const auto prefix = layer_prefix(layer);
     std::optional<Staging> transfers;

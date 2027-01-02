@@ -378,7 +378,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
   }
 
   void forward(uint32_t slot, uint32_t pos, const int32_t *tokens, uint32_t n, StepInput input, Batch &result,
-               const StepPlan *batch = nullptr, bool compact = false) {
+               const StepPlan *batch = nullptr, const PromptRun *run = nullptr) {
     snapshot(slot, batch);
     foreach_stage([&](Nano &stage) {
       if (batch) {
@@ -391,11 +391,11 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     for (auto &stage : earlier) {
       stage->stats = {};
       stage->missed.reset();
-      stage->compute(slot, pos, tokens, n, input, result, batch, compact, *this);
+      stage->compute(slot, pos, tokens, n, input, result, batch, run, *this);
       stats.misses += stage->stats.misses;
       missed |= stage->missed;
     }
-    compute(slot, pos, tokens, n, input, result, batch, compact, *this);
+    compute(slot, pos, tokens, n, input, result, batch, run, *this);
     check(slot, input == StepInput::decode ? "decode" : "prompt", pos, n, batch);
   }
 
@@ -432,8 +432,10 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
   }
 
   void compute(uint32_t slot, uint32_t pos, const int32_t *tokens, uint32_t n, StepInput input, Batch &result,
-               const StepPlan *batch, bool compact, Nano &owner) {
+               const StepPlan *batch, const PromptRun *run, Nano &owner) {
     const bool prompt = input != StepInput::decode;
+    // A local writer keeps decode arithmetic even when the prompt pass captures its readouts.
+    const bool local_prompt = prompt && !(run && run->writer && owner.earlier.empty());
     decode_rows = 0;
     replayed = false;
     using Clock = std::chrono::steady_clock;
@@ -629,7 +631,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
           if (!pair && routed_next)
             in_moe([&] {
               const auto *forced = parity ? parity->force(n) : nullptr;
-              shortcut.emplace(moe_->route(i, n, a.residual, forced, prompt, moe_norm_ready));
+              shortcut.emplace(moe_->route(i, n, a.residual, forced, local_prompt, moe_norm_ready));
             });
           if (!chain) moe_norm_ready = false;
           const auto before_mix = bench ? Clock::now() : Clock::time_point{};
@@ -638,7 +640,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
             mixers_->run_pair(i, cached.run_pos, n, prompt, a.norm, b.norm, a.block, b.block, slot, chain, &round, batch);
           }
           else
-            mixers_->run(i, pos, n, prompt, a.norm, a.block, nullptr, slot);
+            mixers_->run(i, pos, n, local_prompt, a.norm, a.block, nullptr, slot, batch);
           if (parity && tag == '*') parity->cells(pos, n, chain, batch);
           if (bench) (tag == '*' ? mqa_ms : gdp_ms) += Ms(Clock::now() - before_mix).count();
         } else if (bench && !chain) {
@@ -725,12 +727,12 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       head(0, n, true, &timing, result, capture, use_cache);
     else if (prompt)
       prompt_head(input, n, result, [&](uint32_t r) { head(r, 1, true, nullptr, result, capture); },
-                  [&] { flush(); }, compact);
+                  [&] { flush(); }, run != nullptr);
     else {
       // A serial verifier still owns a row of the full head buffer per writer.
       const uint32_t first = history.empty() ? 0 : uint32_t(result.size());
-      head(0, 1, true, nullptr, result, capture, false, false, first);
-      decode_rows = first + 1;
+      head(0, n, true, nullptr, result, capture, false, false, first);
+      decode_rows = first + n;
     }
     for (uint32_t j = 0; j < routed; ++j) account(writers[j], moe_->result(j));
     if (recording) *cached.entry = std::move(recording);
@@ -947,11 +949,11 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     if (chained_draft) {
       mixers_->run_pair(draft_layer, cached.run_pos, n, false, a.norm, b.norm, a.block, b.block, slot, active_pair, &round, batch);
     } else {
+      const auto *plan = kv_host_.staged() ? nullptr : batch;
       if (pair)
-        mixers_->run_pair(draft_layer, pos, n, prompt, a.norm, b.norm, a.block, b.block, slot,
-                          nullptr, nullptr, kv_host_.staged() ? nullptr : batch);
+        mixers_->run_pair(draft_layer, pos, n, prompt, a.norm, b.norm, a.block, b.block, slot, nullptr, nullptr, plan);
       else
-        mixers_->run(draft_layer, pos, n, prompt, a.norm, a.block, nullptr, slot);
+        mixers_->run(draft_layer, pos, n, prompt, a.norm, a.block, nullptr, slot, plan);
     }
     if (replay) {
       trace.write(reinterpret_cast<const char *>(cells.data()), cells.size() * 4);
@@ -1067,7 +1069,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
 
   void publish_runs(const CommitRun *runs, uint32_t n) {
     if (history.empty()) return;
-    if (!pair || kv_host_.staged() || n == 1) {
+    if (kv_host_.staged() || n == 1) {
       for (uint32_t i = 0; i < n; ++i) publish(runs[i]);
       return;
     }
@@ -1129,7 +1131,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       plan.rows[i] = {r.slot, r.pos, uint32_t(r.token), STEP_ROW_LOGITS};
       tokens[i] = r.token;
     }
-    if (!pair || kv_host_.staged()) {
+    if (kv_host_.staged()) {
       bank ^= 1;
       Batch out;
       for (uint32_t i = 0; i < n; ++i) {
@@ -1353,7 +1355,15 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       drafter_ = std::make_unique<shared::MtpDrafter>(static_cast<shared::MtpPasses &>(*this), o.slots, o.max_ctx, V,
                                                       policy);
     }
+    if (auto *dir = std::getenv("NANO_TRACE_DIR"); dir && end_ == pattern.size()) {
+      if (auto *mode = std::getenv("NANO_PARITY")) parity.emplace(dir, mode);
+      for (auto *f : {&trace, &full, &predictions}) f->exceptions(std::ios::badbit | std::ios::failbit);
+      trace.open(std::filesystem::path(dir) / "residuals.bin", std::ios::binary);
+      full.open(std::filesystem::path(dir) / "logits.bin", std::ios::binary);
+      predictions.open(std::filesystem::path(dir) / "greedy.bin", std::ios::binary);
+    }
     allocate_device(true, tx);
+    if (pair && parity) peer_trace.emplace(rt, 1, ze::List::immediate);
     rt.end_binding();
     load.vocab = V;
     load.arena_anon = true;
@@ -1394,14 +1404,6 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     time_kernels = o.trace;
     if (time_kernels || trace_pos != UINT32_MAX)
       trace_ticks = static_cast<uint64_t *>(rt.alloc_host(2 * max_launches * sizeof(uint64_t)));
-    if (auto *dir = std::getenv("NANO_TRACE_DIR"); dir && end_ == pattern.size()) {
-      if (auto *mode = std::getenv("NANO_PARITY")) parity.emplace(dir, mode);
-      if (pair && parity) peer_trace.emplace(rt, 1, ze::List::immediate);
-      for (auto *f : {&trace, &full, &predictions}) f->exceptions(std::ios::badbit | std::ios::failbit);
-      trace.open(std::filesystem::path(dir) / "residuals.bin", std::ios::binary);
-      full.open(std::filesystem::path(dir) / "logits.bin", std::ios::binary);
-      predictions.open(std::filesystem::path(dir) / "greedy.bin", std::ios::binary);
-    }
     if (auto *path = std::getenv("NANO_TIMES")) {
       times.exceptions(std::ios::badbit | std::ios::failbit);
       times.open(path);
@@ -1588,9 +1590,8 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       d.ffn_counts = u32(tiles);
       d.one = u32(1);
       q.copy(d.one, &single, 4);
-      const auto writers = !weights.draft_experts.empty() || (pair && dflash_) ? kRows :
-                           pair ? std::min<uint32_t>(uint32_t(slots.size()), kRows) : 1u;
-      d.logits = fp(writers * V / load.cards);
+      const auto writers = !weights.draft_experts.empty() || dflash_ ? kRows :
+                           std::min<uint32_t>(uint32_t(slots.size()), kRows);
       if (first) {
         d.indices = static_cast<uint32_t *>(rt.alloc_host(writers * k * 4));
         d.values = static_cast<float *>(rt.alloc_host(writers * k * 4));
@@ -1609,6 +1610,12 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
           d.device_ptrs.push_back(d.remote);
         }
       }
+      // A local head can reuse the FFN tile after its last read. Serial NextN
+      // keeps earlier logit rows across forwards and needs separate storage.
+      const size_t logits = size_t(writers) * V / load.cards;
+      d.logits = !pair && weights.draft_experts.empty() && writers > 1 && 2 * logits <= FFN::tile * FFN::shared
+                     ? reinterpret_cast<float *>(d.scratch.hidden)
+                     : fp(logits);
       load.device_bytes[h.card] = rt.device_bytes(h.card);
     });
     flush();
@@ -1717,6 +1724,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     for (uint32_t i = 0; i < n; ++i) {
       const auto &r = runs[i];
       if (r.n > left) throw std::invalid_argument("Nano prompt exceeds chunk");
+      if (r.writer && r.n != 1) throw std::invalid_argument("invalid Nano writer length");
       for (uint32_t j = 0; j < i; ++j)
         if (runs[j].slot == r.slot) throw std::invalid_argument("duplicate Nano prompt slot");
       validate(r.slot, r.pos0, r.tokens, r.n);
@@ -1728,9 +1736,8 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     Batch result;
     for (uint32_t i = 0; i < n; ++i) {
       const auto &r = runs[i];
-      // Writers packed beside prompts also stage their misses on the GPU, even for one row.
       const auto start = uint32_t(captured.size());
-      forward(r.slot, r.pos0, r.tokens, r.n, StepInput::prompt_last, result, nullptr, /*compact=*/true);
+      forward(r.slot, r.pos0, r.tokens, r.n, StepInput::prompt_last, result, nullptr, &r);
       publish({r.n, r.pos0, r.slot, start});
       slots[r.slot].position += r.n;
     }
@@ -1766,7 +1773,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     using Clock = std::chrono::steady_clock;
     const bool time_rows = bench && !prompt && pair;
     const auto start = time_rows ? Clock::now() : Clock::time_point{};
-    if (earlier.empty() && !kv_host_.staged() && pair && !prompt && (window || n == plan.nruns)) {
+    if (earlier.empty() && !kv_host_.staged() && !prompt && (window || n == plan.nruns)) {
       StepPlan batch{};
       batch.nrows = n;
       batch.window = window;

@@ -23,6 +23,40 @@ static T *host(ze::Runtime &rt, size_t count) {
   return p;
 }
 
+static void check_index_selection(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
+  constexpr uint32_t budget = 2048, stride = budget + 7;
+  constexpr uint32_t lengths[]{2048, 2049, 2050, 1, 2, 2055};
+  constexpr uint32_t rows = std::size(lengths);
+  auto *step = host<StepPlan>(rt, 1);
+  auto *scores = host<float>(rt, rows * stride);
+  auto *best = host<float>(rt, rows * budget);
+  auto *cells = host<uint32_t>(rt, rows * budget);
+  auto *counts = host<uint32_t>(rt, rows);
+  step->nrows = rows;
+  step->window = 1;
+  for (uint32_t r = 0; r < rows; ++r) {
+    step->rows[r].pos = lengths[r] - 1;
+    step->rows[r].slot = r < 3 ? 2 : r < 5 ? 1 : 0;
+    // Later cells would win if visible. The last row ties at the cutoff.
+    if (r + 1 < rows) std::iota(scores + r * stride, scores + (r + 1) * stride, 0.f);
+  }
+  list.launch(lib.get(0, "index_bf16", "index_select"),
+              {scores, stride, stride - 1, budget, cells, counts, best, step}, rows, 1, 1, 1024);
+  list.synchronize();
+  for (uint32_t r = 0; r < rows; ++r) {
+    const auto count = std::min(budget, lengths[r]);
+    const auto first = r + 1 == rows ? 0 : lengths[r] - count;
+    EXPECT(counts[r] == count, "index count at row %u", r);
+    for (uint32_t i = 0; i < count; ++i)
+      EXPECT(cells[r * budget + i] == first + i, "index selection at row %u cell %u", r, i);
+  }
+  rt.free(step);
+  rt.free(scores);
+  rt.free(best);
+  rt.free(cells);
+  rt.free(counts);
+}
+
 static void check_attention(ze::Runtime &rt, ze::Library &lib, ze::List &list, uint32_t heads) {
   constexpr uint32_t width = 256, budget = 2048, pages = budget / KV_PAGE_CELLS;
   constexpr uint32_t lengths[] = {1, 63, 64, 65, 67, 129, 2048};
@@ -547,6 +581,7 @@ int main() {
   ze::Library lib(rt);
   ze::List list(rt, 0, ze::List::immediate);
   check_routes(rt, lib, list);
+  check_index_selection(rt, lib, list);
   for (uint32_t heads : {8u, 16u}) check_attention(rt, lib, list, heads);
   check_pack(rt, lib, list);
   check_connection(rt, lib, list);

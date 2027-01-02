@@ -677,11 +677,14 @@ the next step starts ([ADR-0027](adr/0027-the-c-abi-as-the-core-was-optimised.md
 
 When the decoding slots all write, a step is a draft round
 ([ADR-0029](adr/0029-the-engine-process-drafts-and-swaps.md)). For each slot, the token sampled last and its drafts run
-as one window, and the windows of all slots run in one step. The slots share the step's 16 rows, and one slot's window holds at most 8
-([ADR-0078](adr/0078-a-decode-step-holds-16-rows.md)). The draft layer's default limit is 7 proposals with
-DFlash 2 and 3 with MTP. Several slots make the same number each: the one that gives the
-most tokens a millisecond in a step of 8 rows, or in one of 16 when that gives more in total and the slowest slot no fewer, from
-each slot's acceptance and share of drafts made at each place of its drafts and the measured times of rounds of several slots
+as one window, and the windows of all slots run in one step. The slots share up to
+[16 rows on Qwen](adr/0078-a-decode-step-holds-16-rows.md) or
+[8 on Nano](adr/0145-nano-verification.md). One slot's window holds at most 8.
+The draft layer's default limit is 7 proposals with
+DFlash 2 and 3 with MTP. Several slots get the same proposal limit. The scheduler chooses the
+limit that gives the most tokens per millisecond in 8 rows. It uses 16 rows where supported
+if that raises total throughput without slowing the slowest slot. It estimates the rates from
+the proposals and acceptances at each depth for each slot and the measured times of shared rounds
 ([ADR-0079](adr/0079-several-slots-take-more-rows-only-when-the-slowest-writes-no-slower.md), `core/api/lookup.h`). Each
 slot's window is accepted and committed on
 its own. A step of several slots runs no drafts when it gives one of them its second token, which already waits for

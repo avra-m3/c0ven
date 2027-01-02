@@ -19,6 +19,9 @@ uintptr_t forbidden, forbidden_end;
 std::string kernel;
 std::vector<std::string> attention;
 const StepPlan *decode;
+engine::ze::ArchFamily family = engine::ze::ArchFamily::unknown;
+std::string scorer;
+const StepPlan *selection;
 struct Region {
   int card;
   size_t bytes;
@@ -51,7 +54,9 @@ namespace engine::ze {
 
 bool queue_stuck() { return stuck; }
 void mark_stuck() { stuck = true; }
-Runtime::Runtime(uint32_t n, std::function<uint32_t(uint32_t)>, const std::vector<std::string> &) : cards_(n) {}
+Runtime::Runtime(uint32_t n, std::function<uint32_t(uint32_t)>, const std::vector<std::string> &) : cards_(n) {
+  for (auto &card : cards_) card.arch.family = family;
+}
 Runtime::~Runtime() { EXPECT(regions.empty(), "leaked mixer storage"); }
 void *Runtime::alloc_usm(uint32_t c, size_t bytes, size_t align) { return alloc_device(c, bytes, align); }
 void *Runtime::alloc_device(uint32_t c, size_t bytes, size_t) { return allocate(int(c), bytes); }
@@ -118,6 +123,11 @@ void List::copy(void *dst, const void *src, size_t bytes, ze_event_handle_t even
 }
 void List::launch(ze_kernel_handle_t, std::initializer_list<Arg> args, uint32_t, uint32_t, uint32_t,
                   uint32_t, uint32_t, uint32_t, ze_event_handle_t, std::initializer_list<ze_event_handle_t>) {
+  if (kernel.starts_with("index_scores")) scorer = kernel;
+  if (kernel == "index_select") {
+    EXPECT(args.size() == 8, "index selection arguments");
+    selection = *static_cast<const StepPlan *const *>(args.begin()[7].value);
+  }
   if (kernel == "attn_store") {
     table = *static_cast<const uint32_t *const *>(args.begin()[4].value);
     stride = *static_cast<const uint32_t *>(args.begin()[5].value);
@@ -261,8 +271,41 @@ void packed_writer(uint32_t cards) {
            attention[2 * c + 1] == (cards == 1 ? "attn_merge" : "attn_merge8"), "wrong decode kernels");
   EXPECT(decode && decode->nrows == 1 && decode->rows[0].pos == 16 && decode->rows[0].slot == 0 && table[0] == 8,
          "wrong rebased writer plan");
+  if (cards == 1) {
+    StepPlan batch{};
+    batch.nrows = 2;
+    batch.rows[0] = {1, 16, 0, STEP_ROW_LOGITS};
+    batch.rows[1] = {0, 3, 0, STEP_ROW_LOGITS};
+    attention.clear();
+    m.run(0, 16, 2, false, a.data(), a.data(), nullptr, 1, &batch);
+    EXPECT(attention == solo && table[0] == 0, "batched decode rebased the page table");
+    EXPECT(decode && decode->nrows == 2 && decode->rows[0].slot == 1 && decode->rows[1].pos == 3,
+           "missing per-writer attention positions");
+  }
 }
 
+
+void sparse_index(ze::ArchFamily arch) {
+  family = arch;
+  ze::Runtime rt(1);
+  family = ze::ArchFamily::unknown;
+  ze::Library lib(rt);
+  Residency weights(rt, {}, {});
+  Mixers m(rt, lib, weights, 2052, 8, 2);
+  std::vector<uint16_t> a(8 * GDP::E);
+  scorer.clear();
+  m.run(0, 2047, 2, true, a.data(), a.data());
+  EXPECT(!selection && scorer == (arch == ze::ArchFamily::xe_hpg ? "index_scores" : "index_scores_xmx"),
+         "wrong sparse prompt path");
+  StepPlan batch{};
+  batch.nrows = 2;
+  batch.rows[0] = {1, 3, 0, STEP_ROW_LOGITS};
+  batch.rows[1] = {0, 2049, 0, STEP_ROW_LOGITS};
+  scorer.clear();
+  m.run(0, 3, 2, false, a.data(), a.data(), nullptr, 1, &batch);
+  EXPECT(scorer == "index_scores" && selection && selection == decode && selection->rows[1].pos == 2049,
+         "index and attention need the same writer positions");
+}
 
 void kv_disk_roundtrip(uint32_t cards, uint32_t context) {
   ze::Runtime rt(cards);
@@ -426,6 +469,8 @@ int main() {
   engine::nemochonk::page_classes(2, 514);
   engine::nemochonk::live_cells(2048, 8192);
   engine::nemochonk::live_cells(2052, 10240);
+  engine::nemochonk::sparse_index(engine::ze::ArchFamily::xe_hpg);
+  engine::nemochonk::sparse_index(engine::ze::ArchFamily::xe2);
   for (auto cards : {1u, 2u}) {
     engine::nemochonk::packed_writer(cards);
   }
