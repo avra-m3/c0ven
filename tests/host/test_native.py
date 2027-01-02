@@ -6,6 +6,7 @@ table, so a wrong table gives wrong tokens; a slot past its pages stalls."""
 
 from __future__ import annotations
 
+import ctypes
 import io
 import json
 import os
@@ -478,6 +479,54 @@ def test_live_placement_preserves_pipelined_events_and_queued_work(tmp_path: Pat
     assert sum(n for pieces, _ in run.core.log for _, n in pieces) <= sum(map(len, prompts))
     for rid in (0, 2):
         assert sum(run.done(rid).pieces) == len(prompts[rid])
+
+
+def test_ctypes_admission_passes_counted_ids_and_borrows_binary_pixels():
+    lib = MagicMock()
+    with (
+        patch.object(native, "load_library", return_value=lib),
+        patch.object(native, "core_layout", return_value=abi.layout()),
+    ):
+        core = native.CtypesCore()
+    lib.engine_admit.return_value = lib.engine_admit_images.return_value = abi.Status.OK
+    prompt = (0, 1, 2**31 - 1) * 10_000
+    core.admit(1, abi.CSettings(), prompt)
+    ids, count = lib.engine_admit.call_args.args[3:]
+    assert count == len(prompt)
+    assert tuple(ids) == prompt
+    with pytest.raises(EngineError, match="int32"):
+        core.admit(1, abi.CSettings(), [2**31])
+    images = [Image(2, 2, 2, bytes(range(256)) * 12), Image(5, 2, 2, bytes(3072))]
+    core.admit_images(1, images)
+    packed, count = lib.engine_admit_images.call_args.args[2:]
+    assert count == len(images)
+    for c, im in zip(packed, images, strict=True):
+        address = ctypes.cast(ctypes.c_char_p(im.pixels), ctypes.c_void_p).value
+        assert ctypes.cast(c.pixels, ctypes.c_void_p).value == address
+        assert ctypes.string_at(c.pixels, len(im.pixels)) == im.pixels
+
+
+def test_ctypes_events_and_timing_borrow_separate_buffers():
+    lib = MagicMock()
+    with (
+        patch.object(native, "load_library", return_value=lib),
+        patch.object(native, "core_layout", return_value=abi.layout()),
+    ):
+        core = native.CtypesCore()
+
+    def fill(
+        ctx: object, buf: ctypes.Array[abi.CEvent] | ctypes.Array[abi.CTiming], cap: int, n: ctypes.c_void_p
+    ) -> int:
+        assert cap == len(buf)
+        ctypes.cast(n, ctypes.POINTER(ctypes.c_uint32))[0] = 1
+        return abi.Status.OK
+
+    lib.engine_poll.side_effect = lib.engine_read_timing.side_effect = fill
+    (event,) = core.poll(8192)
+    (record,) = core.read_timing(8192)
+    assert ctypes.addressof(event) == ctypes.addressof(lib.engine_poll.call_args.args[1])
+    assert ctypes.addressof(record) == ctypes.addressof(lib.engine_read_timing.call_args.args[1])
+    assert ctypes.addressof(event) != ctypes.addressof(record)
 
 
 def test_one_request_decodes_to_its_length():

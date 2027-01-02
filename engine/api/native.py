@@ -30,6 +30,7 @@ import logging
 import math
 import os
 import tempfile
+from array import array
 from collections import deque
 from collections.abc import Sequence
 from contextlib import ExitStack
@@ -42,6 +43,7 @@ import numpy as np
 import protocol
 from engine.api import abi
 from engine.api.interface import (
+    MAX_PAGE_CHANGES,
     NO_SLOT,
     TIMING_DTYPE,
     WINDOW_ROWS,
@@ -87,19 +89,6 @@ _FINISH = {
     abi.CDone.LENGTH: FinishReason.LENGTH,
     abi.CDone.CONTEXT: FinishReason.LENGTH,
 }
-
-
-def _page_changes(changes: Sequence[PageChange]) -> list[abi.CPageChange]:
-    out: list[abi.CPageChange] = []
-    for ch in changes:
-        match ch.op:
-            case PageOp.ASSIGN:
-                out.append(abi.CPageChange(ch.slot, ch.logical, ch.physical, 0, 0))
-            case PageOp.COPY:
-                out.append(abi.CPageChange(ch.slot, ch.logical, ch.physical, ch.source, ch.cells))
-            case PageOp.UNASSIGN:
-                out.append(abi.CPageChange(ch.slot, ch.logical, abi.NO_PAGE, 0, 0))
-    return out
 
 
 def cpu_level(directory: Path, cpu_flags: frozenset[str]) -> str | None:
@@ -220,7 +209,8 @@ def cards(path: Path | None = None) -> list[Card]:
 
 
 class Core(Protocol):
-    """The header's calls, as `NativeEngine` uses them. `CtypesCore` is the core; the host tests use a fake."""
+    """The header's calls, as used by NativeEngine. Submit copies the plan and pages before returning.
+    Poll and read_timing return views valid until the next call to the same method."""
 
     def open(self, config: abi.CConfig) -> abi.CInfo: ...
     def admit(self, slot: int, settings: abi.CSettings, prompt: Sequence[int]) -> None: ...
@@ -278,17 +268,19 @@ class CtypesCore:
         return info
 
     def admit(self, slot: int, settings: abi.CSettings, prompt: Sequence[int]) -> None:
-        ids = (ctypes.c_int32 * len(prompt))(*prompt)
-        self._check(self._lib.engine_admit(self._ctx, slot, ctypes.byref(settings), ids, len(prompt)), "admit")
+        try:
+            tokens = array("i", prompt)
+        except OverflowError as exc:
+            raise EngineError(ErrorCode.INVALID_ARGUMENT, "prompt id outside int32") from exc
+        ids = (ctypes.c_int32 * len(tokens)).from_buffer(tokens)
+        self._check(self._lib.engine_admit(self._ctx, slot, ctypes.byref(settings), ids, len(tokens)), "admit")
 
     def admit_images(self, slot: int, images: Sequence[Image]) -> None:
         arr = (abi.CImage * len(images))()
-        keep: list[ctypes.Array[ctypes.c_uint8]] = []
         for c, im in zip(arr, images, strict=True):
-            buf = (ctypes.c_uint8 * len(im.pixels)).from_buffer_copy(im.pixels)
-            keep.append(buf)
             c.first, c.grid_h, c.grid_w, c.frames = im.first, im.grid_h, im.grid_w, im.frames
-            c.pixels = ctypes.cast(buf, ctypes.POINTER(ctypes.c_uint8))
+            # The core copies the counted bytes before returning, including any embedded NULs.
+            c.pixels = ctypes.cast(ctypes.c_char_p(im.pixels), ctypes.POINTER(ctypes.c_uint8))
         self._check(self._lib.engine_admit_images(self._ctx, slot, arr, len(images)), "admit_images")
 
     def release(self, slot: int) -> None:
@@ -305,7 +297,7 @@ class CtypesCore:
         n = _u32()
         cap = min(cap, len(self._events))
         self._check(self._lib.engine_poll(self._ctx, self._events, cap, ctypes.byref(n)), "poll")
-        return [abi.CEvent.from_buffer_copy(self._events[i]) for i in range(n.value)]
+        return self._events[: n.value]
 
     def wait(self, timeout_ms: int) -> bool:
         status = self._lib.engine_wait(self._ctx, timeout_ms)
@@ -343,7 +335,7 @@ class CtypesCore:
         n = _u32()
         cap = min(cap, len(self._timing))
         self._check(self._lib.engine_read_timing(self._ctx, self._timing, cap, ctypes.byref(n)), "read_timing")
-        return [abi.CTiming.from_buffer_copy(self._timing[i]) for i in range(n.value)]
+        return self._timing[: n.value]
 
     def read_stats(self) -> abi.CStats:
         out = abi.CStats()
@@ -413,6 +405,7 @@ class NativeEngine:
         self._stop_ids: tuple[int, ...] = ()
         self._slots: dict[int, _Slot] = {}
         self._checkpoint_len: dict[int, int] = {}
+        self._plan = abi.CStepPlan(pages=(abi.CPageChange * MAX_PAGE_CHANGES)())
         self._queued: dict[int, _Queued] = {}
         self._submitted = 0
         """Plans queued in the core, numbered as the core numbers them: from 1, in order."""
@@ -757,7 +750,7 @@ class NativeEngine:
             s.spans.append((end, span.count))
             if span.last:
                 joining.append(s)
-        changes = _page_changes(plan.pages)
+        changes = plan.pages
         for i in range(0, len(pieces), abi.MAX_PROMPT_PIECES):
             self._queue(pieces[i : i + abi.MAX_PROMPT_PIECES], self._decode_slots(), changes)
             changes = []
@@ -866,12 +859,17 @@ class NativeEngine:
         self._events.append(Event(EventKind.FINISHED, slot, self._done, reason))
 
     def _queue(
-        self, pieces: Sequence[tuple[int, int]], decode: Sequence[int], pages: Sequence[abi.CPageChange] = ()
+        self, pieces: Sequence[tuple[int, int]], decode: Sequence[int], pages: Sequence[PageChange] = ()
     ) -> None:
-        c = abi.CStepPlan()
-        array = (abi.CPageChange * len(pages))(*pages)  # submit copies it
+        # StepPlan.check bounds the page count. A busy retry collects without pumping another plan.
+        c = self._plan
         c.npages = len(pages)
-        c.pages = ctypes.cast(array, ctypes.POINTER(abi.CPageChange))
+        for i, change in enumerate(pages):
+            page = c.pages[i]
+            page.slot, page.logical = change.slot, change.logical
+            page.page = abi.NO_PAGE if change.op is PageOp.UNASSIGN else change.physical
+            page.source = change.source if change.op is PageOp.COPY else 0
+            page.cells = change.cells if change.op is PageOp.COPY else 0
         c.npieces = len(pieces)
         for i, (slot, tokens) in enumerate(pieces):
             c.pieces[i].slot = slot
