@@ -115,10 +115,6 @@ class Settings:
             raise ProtocolError(f"seed must fit in 64 bits, not {self.seed}")
 
     @property
-    def greedy(self) -> bool:
-        return self.temperature == 0 or self.top_k == 1
-
-    @property
     def penalised(self) -> bool:
         return self.penalty_repeat != 1.0 or self.penalty_freq != 0.0 or self.penalty_present != 0.0
 

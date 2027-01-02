@@ -1015,6 +1015,7 @@ def test_routing_profile_reaches_core_only_during_open(monkeypatch: pytest.Monke
             assert config.max_cards == 1
             assert config.prompt_chunk == 128
             assert config.draft_max == 7
+            assert config.draft_min_p == 0  # let the provider select its floor and adaptive stopping
             assert (config.flags & (abi.ConfigFlag.SWAPS | abi.ConfigFlag.SHARE_KV)) == (
                 abi.ConfigFlag.SWAPS | abi.ConfigFlag.SHARE_KV
             )

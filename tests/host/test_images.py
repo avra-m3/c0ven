@@ -14,7 +14,7 @@ from starlette.testclient import TestClient
 from tokenizers import Tokenizer
 
 import protocol
-from engine.api.interface import IMAGE_PATCH_BYTES, Image, prefix_key
+from engine.api.interface import Image, prefix_key
 from engine.process import read_image
 from frontend import images
 from frontend.app import create_app
@@ -58,7 +58,7 @@ def test_patches_are_in_the_encoders_order():
     rgb = np.random.default_rng(1).integers(0, 256, (64, 96, 3), dtype=np.uint8)
     data = images.patches(rgb)
     gh, gw = 4, 6
-    assert len(data) == gh * gw * IMAGE_PATCH_BYTES
+    assert len(data) == gh * gw * protocol.IMAGE_LAYOUT.patch_bytes
     n = 0
     for big_r in range(gh // 2):
         for big_c in range(gw // 2):
