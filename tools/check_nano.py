@@ -11,6 +11,7 @@ import filecmp
 import hashlib
 import json
 import os
+import struct
 import subprocess
 import tempfile
 from pathlib import Path
@@ -18,7 +19,7 @@ from pathlib import Path
 from engine import host
 from engine.api import native
 from engine.api.interface import OpenConfig
-from engine.memory_plan import MIB, PlanOptions
+from engine.memory_plan import ARENA_PIECE, MIB, PlanOptions
 from engine.models.nemochonk import setup
 from engine.safetensors import index_path, is_safetensors
 from tools import fixtures
@@ -27,6 +28,7 @@ from tools.model_fetch import NANO_DRAFTER, NANO_INDEXED, NANO_TARGET
 _SET = "nemochonk-kl-set.jsonl"
 _BASE = "nemochonk-kl-base.bin"
 _ROOT = Path(__file__).resolve().parents[1]
+_HISTORY = 2056  # nemochonk_slots crosses the 2,048-row sparse attention boundary.
 
 
 def _verify(model: Path, reference: Path, digests: fixtures.Digests, case: str, dflash: Path | None) -> Path:
@@ -46,9 +48,10 @@ def _verify(model: Path, reference: Path, digests: fixtures.Digests, case: str, 
         raise ValueError("expected indexed Nano or its pinned MXFP4 GGUF (KL only)")
     if (case == "dflash") != (dflash is not None):
         raise ValueError("--dflash DIR is required only for the dflash case")
-    if case == "kl":
+    if case in ("kl", "history"):
         pins = fixtures.reference_pins()
-        fixtures.verify(reference, digests, pins={name: pins[name] for name in (_SET, _BASE)})
+        refs = (_SET, _BASE) if case == "kl" else (_SET,)
+        fixtures.verify(reference, digests, pins={name: pins[name] for name in refs})
     if dflash:
         fixtures.verify(dflash, digests, pins={f.name: (f.size, f.sha256) for f in NANO_DRAFTER})
     fixtures.verify(root, digests, pins={f.name: (f.size, f.sha256) for f in files})
@@ -61,7 +64,9 @@ def _config(model: Path, build: Path, args: argparse.Namespace) -> OpenConfig:
         raise ValueError(f"requested {args.cards} cards, found {len(devices)}")
     system = host.read()
     vram = tuple(d.memory for d in devices)
-    draft = model if args.case in ("mtp", "share") else args.dflash
+    draft = model if args.case in ("mtp", "share", "history") else args.dflash
+    pool = system.huge_pages_free or 0
+    chunk = {"kl": 512, "history": (_HISTORY + 63) // 64 * 64}.get(args.case, 256)
     options = PlanOptions(
         context=8192 if args.case == "share" else 4096,
         slots=1 if args.case == "kl" else 2,
@@ -70,12 +75,13 @@ def _config(model: Path, build: Path, args: argparse.Namespace) -> OpenConfig:
         card_vram=vram,
         vm_blocks=tuple(d.vm_block_bytes or 2 * MIB for d in devices),
         draft=draft is not None,
-        prompt_chunk=512 if args.case == "kl" else 256,
+        prompt_chunk=chunk,
         kv_resident=8 if args.streamed else 0,
         checkpoints=0,
         host_memory=system.memory_limit,
-        arena_memlock=system.memlock,
-        hugetlb_pool=system.huge_pages_free or 0,
+        # Both native checks require complete HugeTLB backing once any arena piece uses it.
+        arena_memlock=0 if pool >= ARENA_PIECE else system.memlock,
+        hugetlb_pool=pool,
         huge_page=system.huge_page_size or 2 * MIB,
     )
     cfg, _ = setup.open_config(model, options, deterministic=args.case != "share", draft=draft)
@@ -109,6 +115,14 @@ def _run(model: Path, args: argparse.Namespace, tmp: Path) -> int:
     if args.streamed:
         env["NANO_TEST_STREAM"] = "1"
     mode = [] if args.case == "slots" else [args.case]
+    if args.case == "history":
+        path = tmp / "tokens"
+        lines = (args.reference / _SET).read_text().splitlines()
+        ids = [token for line in lines for token in json.loads(line)["tokens"]][:_HISTORY]
+        if len(ids) != _HISTORY:
+            raise ValueError("not enough Nano history tokens")
+        path.write_bytes(struct.pack(f"={_HISTORY}i", *ids))
+        mode.insert(0, str(path))
     if args.dflash:
         mode.append(str(args.dflash))
     subprocess.run([tests / "nemochonk_slots", model, placement, str(args.cards), *mode], env=env, check=True)
@@ -124,7 +138,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--reference", type=Path, default=_ROOT / "reference")
     p.add_argument("--build", type=Path, default=_ROOT / "build")
     p.add_argument("--cards", type=int, choices=range(1, 9), default=1)
-    p.add_argument("--case", choices=("kl", "slots", "mtp", "share", "dflash"), default="kl")
+    p.add_argument("--case", choices=("kl", "slots", "mtp", "history", "share", "dflash"), default="kl")
     p.add_argument("--dflash", type=Path, help="pinned DFlash 2 directory")
     p.add_argument("--streamed", action="store_true", help="exercise the host KV bridge in a state test")
     p.add_argument("--prefix", type=int, default=0, help="tokens to consume through the prompt path before scoring")

@@ -1,6 +1,8 @@
 """Nano preflight verifies the files used by the requested check before loading any device library."""
 
 import hashlib
+import json
+import struct
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -102,12 +104,48 @@ def test_share_uses_the_whole_pool_and_reported_devices(
     assert options.card_vram == capacities
     assert options.usable_vram == min(capacities)
     assert (options.context, options.slots, options.kv_resident) == (8192, 2, 0)
+    assert options.arena_memlock == 0
     assert plan.call_args.kwargs == {"deterministic": False, "draft": root}
     run.assert_called_once()
     assert run.call_args.args[0][-2:] == ["2", "share"]
     env = run.call_args.kwargs["env"]
     assert env["NANO_TEST_ARENA_PIECES"] == "3"
     assert "NANO_TEST_STREAM" not in env
+
+
+def test_history_uses_verified_tokens_and_reserves_the_full_prompt(
+    assets: tuple[Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root, _, _ = assets
+    inputs = tmp_path / "nemochonk-kl-set.jsonl"
+    inputs.write_text("".join(json.dumps({"tokens": list(range(i, i + 1000))}) + "\n" for i in (0, 1000, 2000)))
+    pin = (inputs.stat().st_size, hashlib.sha256(inputs.read_bytes()).hexdigest())
+    monkeypatch.setattr(nano.fixtures, "reference_pins", lambda: {inputs.name: pin})
+    args = ["--case", "history", "--model", str(root), "--reference", str(tmp_path)]
+    device = SimpleNamespace(memory=24 << 30, vm_block_bytes=2 << 20)
+    system = SimpleNamespace(memory_limit=None, memlock=1 << 30, huge_pages_free=0, huge_page_size=None)
+    monkeypatch.setattr(nano.native, "cards", Mock(return_value=[device]))
+    monkeypatch.setattr(nano.host, "read", Mock(return_value=system))
+    cfg = SimpleNamespace(max_cards=1, draft_dir=str(root), routing_profile=b"placement", arena_huge_pieces=0)
+    plan = Mock(return_value=(cfg, None))
+    monkeypatch.setattr(nano.setup, "open_config", plan)
+
+    def verify(cmd: list[Path | str], **_: object):
+        assert cmd[-3] == "1"
+        assert cmd[-1] == "history"
+        assert Path(cmd[-2]).read_bytes() == struct.pack("=2056i", *range(2056))
+
+    run = Mock(side_effect=verify)
+    monkeypatch.setattr(nano.subprocess, "run", run)
+    assert nano.main(args) == 0
+    run.assert_called_once()
+    options = plan.call_args.args[1]
+    assert (options.prompt_chunk, options.slots, options.draft) == (2112, 2, True)
+    assert options.arena_memlock == system.memlock
+    assert plan.call_args.kwargs == {"deterministic": True, "draft": root}
+    inputs.write_text("changed")
+    with pytest.raises(SystemExit, match="1"):
+        nano.main([*args, "--offline"])
 
 
 @pytest.mark.parametrize(
