@@ -239,6 +239,8 @@ class EngineClient:
                 continue
             if event.phase == "committed":
                 self._committed = target
+                if "experts_planned" in event.data:
+                    self.state.info["experts_planned"] = str(event.data["experts_planned"])
                 layout = event.data["current"]
                 self.state.info.update(
                     placement=json.dumps(layout, separators=(",", ":")),

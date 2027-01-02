@@ -449,6 +449,30 @@ def test_sleep_drains_or_cancels_a_running_request(
     asyncio.run(main())
 
 
+def test_reshard_and_wake_report_the_committed_plan(monkeypatch: pytest.MonkeyPatch):
+    a, b = "0000:01:00.0", "0000:02:00.0"
+    monkeypatch.setenv("ENGINE_GPUS", f"{a},{b}")
+
+    async def main() -> None:
+        client = EngineClient([*ARGV, "--no-draft", "--no-vision"], mode=SleepMode.KEEP)
+        try:
+            await client.start()
+            before = client.info["experts_planned"]
+            replies: list[protocol.Placement] = []
+            await client.reshard(protocol.Reshard((a,)), replies.append)
+            assert replies[-1].phase == "committed", replies
+            planned = str(replies[-1].data["experts_planned"])
+            assert planned != before
+            assert client.info["experts_planned"] == planned
+            await client.sleep(0)
+            assert (await client.wake())["experts_planned"] == planned
+            assert client.state.starts == 1
+        finally:
+            await client.close()
+
+    asyncio.run(main())
+
+
 def test_replacement_child_keeps_the_last_committed_devices_and_caps(monkeypatch: pytest.MonkeyPatch):
     a, b = "0000:01:00.0", "0000:02:00.0"
     gib = 1 << 30
