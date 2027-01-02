@@ -2238,6 +2238,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       asleep_ = false;
       update_info();
     } catch (...) {
+      rt.end_binding();
       for (auto &stage : earlier) stage->sleep();
       release_device();
       if (share_) weights.experts.swap(saved);

@@ -14,6 +14,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -371,6 +372,81 @@ void test_restore_sets_up_first() {
   engine_close(e);
 }
 
+void test_plan_bounds_and_wake_failure() {
+  struct Probe : FakeModel {
+    using FakeModel::FakeModel;
+    uint32_t high = 0;
+    bool fail_free = false, fail_wake = false;
+    void kv_need(uint32_t n, uint32_t) override { high = n; }
+    void sleep() override {
+      if (fail_wake) throw std::runtime_error("cleanup failed");
+    }
+    void wake() override {
+      if (fail_wake) throw std::runtime_error("load failed");
+    }
+    void free_checkpoints(std::vector<uint8_t *> &ptrs) override {
+      FakeModel::free_checkpoints(ptrs);
+      if (fail_free) throw std::runtime_error("unpin failed");
+    }
+  };
+  auto opener = [](const std::string &, const Options &opt) -> std::unique_ptr<Model> {
+    auto m = std::make_unique<Probe>(opt);
+    fake = m.get();
+    return m;
+  };
+  engine_config c{};
+  c.model_path = "probe";
+  c.slots = 1;
+  c.checkpoints = 1;
+  c.max_ctx = 64;
+  engine_ctx *e = nullptr;
+  EXPECT(open_engine(&c, nullptr, &e, opener) == ENGINE_OK, "open probe");
+  auto &probe = static_cast<Probe &>(*fake);
+  engine_step_plan p{};
+  p.kv_free = probe.kv_pages();
+  p.nslots = 1;
+  p.slots[0] = UINT32_MAX;
+  EXPECT(engine_submit(e, &p) == ENGINE_BAD_ARGUMENT, "accepted bad decode slot");
+  p.slots[0] = 0;
+  p.npieces = 1;
+  p.pieces[0].slot = 1;
+  EXPECT(engine_submit(e, &p) == ENGINE_BAD_ARGUMENT, "accepted bad prompt slot");
+  p.nslots = p.npieces = 0;
+  engine_page_change change{0, 0, ENGINE_NO_PAGE, 9, UINT32_MAX};
+  p.npages = 1;
+  p.pages = &change;
+  auto run = [&](uint32_t high) {
+    EXPECT(engine_submit(e, &p) == ENGINE_OK && !wait_plans(e, 1), "plan: %s", engine_last_error(e));
+    EXPECT(probe.high == high, "KV demand %u instead of %u", probe.high, high);
+  };
+  run(0);
+  change.page = 6;
+  change.cells = 0;
+  run(7);
+  p.npages = 0;
+  p.pages = nullptr;
+  p.nslots = 1;
+  run(7);
+  admit(e, 0, {1}, 1);
+  run(0);
+  EXPECT(engine_release(e, 0) == ENGINE_OK, "release");
+  p.npages = 1;
+  p.pages = &change;
+  run(7);
+
+  probe.fail_free = true;
+  EXPECT(engine_sleep(e) == ENGINE_ERROR && engine_submit(e, &p) == ENGINE_ERROR, "submission after failed unpin");
+  probe.fail_wake = true;
+  EXPECT(engine_wake(e, nullptr) == ENGINE_ERROR && std::string(engine_last_error(e)) == "load failed",
+         "wake cleanup hid primary error");
+  probe.fail_free = probe.fail_wake = false;
+  EXPECT(engine_wake(e, nullptr) == ENGINE_OK, "retry: %s", engine_last_error(e));
+  p.npages = 0;
+  p.pages = nullptr;
+  run(0);
+  engine_close(e);
+}
+
 void test_private_prefix_tail() {
   engine_page_change pages[] = {{0, 0, 0, 0, 0}, {0, 1, 1, 0, 0}, {0, 0, ENGINE_NO_PAGE, 0, 0},
                                 {0, 0, 2, 0, KV_PAGE_CELLS}};
@@ -617,6 +693,7 @@ int main() {
   test_reset_error_is_an_event();
   test_admits_beside_plans();
   test_restore_sets_up_first();
+  test_plan_bounds_and_wake_failure();
   test_private_prefix_tail();
   test_disk_files_check_layout();
   test_checkpoint_busy_blocks_drop_and_sleep();

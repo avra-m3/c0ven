@@ -202,7 +202,11 @@ struct engine_ctx {
   // the engine thread.
   std::vector<std::vector<uint32_t>> table;
   std::vector<uint32_t> mapped, queued_mapped;
-  std::vector<uint32_t> top;  // per slot: one past its highest mapped page, as applied; engine thread
+  std::vector<uint32_t> top;  // per slot: one past its highest mapped page, as applied; under mu
+  struct PageRange {
+    uint32_t first = UINT32_MAX, end = 0, cut = UINT32_MAX;
+  };
+  std::vector<PageRange> dirty;  // engine thread
   std::deque<engine_event> events;
   std::deque<engine_timing> timing;
   uint32_t plans_done = 0, plans_taken = 0;
@@ -293,35 +297,32 @@ struct engine_ctx {
   // A plan's page changes, in order: copies between pages, then the slots' rows written to the cards. Runs on the
   // engine thread; submit checked them.
   void apply_pages(const std::vector<engine_page_change> &changes) {
-    std::vector<std::pair<uint32_t, uint32_t>> dirty(slots.size(), {UINT32_MAX, 0});  // logical pages [lo, hi)
-    std::vector<uint32_t> cut(slots.size(), UINT32_MAX);  // the first logical page unmapped
+    if (changes.empty()) return;
+    dirty.assign(slots.size(), {});
     for (const engine_page_change &c : changes) {
-      if (c.page != ENGINE_NO_PAGE) {
+      auto &d = dirty[c.slot];
+      if (c.page == ENGINE_NO_PAGE) {
+        d.cut = std::min(d.cut, c.logical);
+        d.end = std::min(d.end, c.logical);
+      } else {
         if (c.cells) model->copy_cells(c.source, c.page, c.cells);
         table[c.slot][c.logical] = c.page;
-        dirty[c.slot].first = std::min(dirty[c.slot].first, c.logical);
-        dirty[c.slot].second = std::max(dirty[c.slot].second, c.logical + 1);
-      }
-      std::lock_guard<std::mutex> lk(mu);
-      if (c.page == ENGINE_NO_PAGE) {
-        cut[c.slot] = std::min(cut[c.slot], c.logical);
-        dirty[c.slot].second = std::min(dirty[c.slot].second, c.logical);
-        mapped[c.slot] = std::min(mapped[c.slot], c.logical);
-      } else {
-        if (c.logical == mapped[c.slot]) mapped[c.slot]++;
-        slots[c.slot].stalled = false;
+        d.first = std::min(d.first, c.logical);
+        d.end = std::max(d.end, c.logical + 1);
       }
     }
     for (uint32_t s = 0; s < dirty.size(); s++) {
-      if (cut[s] != UINT32_MAX) model->unmap_pages(s, cut[s]);
-      if (dirty[s].first < dirty[s].second)
-        model->set_pages(s, dirty[s].first, table[s].data() + dirty[s].first, dirty[s].second - dirty[s].first);
+      const auto &d = dirty[s];
+      if (d.cut != UINT32_MAX) model->unmap_pages(s, d.cut);
+      if (d.first < d.end) model->set_pages(s, d.first, table[s].data() + d.first, d.end - d.first);
     }
-    std::vector<bool> changed(slots.size(), false);
-    for (const engine_page_change &c : changes) changed[c.slot] = true;
     std::lock_guard<std::mutex> lk(mu);
-    for (uint32_t s = 0; s < slots.size(); s++) {
-      if (!changed[s]) continue;
+    for (uint32_t s = 0; s < dirty.size(); s++) {
+      const auto &d = dirty[s];
+      if (d.first == UINT32_MAX && d.cut == UINT32_MAX) continue;
+      if (slots[s].reset_due) continue;  // admitted again while copying
+      mapped[s] = std::max(std::min(mapped[s], d.cut), d.end);
+      if (d.first < d.end) slots[s].stalled = false;
       top[s] = 0;
       for (uint32_t i = 0; i < mapped[s]; i++) top[s] = std::max(top[s], table[s][i] + 1);
     }
@@ -329,15 +330,17 @@ struct engine_ctx {
 
   // The pages a plan may touch (Model::kv_need): the caller's in use, the pages its changes name, and every page
   // its slots map.
-  uint32_t kv_in_use(const engine_step_plan &plan, const std::vector<engine_page_change> &changes) const {
+  uint32_t kv_in_use(const engine_step_plan &plan, const std::vector<engine_page_change> &changes) {
     const uint32_t P = model->kv_pages();
     uint32_t n = P - std::min(plan.kv_free, P);
     for (const engine_page_change &c : changes) {
-      if (c.page != ENGINE_NO_PAGE) n = std::max(n, c.page + 1);
+      if (c.page == ENGINE_NO_PAGE) continue;
+      n = std::max(n, c.page + 1);
       if (c.cells) n = std::max(n, c.source + 1);
     }
-    for (uint32_t i = 0; i < plan.nslots && i < ENGINE_MAX_STEP_SLOTS; i++) n = std::max(n, top[plan.slots[i]]);
-    for (uint32_t i = 0; i < plan.npieces && i < ENGINE_MAX_PROMPT_PIECES; i++) n = std::max(n, top[plan.pieces[i].slot]);
+    std::lock_guard<std::mutex> lk(mu);
+    for (uint32_t i = 0; i < plan.nslots; i++) n = std::max(n, top[plan.slots[i]]);
+    for (uint32_t i = 0; i < plan.npieces; i++) n = std::max(n, top[plan.pieces[i].slot]);
     return std::min(n, P);
   }
 
@@ -1690,7 +1693,7 @@ engine_status engine_admit(engine_ctx *e, uint32_t slot, const engine_settings *
   sl.used = true;
   sl.reset_due = true;  // the engine thread may be running a plan on the lists the reset uses
   sl.settings = *settings;
-  e->mapped[slot] = e->queued_mapped[slot] = 0;
+  e->top[slot] = e->mapped[slot] = e->queued_mapped[slot] = 0;
   sl.prompt.assign(prompt, prompt + n_prompt);
   return ENGINE_OK;
 }
@@ -1747,17 +1750,30 @@ engine_status engine_release(engine_ctx *e, uint32_t slot) {
   return ENGINE_OK;
 }
 
-engine_status engine_submit(engine_ctx *e, const engine_step_plan *plan) {
+engine_status engine_submit(engine_ctx *e, const engine_step_plan *plan) try {
   if (!e || !plan || plan->nslots > ENGINE_MAX_STEP_SLOTS || plan->npieces > ENGINE_MAX_PROMPT_PIECES ||
       (plan->npages && !plan->pages))
     return ENGINE_BAD_ARGUMENT;
   std::lock_guard<std::mutex> lk(e->mu);
   if (e->sleeping()) return ENGINE_ERROR;
   if (e->plans.size() >= 64) return ENGINE_BUSY;
+  for (uint32_t i = 0; i < plan->nslots; i++) {
+    if (plan->slots[i] >= e->slots.size()) {
+      e->error = "decode slot out of range";
+      return ENGINE_BAD_ARGUMENT;
+    }
+  }
+  for (uint32_t i = 0; i < plan->npieces; i++) {
+    if (plan->pieces[i].slot >= e->slots.size()) {
+      e->error = "prompt slot out of range";
+      return ENGINE_BAD_ARGUMENT;
+    }
+  }
   // The page changes against the tables as the plans queued before leave them, all or none.
   const uint32_t C = e->info.page_classes ? e->info.page_classes : std::max<uint32_t>(1, e->info.cards);
   const uint32_t kvp = e->info.kv_pages, npp = e->info.pages_per_slot;
-  std::vector<uint32_t> after = e->queued_mapped;
+  std::vector<uint32_t> after;
+  if (plan->npages) after = e->queued_mapped;
   for (uint32_t i = 0; i < plan->npages; i++) {
     const engine_page_change &c = plan->pages[i];
     std::string bad;
@@ -1779,11 +1795,15 @@ engine_status engine_submit(engine_ctx *e, const engine_step_plan *plan) {
     else if (c.logical == after[c.slot])
       after[c.slot]++;
   }
-  e->queued_mapped = std::move(after);
-  e->plans.push_back({*plan, std::vector<engine_page_change>(plan->pages, plan->pages + plan->npages)});
-  e->plans.back().plan.pages = nullptr;
+  Queued next{*plan, {}};
+  next.plan.pages = nullptr;
+  if (plan->npages) next.pages.assign(plan->pages, plan->pages + plan->npages);
+  e->plans.push_back(std::move(next));
+  if (plan->npages) e->queued_mapped.swap(after);
   e->cv.notify_all();
   return ENGINE_OK;
+} catch (const std::bad_alloc &) {
+  return ENGINE_ERROR;
 }
 
 engine_status engine_poll(engine_ctx *e, engine_event *buf, uint32_t cap, uint32_t *n) {
@@ -2343,15 +2363,18 @@ engine_status engine_sleep(engine_ctx *e) {
   if (busy()) return ENGINE_BUSY;
   try {
     e->model->sleep();
+    e->asleep = true;  // no submissions even if releasing host memory fails
+    std::fill_n(e->info.device_bytes, ENGINE_MAX_CARDS, 0);
     e->unpin_checkpoints();
+    e->info.checkpoint_huge_bytes = 0;
+    e->info.huge_pages_mapped_bytes = e->model->info().huge_pages_mapped_bytes;
   } catch (const std::exception &ex) {
     e->error = ex.what();
     return ENGINE_ERROR;
+  } catch (...) {
+    e->error = "unknown engine sleep error";
+    return ENGINE_ERROR;
   }
-  e->asleep = true;
-  for (uint32_t c = 0; c < ENGINE_MAX_CARDS; c++) e->info.device_bytes[c] = 0;
-  e->info.checkpoint_huge_bytes = 0;
-  e->info.huge_pages_mapped_bytes = e->model->info().huge_pages_mapped_bytes;
   return ENGINE_OK;
 }
 
@@ -2362,15 +2385,29 @@ engine_status engine_wake(engine_ctx *e, engine_info *info) {
     try {
       e->model->wake();
       e->pin_checkpoints();
-    } catch (const std::exception &ex) {
-      e->error = ex.what();
-      e->model->sleep();
-      e->unpin_checkpoints();
+    } catch (...) {
+      // Both cleanups are independent. Report the wake error, even if both also fail.
+      try {
+        e->model->sleep();
+      } catch (...) {
+      }
+      try {
+        e->unpin_checkpoints();
+      } catch (...) {
+      }
+      try {
+        throw;
+      } catch (const std::exception &ex) {
+        e->error = ex.what();
+      } catch (...) {
+        e->error = "unknown engine wake error";
+      }
       return ENGINE_ERROR;
     }
     e->asleep = false;
     // The model woke with its own table (each slot its own run of pages); Python maps every slot afresh.
     for (auto &row : e->table) std::fill(row.begin(), row.end(), 0u);
+    std::fill(e->top.begin(), e->top.end(), 0u);
     std::fill(e->mapped.begin(), e->mapped.end(), 0u);
     std::fill(e->queued_mapped.begin(), e->queued_mapped.end(), 0u);
     const auto &li = e->model->info();

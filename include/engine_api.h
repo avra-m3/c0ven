@@ -440,8 +440,8 @@ ENGINE_API engine_status engine_admit_images(engine_ctx *e, uint32_t slot, const
 /* Frees a slot. A slot named in a plan still queued is skipped. */
 ENGINE_API engine_status engine_release(engine_ctx *e, uint32_t slot);
 
-/* Queues a step plan. Does not wait. BAD_ARGUMENT if a page change breaks the rules above, counting the changes of
- * the plans queued before it. */
+/* Queues a step plan. Does not wait. BAD_ARGUMENT for an out-of-range slot or a page change that breaks
+ * the rules above, counting the changes of the plans queued before it. */
 ENGINE_API engine_status engine_submit(engine_ctx *e, const engine_step_plan *plan);
 
 /* Moves up to cap events into buf; *n receives how many. Does not wait. */

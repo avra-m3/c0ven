@@ -410,6 +410,7 @@ void Runtime::sleep() {
   discard_round();
   vision_.unbind();
   for (auto &card : cards_) {
+    if (!card) continue;  // a wake may fail while creating the lists
     for (auto &[w, ts] : card->trace) rt_->free(ts);
     if (card->df)
       for (auto &[w, ts] : card->df->trace) rt_->free(ts);
@@ -430,8 +431,13 @@ void Runtime::wake() {
   try {
     load_cards(false);
   } catch (...) {
+    rt_->end_binding();
     asleep_ = false;
-    sleep();  // what the failed load put on the cards
+    try {
+      sleep();
+    } catch (...) {
+      // engine_wake retries cleanup. Preserve the load error.
+    }
     throw;
   }
   asleep_ = false;
