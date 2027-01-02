@@ -1154,7 +1154,8 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
     if o.prompt_chunk is not None and (not 0 <= o.prompt_chunk <= 131072 or o.prompt_chunk % 64):
         raise PlanError("--prompt-chunk must be zero or a multiple of 64 up to 131072")
     largest = max(m.expert_counts)
-    if o.experts_per_layer is not None and not 0 <= o.experts_per_layer <= largest:
+    cache_limit = largest if o.experts_per_layer is None else o.experts_per_layer
+    if not 0 <= cache_limit <= largest:
         raise PlanError(f"--experts must be between 0 and {largest}")
     if o.slots < 1:
         raise PlanError("at least one slot")
@@ -1280,7 +1281,7 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         cached = 0
         blocks = _vm_blocks(m, o) if o.experts_per_layer is None else (1,) * m.cards
         for devs, (lo, hi) in _groups(m):
-            n = largest if o.experts_per_layer is None else min(o.experts_per_layer, largest)
+            n = cache_limit
             sizes_by_rank = [m.slots_for(lo, hi, rank, len(devs)) for rank in range(len(devs))]
             # A smaller cache can enlarge staging without freeing a block. Check
             # the same count on every rank, even if a larger count fit there.
@@ -1307,7 +1308,7 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
     else:
         for devs, (lo, hi) in _groups(m):
             # One more cached expert per bank replaces one staging slot on every rank.
-            width = largest if o.experts_per_layer is None else o.experts_per_layer
+            width = cache_limit
             costs: list[tuple[int, int, int]] = []
             for rank, d in enumerate(devs):
                 column = sum(m.slots_for(lo, hi, rank, len(devs)))
