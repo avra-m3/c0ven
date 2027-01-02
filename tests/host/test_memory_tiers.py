@@ -691,6 +691,20 @@ def test_cache_can_be_cheaper_than_staging(grouped: bool, stage: int):
             plan(m, replace(full, experts_per_layer=99))
 
 
+@pytest.mark.parametrize("ranked", [False, True])
+def test_full_cache_still_rejects_more_experts_than_the_bank(ranked: bool):
+    m = three_tiers(uniform_cache=True, staging_per_uncached=2 * MIB, ssd_tier=False)
+    if ranked:
+        m = replace(m, rank_slot_bytes=tuple((size // 2, size // 2) for size in m.expert_sizes))
+    opts = replace(options(None), usable_vram=8 * GIB, experts_per_layer=100)
+    full = plan(m, opts)
+    assert full.experts_cached == m.experts
+    assert full.prompt_staging_per_card == 0
+    assert full.arena_bytes == 0
+    with pytest.raises(PlanError, match="--experts must be between 0 and 100"):
+        plan(m, replace(opts, experts_per_layer=200))
+
+
 def test_uniform_plan_counts_only_whole_cache_columns():
     m = three_tiers(uniform_cache=True, staging_per_uncached=2 * MIB, ssd_tier=False)
     p = plan(m, options(None))
