@@ -45,6 +45,14 @@ def test_invalid_prompt_slots_are_refused(refs: str):
         slots.finish(refs.replace("|", "\0"))
 
 
+def test_nul_in_user_content_is_not_a_slot_reference():
+    slots = PromptSegments()
+    user = "a\0" + "0\0b\0<think>"
+    marked = slots.data(user)
+    prompt = slots.finish("user\n" + marked + slots.data("more"))
+    assert prompt.segments == (("user\n", True), (user, False), ("more", False))
+
+
 def test_added_tokens_are_matched_whole(tokenizer: Tokenizer):
     ids = encode(tokenizer, "<|im_start|>user\n<think>")
     assert ids[0] == tokenizer.token_to_id("<|im_start|>")

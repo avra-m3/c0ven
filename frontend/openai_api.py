@@ -210,7 +210,9 @@ def parse(body: JSONObject, defaults: protocol.Settings, efforts: Efforts) -> tu
     )
     stop = body.get("stop")
     stops = (stop,) if isinstance(stop, str) else tuple(str(s) for s in array(stop or [], "stop"))
-    max_tokens = number(body, "max_completion_tokens", int) or number(body, "max_tokens", int)
+    max_tokens = number(body, "max_completion_tokens", int)
+    if max_tokens is None:
+        max_tokens = number(body, "max_tokens", int)
     request = Request(
         conversation,
         settings_from(body, defaults),

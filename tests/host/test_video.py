@@ -73,6 +73,12 @@ def test_smart_resize(frames: int, hw: tuple[int, int], max_tokens: int, want: t
     assert (h // 32) * (w // 32) <= min(max_tokens, video.FRAME_TOKENS)
 
 
+@pytest.mark.parametrize("limit", [0, -1])
+def test_a_video_needs_a_positive_limit(limit: int):
+    with pytest.raises(images.ImageError, match="positive"):
+        video.smart_resize(2, 64, 64, limit)
+
+
 def test_a_one_frame_video_is_refused():
     with pytest.raises(images.ImageError, match="2 frames"):
         video.smart_resize(1, 64, 64, 4096)

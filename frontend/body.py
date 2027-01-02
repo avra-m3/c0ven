@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import replace
 from typing import Any, cast
 
@@ -28,11 +29,16 @@ def boolean(value: object) -> bool | None:
 
 
 def number(body: JSONObject, key: str, kind: type[int] | type[float]) -> int | float | None:
+    """Read an optional finite number. Integer fields accept only JSON integers, never booleans."""
     value = body.get(key)
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise BadRequest(f"{key} must be a number")
+    if kind is int and not isinstance(value, int):
+        raise BadRequest(f"{key} must be an integer")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise BadRequest(f"{key} must be a finite number")
     try:
         return kind(value)
     except OverflowError, ValueError:

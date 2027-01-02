@@ -727,6 +727,22 @@ def test_closing_a_kept_alive_stream_closes_its_source(waiting: bool):
     assert closed == [True]
 
 
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"max_completion_tokens": 0, "max_tokens": 5},
+        {"max_completion_tokens": 0},
+        {"max_tokens": 10.9},
+        {"seed": 1.1},
+        {"top_k": 2.5},
+    ],
+)
+def test_chat_rejects_invalid_integer_limits(client: TestClient, engine: FakeEngine, fields: dict[str, Any]):
+    body = {"messages": [{"role": "user", "content": "hi"}], **fields}
+    assert client.post("/v1/chat/completions", json=body).status_code == 400
+    assert not engine.prompts
+
+
 def test_openai_cuts_max_tokens_to_the_context(client: TestClient, engine: FakeEngine):
     engine.max_context = 80
     r = client.post(
