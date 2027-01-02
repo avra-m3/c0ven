@@ -291,10 +291,6 @@ void load_batch(DirectReader &reader, DiskBacking &backing, const Copies &copy, 
 
 }  // namespace
 
-void Residency::Free::operator()(uint8_t *p) const noexcept {
-  rt.release(p, "Nano allocation");
-}
-
 void Residency::report_huge_pages(LoadInfo &info) const {
   info.arena_huge_bytes = pool_.mapped_bytes(HostPoolTag::arena);
   info.huge_pages_mapped_bytes = pool_.total_mapped_bytes();
@@ -447,7 +443,7 @@ void Residency::bind(ze::Runtime &rt, Rebind *tx) {
 void Residency::load_device(ze::Runtime &rt, bool first, Rebind *tx) {
   const auto cards = cards_;
   auto allocate = [&](uint32_t card, uint64_t bytes) {
-    Allocation block(static_cast<uint8_t *>(rt.alloc_device(card, bytes, alignment)), Free{rt});
+    ze::Allocation block(rt, rt.alloc_device(card, bytes, alignment));
     if (!block || reinterpret_cast<uintptr_t>(block.get()) % alignment)
       throw std::runtime_error("invalid Nano device address");
     device_.push_back(std::move(block));
@@ -456,7 +452,7 @@ void Residency::load_device(ze::Runtime &rt, bool first, Rebind *tx) {
   std::array<uint64_t, 2> before{};
   // O_DIRECT needs pinnable process pages. The driver's host mapping can reject pread with EFAULT.
   auto scratch = tx ? AlignedBuffer{} : aligned_buffer(scratch_bytes);
-  Allocation stage(tx ? nullptr : static_cast<uint8_t *>(rt.alloc_host(slice)), Free{rt});
+  ze::Allocation stage(rt, tx ? nullptr : rt.alloc_host(slice));
   Copies copy;
   for (uint32_t card = 0; card < cards; ++card) {
     before[card] = rt.device_bytes(card);

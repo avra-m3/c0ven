@@ -1170,7 +1170,8 @@ void *Runtime::carve(uint32_t card, size_t bytes, size_t align) {
   const size_t end = offset + bytes;
   if (end > b.backed) {
     const size_t n = (end - b.backed + b.page - 1) / b.page * b.page;
-    vm_map(b.base + b.backed, n, vm_create(card, n));
+    Extent next{b.base + b.backed, card, n, nullptr};
+    restore(next);
     b.backed += n;
   }
   b.used = end;
@@ -1205,8 +1206,14 @@ void Runtime::retire(const Extent &part) {
 }
 
 void Runtime::restore(Extent &part) {
-  part.handle = vm_create(part.dev, part.bytes);
-  if (part.va) vm_map(part.va, part.bytes, part.handle);
+  auto handle = vm_create(part.dev, part.bytes);
+  try {
+    if (part.va) vm_map(part.va, part.bytes, handle);
+  } catch (...) {
+    if (!queue_stuck()) retire({nullptr, part.dev, part.bytes, handle});
+    throw;
+  }
+  part.handle = handle;
 }
 
 }  // namespace engine::ze

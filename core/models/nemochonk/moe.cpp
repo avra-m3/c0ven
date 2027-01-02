@@ -29,6 +29,7 @@
 #include "models/shared/expert_transfer.h"
 #include "models/shared/kernel_layout.h"
 #include "models/shared/event_decode.h"
+#include "ze/allocation.h"
 
 namespace engine::nemochonk {
 namespace {
@@ -86,14 +87,11 @@ struct RouteCounts {
 struct Buffers {
   ze::Runtime &rt;
   uint32_t card;
-  std::vector<void *> ptrs;
+  std::vector<ze::Allocation> ptrs;
   template <class T> T *alloc(size_t n, bool host = false) {
     auto *p = host ? rt.alloc_host(n * sizeof(T)) : rt.alloc_device(card, n * sizeof(T));
-    ptrs.push_back(p);
+    ptrs.push_back({rt, p});
     return static_cast<T *>(p);
-  }
-  ~Buffers() noexcept {
-    for (auto *p : ptrs) rt.release(p, "Nano MoE buffer");
   }
 };
 }  // namespace
@@ -158,7 +156,7 @@ struct Lane {
     if (!split) return;
     if (r.hc.lib.peer_access()) {
       remote = static_cast<float *>(rt.alloc_usm(card, size_t(cap) * (K * D + E) * sizeof(float)));
-      b.ptrs.push_back(remote);
+      b.ptrs.push_back({rt, remote});
     } else {
       // Prompt sends reduced rows; decode sends every rank for at most kRows.
       remote = b.alloc<float>(std::max(cap * (D + E), kRows * (K * D + E)), true);
@@ -757,7 +755,7 @@ void Moe::peer_buffers(PeerBuffers &buffers) {
   impl_->pair->begin();
   for (uint32_t c = 0; c < 2; ++c) {
     auto &lane = impl_->lane(c);
-    buffers.add(c, lane.remote, &lane.b.ptrs);
+    buffers.add(c, lane.remote, lane.b.ptrs);
   }
 }
 

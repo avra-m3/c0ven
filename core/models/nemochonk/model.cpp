@@ -50,6 +50,7 @@
 #include "models/nemochonk/placement.h"
 #include "models/nemochonk/receive.h"
 #include "moe_tile.h"
+#include "ze/allocation.h"
 
 namespace engine::nemochonk {
 uint32_t active_cards(uint32_t limit, uint32_t visible, bool) {
@@ -236,10 +237,9 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     uint32_t *indices = nullptr, *got = nullptr;
     float *logits = nullptr, *values = nullptr, *partial = nullptr;
     FFN::Scratch scratch{};
-    std::vector<void *> device_ptrs;
+    std::vector<ze::Allocation> device_ptrs;
     bool lib_peer_flag = false;
     void release_device(ze::Runtime &rt) {
-      for (void *p : device_ptrs) rt.release(p, "Nano lane device buffer");
       device_ptrs.clear();
       residual = shortcut = block = sum = target = deferred = nullptr;
       draft_hidden[0] = draft_hidden[1] = nullptr;
@@ -1325,7 +1325,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
         for (uint32_t c = 0; c < 2; ++c) {
           auto &lane = lanes[c];
           lane.block = static_cast<uint16_t *>(rt.alloc_usm(c, rows * E * sizeof(uint16_t)));
-          lane.device_ptrs.push_back(lane.block);
+          lane.device_ptrs.push_back({rt, lane.block});
           tx->move.drain.transfer.exchange(*copy->uploads[c], lane.block);
         }
       }
@@ -1536,17 +1536,17 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       d.lib_peer_flag = peer;
       auto bf = [&](size_t n) {
         auto *p = static_cast<uint16_t *>(rt.alloc_device(h.card, n * 2));
-        d.device_ptrs.push_back(p);
+        d.device_ptrs.push_back({rt, p});
         return p;
       };
       auto fp = [&](size_t n) {
         auto *p = static_cast<float *>(rt.alloc_device(h.card, n * 4));
-        d.device_ptrs.push_back(p);
+        d.device_ptrs.push_back({rt, p});
         return p;
       };
       auto u32 = [&](size_t n) {
         auto *p = static_cast<uint32_t *>(rt.alloc_device(h.card, n * 4));
-        d.device_ptrs.push_back(p);
+        d.device_ptrs.push_back({rt, p});
         return p;
       };
       d.residual = bf(rows * 3 * E);
@@ -1565,16 +1565,16 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       if (serve_draft && !dflash_) {
         const uint32_t width = V / rt.ncards();
         d.draft_head = static_cast<uint8_t *>(rt.alloc_device(h.card, shared::mxfp4_head::packed_bytes(width, E)));
-        d.device_ptrs.push_back(d.draft_head);
+        d.device_ptrs.push_back({rt, d.draft_head});
         d.draft_a8 = static_cast<uint8_t *>(rt.alloc_device(h.card, kRows * model_ops::a8_bytes(E)));
-        d.device_ptrs.push_back(d.draft_a8);
+        d.device_ptrs.push_back({rt, d.draft_a8});
         if (!tx)
           shared::mxfp4_head::build_from_bf16(q, lib, h.card, h.trunk().at("output.weight"), d.draft_head, width, E);
       }
       if (!d.block) {
         if (pair && peer) {
           d.block = static_cast<uint16_t *>(rt.alloc_usm(h.card, rows * E * sizeof(uint16_t)));
-          d.device_ptrs.push_back(d.block);
+          d.device_ptrs.push_back({rt, d.block});
         } else {
           d.block = bf(rows * E);
         }
@@ -1599,11 +1599,11 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
         d.partial = fp(rows * E);
         if (first) {
           d.allocate_receives(rt, h.card, peer, d.block, rows * E);
-          if (peer) d.device_ptrs.push_back(d.remote);
+          if (peer) d.device_ptrs.push_back({rt, d.remote});
         } else if (peer) {
           d.embedding = d.block;
           d.remote = static_cast<float *>(rt.alloc_usm(h.card, rows * E * sizeof(float)));
-          d.device_ptrs.push_back(d.remote);
+          d.device_ptrs.push_back({rt, d.remote});
         }
       }
       load.device_bytes[h.card] = rt.device_bytes(h.card);
@@ -2375,8 +2375,8 @@ void Nano::Transition::prepare() {
         if (s.dflash_) s.dflash_->peer_buffers(*buffers);
         for (uint32_t c = 0; c < 2; ++c) {
           auto &lane = s.lanes[c];
-          buffers->add(c, lane.block, &lane.device_ptrs);
-          buffers->add(c, lane.remote, &lane.device_ptrs);
+          buffers->add(c, lane.block, lane.device_ptrs);
+          buffers->add(c, lane.remote, lane.device_ptrs);
           lane.embedding = nullptr;
         }
         buffers->release(s.rt);

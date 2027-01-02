@@ -26,6 +26,7 @@
 #include "models/shared/qwen-family/token_embedding.h"
 #include "quant.h"
 #include "util/cache_dir.h"
+#include "ze/allocation.h"
 
 namespace engine::qwen_family {
 
@@ -589,18 +590,18 @@ unsigned Runtime::loader_threads() {
 // up, both freed before the load sizes anything.
 double Runtime::measure_copy(uint32_t card) {
   constexpr size_t kBytes = 256ull << 20;
-  void *host = rt_->alloc_host(kBytes);
-  void *dev = rt_->alloc_device(card, kBytes);
-  std::memset(host, 1, kBytes);
+  ze::Allocation host(*rt_, rt_->alloc_host(kBytes));
+  ze::Allocation dev(*rt_, rt_->alloc_device(card, kBytes));
+  std::memset(host.get(), 1, kBytes);
   ze::List l(*rt_, card, ze::List::immediate, true);
-  l.copy(dev, host, kBytes);
+  l.copy(dev.get(), host.get(), kBytes);
   l.synchronize();
   const auto t0 = std::chrono::steady_clock::now();
-  for (int i = 0; i < 4; i++) l.copy(dev, host, kBytes);
+  for (int i = 0; i < 4; i++) l.copy(dev.get(), host.get(), kBytes);
   l.synchronize();
   const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  rt_->free(dev);
-  rt_->free(host);
+  rt_->free(dev.release());
+  rt_->free(host.release());
   const double rate = 4.0 * kBytes / s;
   std::fprintf(stderr, "engine: card %u's copy engine reads pinned host memory at %.1f GB/s\n", card, rate / 1e9);
   return rate;

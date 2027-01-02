@@ -10,14 +10,10 @@
 #include "models/shared/align.h"
 #include "models/shared/kernel_layout.h"
 #include "ze/library.h"
+#include "ze/allocation.h"
 
 namespace engine::nemochonk {
 namespace {
-
-struct Release {
-  ze::Runtime &rt;
-  void operator()(uint8_t *p) const { rt.release(p, "Pixtral scratch"); }
-};
 
 // A failed append can leave either immediate list reading the image buffers.
 struct Drain {
@@ -64,12 +60,11 @@ std::vector<uint16_t> PixtralDevice::encode(const Pixtral &t, const shared::Visi
   if (available < bytes || rt.device_bytes(0) > available - bytes) return {};
   if (ze::queue_stuck()) throw std::runtime_error("cannot encode an image on a stuck queue");
 
-  using Buffer = std::unique_ptr<uint8_t, Release>;
-  Buffer device(nullptr, Release{rt}), host(nullptr, Release{rt});
+  ze::Allocation device(rt), host(rt);
   const auto io = shared::align256(std::max(2ull * n * pitch, 2ull * rows * e));
   try {
-    device.reset(static_cast<uint8_t *>(rt.alloc_device(0, bytes)));
-    host.reset(static_cast<uint8_t *>(rt.alloc_host(io + angles + 256)));
+    device.reset(rt.alloc_device(0, bytes));
+    host.reset(rt.alloc_host(io + angles + 256));
   } catch (const std::runtime_error &error) {
     if (ze::queue_stuck()) throw;
     std::fprintf(stderr, "engine: Pixtral scratch unavailable: %s; using CPU\n", error.what());

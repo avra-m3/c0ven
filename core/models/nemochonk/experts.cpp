@@ -10,6 +10,7 @@
 #include "moe_tile.h"
 #include "quant.h"
 #include "step/width.h"
+#include "ze/allocation.h"
 
 namespace engine::nemochonk {
 namespace {
@@ -24,15 +25,10 @@ constexpr size_t metadata(size_t jobs) {
 }  // namespace
 
 struct Experts::Scratch {
-  struct Free {
-    ze::Runtime &rt;
-    void operator()(uint8_t *p) const noexcept { rt.release(p, "Nano expert scratch"); }
-  };
-
   ze::Library &lib;
   uint32_t card, max_rows, capacity, local_hidden;
   uint64_t slot_stride;
-  std::unique_ptr<uint8_t, Free> host, device;
+  ze::Allocation host, device;
 
   void fused_tiles(ze::List &list, const uint8_t *cache, const void *tiles, const uint32_t *num, uint32_t count,
                    const uint32_t *asg, const void *packed, float *output) {
@@ -71,9 +67,8 @@ struct Experts::Scratch {
   Scratch(ze::Runtime &rt, ze::Library &library, uint32_t id, uint32_t rows, ExpertPartition parts)
       : lib(library), card(id), max_rows(rows), capacity(std::min(rows, chunk_rows) * ranks),
         local_hidden(parts.width(id)), slot_stride(parts.bytes(id)),
-        host(static_cast<uint8_t *>(rt.alloc_host(metadata(1) * rows * ranks)), Free{rt}),
-        device(static_cast<uint8_t *>(rt.alloc_device(
-            id, capacity * local_hidden * (sizeof(float) + sizeof(uint16_t)) + metadata(capacity))), Free{rt}) {}
+        host(rt, rt.alloc_host(metadata(1) * rows * ranks)),
+        device(rt, rt.alloc_device(id, capacity * local_hidden * (sizeof(float) + sizeof(uint16_t)) + metadata(capacity))) {}
 };
 
 Experts::Experts(ze::Runtime &rt, ze::Library &lib, uint32_t card, uint32_t max_rows, bool split, uint32_t cut) {

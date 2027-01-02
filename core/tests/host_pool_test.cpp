@@ -222,7 +222,18 @@ void test_lookup_during_arena_growth() {
   std::jthread swaps([&] {
     for (size_t i = 0; i < 256; i++) EXPECT(pool.alloc_arena_piece(4096, i), "arena growth failed");
   });
-  for (int i = 0; i < 4096; i++) EXPECT(pool.contains(checkpoint->base()), "lost checkpoint during arena growth");
+  for (int i = 0; i < 4096; i++) {
+    EXPECT(pool.contains(checkpoint->base()), "lost checkpoint during arena growth");
+    if (i % 64 == 0) {
+      EXPECT(pool.alloc_slab(HostPoolTag::kv, 4096, 4096), "KV slab allocation failed");
+      pool.release_slab(HostPoolTag::kv);
+    }
+  }
+  try {
+    pool.alloc_slab(HostPoolTag::kv, SIZE_MAX, SIZE_MAX);
+    EXPECT(false, "accepted overflowing slab size");
+  } catch (const std::overflow_error &) {
+  }
 }
 
 void test_budgeted_arena() {

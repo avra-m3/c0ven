@@ -14,6 +14,7 @@
 #include "models/shared/draft_vocab.h"
 #include "models/shared/kernel_layout.h"
 #include "models/shared/trace.h"
+#include "ze/allocation.h"
 
 namespace engine::nemochonk {
 
@@ -46,7 +47,7 @@ struct Dflash::Impl {
   shared::DflashHostBuffers host;
   PromptPlan *packed;
   uint32_t *ids;
-  std::vector<void *> device;
+  std::vector<ze::Allocation> device;
   std::vector<Card> cards;
   std::vector<uint64_t *> ticks;
 
@@ -66,7 +67,6 @@ struct Dflash::Impl {
 
   void release() {
     cards.clear();  // destroy lists before releasing their bound addresses
-    for (void *p : device) rt.release(p, "Nano DFlash 2");
     device.clear();
   }
 
@@ -106,7 +106,7 @@ struct Dflash::Impl {
       ze::List up(rt, c, ze::List::immediate);
       auto upload = [&](const void *src, size_t size) {
         void *p = rt.alloc_device(c, size);
-        device.push_back(p);
+        device.push_back({rt, p});
         if (src) {
           up.copy(p, src, size);
           up.synchronize();
@@ -121,7 +121,7 @@ struct Dflash::Impl {
       d.logits = static_cast<float *>(upload(nullptr, size_t(STEP_MAX_ROWS) * (V / C) * sizeof(float)));
       if (C > 1 && !host.staged) {
         d.peer = static_cast<float *>(rt.alloc_usm(c, 2 * C * batch * sizeof(float)));
-        device.push_back(d.peer);
+        device.push_back({rt, d.peer});
       }
       if (capacity > STEP_MAX_ROWS) {
         const size_t width = std::max(E, 2 * d.nkv * shape.head_dim);
@@ -234,7 +234,7 @@ void Dflash::peer_buffers(PeerBuffers &buffers) {
   for (uint32_t c = 0; c < 2; ++c) {
     auto &d = impl_->cards[c];
     d.block_lists.clear();
-    buffers.add(c, d.peer, &impl_->device);
+    buffers.add(c, d.peer, impl_->device);
   }
 }
 

@@ -14,13 +14,14 @@ namespace engine::nemochonk {
 class PeerBuffers {
  public:
   template <class T>
-  void add(uint32_t card, T *&ptr, std::vector<void *> *owner = nullptr) {
-    void **entry = nullptr;
-    if (owner) {
-      auto it = std::find(owner->begin(), owner->end(), ptr);
-      if (it == owner->end()) throw std::logic_error("unowned Nano peer buffer");
-      entry = &*it;
-    }
+  void add(uint32_t card, T *&ptr, auto &owner) {
+    auto it = std::find_if(owner.begin(), owner.end(), [ptr](const auto &a) { return a.ptr == ptr; });
+    if (it == owner.end()) throw std::logic_error("unowned Nano peer buffer");
+    add(card, ptr, &it->ptr);
+  }
+
+  template <class T>
+  void add(uint32_t card, T *&ptr, void **entry = nullptr) {
     buffers_.push_back({card, ptr, 0, [&ptr, entry](void *p) {
       ptr = static_cast<T *>(p);
       if (entry) *entry = p;

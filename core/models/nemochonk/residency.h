@@ -2,7 +2,6 @@
 #pragma once
 
 #include <array>
-#include <ze_api.h>
 #include <map>
 #include <unordered_map>
 #include <memory>
@@ -16,13 +15,10 @@
 #include "models/shared/expert_movement.h"
 #include "models/shared/kv_vm.h"
 #include "util/host_pool.h"
+#include "ze/allocation.h"
 
 namespace engine {
 struct LoadInfo;
-}
-
-namespace engine::ze {
-class Runtime;
 }
 
 namespace engine::nemochonk {
@@ -141,12 +137,7 @@ class Residency {
   std::map<std::string, TrunkLayout> trunk_parts_;
   std::array<uint64_t, 4> expert_strides_{};
   std::vector<LayerPlan> layer_plans_;
-  struct Free {
-    ze::Runtime &rt;
-    void operator()(uint8_t *p) const noexcept;
-  };
-  using Allocation = std::unique_ptr<uint8_t, Free>;
-  std::vector<Allocation> device_;
+  std::vector<ze::Allocation> device_;
   std::shared_ptr<ExpertArena> host_;
   HostPool &pool_;
   cpu::Arena &arena_;

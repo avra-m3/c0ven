@@ -18,6 +18,7 @@
 #include "models/shared/checkpoints.h"
 #include "models/shared/kv_stream.h"
 #include "models/shared/scratch_layout.h"
+#include "ze/allocation.h"
 
 namespace engine::nemochonk {
 namespace {
@@ -132,18 +133,7 @@ struct Plans {
   uint32_t counts[gdp_tile / 8];
 };
 
-struct Allocation {
-  ze::Runtime &rt;
-  void *ptr;
-  ~Allocation() {
-    if (!ptr || ze::queue_stuck()) return;
-    try {
-      rt.free(ptr);
-    } catch (...) {
-      // A failed release must not mask the original device error during unwinding.
-    }
-  }
-};
+using ze::Allocation;
 
 struct Card {
   GDP gdp;
