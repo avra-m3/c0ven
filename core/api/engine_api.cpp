@@ -595,12 +595,14 @@ struct engine_ctx {
     if (++shared_choices % engine::kSharedCheck == 0)
       return engine::even_drafts(n, engine::kSharedDrafts, engine::kEvenRows, draft_max, first);
     std::vector<engine::DraftOdds> odds;
+    odds.reserve(n);
     for (const StepIn &r : rows) odds.push_back(slots[r.slot].odds);
     auto fits = [&](const std::vector<uint32_t> &d) {
-      std::vector<StepIn> next;
+      std::array<StepIn, STEP_MAX_ROWS> next;
+      uint32_t count = 0;
       for (uint32_t i = 0; i < n; i++)
-        for (uint32_t j = 0; j <= d[i]; j++) next.push_back({rows[i].slot, rows[i].pos + 2 * STEP_MAX_RUN - j});
-      return model->step_fits(next.data(), (uint32_t)next.size());
+        for (uint32_t j = 0; j <= d[i]; j++) next[count++] = {rows[i].slot, rows[i].pos + 2 * STEP_MAX_RUN - j};
+      return model->step_fits(next.data(), count);
     };
     const auto &times = shared_times[adaptive_depth && n <= ENGINE_MAX_STEP_SLOTS ? n : 0];
     engine::SharedChoice c = engine::choose_shared_drafts(odds, draft_max, STEP_MAX_ROWS, times.window,
@@ -697,7 +699,7 @@ struct engine_ctx {
   // Reads the piece's tokens from its slot. False when there is nothing to read: the slot is gone or done, or its next
   // cell has no page (it stalls). Runs on the engine thread.
   bool prepare_piece(engine_prompt_piece pc, uint32_t window, Piece &pi) {
-    std::lock_guard<std::mutex> lk(mu);
+    std::unique_lock lk(mu);
     if (pc.slot >= slots.size()) return false;
     Slot &sl = slots[pc.slot];
     if (!sl.used || sl.reset_due || sl.done || sl.fed >= sl.prompt.size()) return false;
@@ -730,6 +732,19 @@ struct engine_ctx {
     const uint32_t nn = std::min(left - n, pc.tokens ? std::min(pc.tokens, info.prompt_chunk) : info.prompt_chunk);
     if (!pi.windowed && nn > window)
       pi.next.assign(sl.prompt.begin() + pos0 + n, sl.prompt.begin() + pos0 + n + nn);
+    if (drafter) {
+      // Only the engine thread uses the index. Admission can replace the slot while it grows.
+      auto lookup = std::move(sl.lookup);
+      std::vector<int32_t> prefix;
+      if (lookup.indexed() < pos0)  // a checkpoint or individual forced rows
+        prefix.assign(sl.tokens.begin() + lookup.indexed(), sl.tokens.end());
+      lk.unlock();
+      lookup.append(prefix);
+      lookup.append(pi.toks);
+      lk.lock();
+      if (!current({pi.slot, pi.incarnation})) return false;
+      sl.lookup = std::move(lookup);
+    }
     return true;
   }
 
@@ -771,7 +786,6 @@ struct engine_ctx {
       sl.clear_drafts();
       return;
     }
-    if (drafter) sl.lookup.index(sl.tokens);
     emit({ENGINE_EVENT_PROMPT, pi.slot, kNoToken, sl.fed});
     if (sl.fed == sl.prompt.size()) {
       prompt_ended = true;
