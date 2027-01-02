@@ -1,19 +1,31 @@
-"""Reading the timing records, and the scheduler's cost model (DESIGN.md, section 7; ADR-0017).
-
-The core records, the control plane reports: records are drained with `read_timing` and summed here. The cost model
-is what ADR-0017's time slices need: the measured time of a decode step, and of a prompt chunk as a fixed part and a
-part per row, for each of the two ways the core stages a chunk's experts (ADR-0069).
-"""
+"""The timing records and the scheduler's cost model (DESIGN.md, section 7; ADR-0017)."""
 
 from __future__ import annotations
 
 import math
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 
-from engine.api.interface import PROMPT_RUNS, WINDOW_ROWS, TimingRecords, TimingStage
+from engine.api.interface import PROMPT_RUNS, TIMING_DTYPE, WINDOW_ROWS, TimingRecords, TimingStage
+
+
+class TimingHistory(deque[tuple[int, int, int, int]]):
+    """Start and duration in nanoseconds, plan number and prompt rows. A full history drops the oldest."""
+
+    def __init__(self) -> None:
+        super().__init__(maxlen=1 << 16)
+
+    def read(self, limit: int) -> TimingRecords:
+        """Drain at most limit records in order. A negative limit raises ValueError."""
+        n = min(limit, len(self))
+        out = np.zeros(n, dtype=TIMING_DTYPE)
+        for i in range(n):
+            start, duration, plan, rows = self.popleft()
+            out[i] = (start, duration, plan, TimingStage.STEP, 0, rows, 0)
+        return out
 
 
 @dataclass(slots=True)
@@ -234,33 +246,3 @@ class CostModel:
         fit = int(((STRETCH * budget_ms if aim_ms is None else aim_ms) - self.chunk_ms) / row_ms)
         rows = min(whole, max(1, fit, min(math.ceil(even), whole // 2)))
         return wanted if wanted - rows < self.window_rows() else rows
-
-
-@dataclass(frozen=True, slots=True)
-class StageSummary:
-    stage: TimingStage
-    records: int
-    total_ms: float
-    median_us: float
-    p99_us: float
-
-
-def summarise(records: TimingRecords) -> list[StageSummary]:
-    """Records per stage: count, total and percentiles of their durations."""
-    out: list[StageSummary] = []
-    stages = records["stage"]
-    durations = records["duration"].astype(np.float64)
-    for stage in TimingStage:
-        d = durations[stages == stage]
-        if d.size == 0:
-            continue
-        out.append(
-            StageSummary(
-                stage,
-                int(d.size),
-                float(d.sum()) / 1e6,
-                float(np.median(d)) / 1e3,
-                float(np.percentile(d, 99)) / 1e3,
-            )
-        )
-    return out

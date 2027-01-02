@@ -247,10 +247,7 @@ class EngineFacts:
     checkpoints: int
     experts_cached: int
     vram_used: tuple[int, ...]
-    vram_free: tuple[int, ...]
     host_pinned: int
-    timing_fd: int
-    """The memfd of the timing region, for the attach tool (DESIGN.md, section 7); -1 if none."""
     version: str
     image_tokens_max: int = 0
     """The most tokens an image may have; 0: no images."""
@@ -568,15 +565,7 @@ class TimingStage(IntEnum):
     """What a timing record measures: its `stage` field."""
 
     STEP = 0
-    """A whole step on the cards; `aux` its prompt rows."""
-    CARD_WORK = 1
-    EXCHANGE = 2
-    CPU_MISS = 3
-    FLAG_WAIT = 4
-    NGRAM = 5
-    """The host's n-gram rows for the next step (DESIGN.md, section 2)."""
-    SUBMIT = 6
-    POLL = 7
+    """One timed pass. The aux field counts prompt rows."""
 
 
 class Engine(Protocol):
@@ -611,7 +600,10 @@ class Engine(Protocol):
         as one the core has answered. Raises EngineError as `load_pages`."""
         ...
 
-    def read_timing(self, max_records: int = 4096) -> TimingRecords: ...
+    def read_timing(self, max_records: int = 4096) -> TimingRecords:
+        """Remove up to max_records from bounded history, oldest first. A negative limit raises ValueError."""
+        ...
+
     def stats(self) -> EngineStats:
         """The counters since open, awake or asleep."""
         ...

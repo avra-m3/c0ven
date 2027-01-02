@@ -483,7 +483,8 @@ weights in RAM, so a wake reads only the cards' part of the model again
 
 The core keeps its last 4,096 timing records, one for each prompt piece, decode step or draft round, with its rows
 and the experts the CPU computed, and one for the draft pass after a plan's step or round (rows 0). `engine_read_timing` takes them out. The core stores only these small binary
-records. Python adds them up and formats them.
+records. Python adds the times for each queued plan and keeps a bounded history for tools
+([ADR-0147](adr/0147-drain-timing.md)).
 
 The core also keeps counters since open, `engine_stats` in [`include/engine_api.h`](../include/engine_api.h): plans
 and the engine thread's time in them; prompt chunks and windowed pieces with their rows and time; decode steps that
@@ -568,9 +569,6 @@ estimates. The protocol's
 `PP` and `DONE` lines carry each request's prompt and decode times.
 
 `Options::trace` in the core times every kernel of a prompt chunk's or a decode step's lists, for tests and tools.
-
-`tools/attach.py` reads a shared timing region that no backend provides yet, so it cannot attach to a running engine
-([ADR-0027](adr/0027-the-c-abi-as-the-core-was-optimised.md), item 10).
 
 In a container, `gdb` can debug the engine only when it starts it, unless the container has `CAP_SYS_PTRACE` or
 `ptrace_scope` is 0. Debugging kernels on the card, with Intel's GDB through Level Zero's debug API, needs the

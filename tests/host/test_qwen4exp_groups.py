@@ -324,9 +324,7 @@ def test_scheduler_uses_facts_page_classes_for_three_cards() -> None:
         checkpoints=4,
         experts_cached=256,
         vram_used=(1, 1, 1),
-        vram_free=(),
         host_pinned=0,
-        timing_fd=-1,
         version="test",
         page_classes=2,
     )

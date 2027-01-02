@@ -38,14 +38,11 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol
 
-import numpy as np
-
 import protocol
 from engine.api import abi
 from engine.api.interface import (
     MAX_PAGE_CHANGES,
     NO_SLOT,
-    TIMING_DTYPE,
     WINDOW_ROWS,
     EngineError,
     EngineFacts,
@@ -63,9 +60,9 @@ from engine.api.interface import (
     SlotStats,
     StepPlan,
     TimingRecords,
-    TimingStage,
 )
 from engine.host import Card, cpuinfo
+from engine.timing import TimingHistory
 
 log = logging.getLogger("engine.native")
 
@@ -389,9 +386,6 @@ class _Queued:
     chunks: int = 0
 
 
-TIMING_KEPT = 1 << 16
-
-
 class NativeEngine:
     def __init__(self, path: Path | None = None, *, core: Core | None = None, pipeline: int = 2) -> None:
         self._core: Core = core if core is not None else CtypesCore(path)
@@ -416,7 +410,7 @@ class NativeEngine:
         self._window_rows = 0
         """The last plan's window_rows, likewise."""
         self._events: deque[Event] = deque()
-        self._timing: deque[tuple[int, int, int, int]] = deque(maxlen=TIMING_KEPT)
+        self._timing = TimingHistory()
 
     @property
     def info(self) -> abi.CInfo:
@@ -579,13 +573,11 @@ class NativeEngine:
             checkpoints=info.checkpoints,
             experts_cached=info.experts_per_layer,
             vram_used=tuple(int(info.device_bytes[i]) for i in range(info.cards)),
-            vram_free=(),
             placement=tuple(
                 {field[0]: int(getattr(info.placement[i], field[0])) for field in abi.CPartition._fields_}
                 for i in range(info.cards)
             ),
             host_pinned=int(info.arena_bytes),
-            timing_fd=-1,
             version=f"core-abi{info.api_version}",
             image_tokens_max=int(info.image_tokens_max),
             image_layout=self._image_layout,
@@ -803,12 +795,7 @@ class NativeEngine:
 
     def read_timing(self, max_records: int = 4096) -> TimingRecords:
         self._collect_timing()
-        n = min(max_records, len(self._timing))
-        out = np.zeros(n, dtype=TIMING_DTYPE)
-        for i in range(n):
-            start, duration, plan, rows = self._timing.popleft()
-            out[i] = (start, duration, plan, TimingStage.STEP, 0, rows, 0)
-        return out
+        return self._timing.read(max_records)
 
     def stats(self) -> EngineStats:
         if self._info is None:

@@ -414,14 +414,6 @@ file has counts for every routed layer, placement breaks ties by expert ID.
 Set `ENGINE_TRACE=1` for per-kernel prompt timings. Native callers set `Options::trace` and read
 `prompt_trace`, `step_trace` or `df_trace` with the card ordinal.
 
-### The timeline
-
-`tools/attach.py` reads a running engine's timing rings into a Perfetto timeline. It runs in the engine's
-container. The engine's `INFO` line gives its pid and the timing region's fd, and the tool's docstring has the
-command. The tool expects a shared timing region that no backend provides: both report `timing_fd=-1`, and the core
-hands out timing records through `engine_read_timing` instead
-([DESIGN.md, section 7](DESIGN.md#7-timing-and-debugging)).
-
 ## Releases
 
 The version is in [`VERSION`](../VERSION), and nowhere else ([ADR-0042](adr/0042-version-numbers.md)). Each pull

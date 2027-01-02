@@ -22,13 +22,10 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-
 from engine.api.interface import (
     NO_SLOT,
     PAGE_CELLS,
     PROMPT_RUNS,
-    TIMING_DTYPE,
     WINDOW_ROWS,
     EngineError,
     EngineFacts,
@@ -45,6 +42,7 @@ from engine.api.interface import (
     StepPlan,
     TimingRecords,
 )
+from engine.timing import TimingHistory
 
 type Script = Callable[[Sequence[int]], int]
 """Given a slot's tokens so far (prompt and generated), the next token."""
@@ -133,7 +131,7 @@ class MockEngine:
         self._checkpoints: dict[int, _Checkpoint] = {}
         self._queue: deque[StepPlan | _Op] = deque()
         self._events: deque[Event] = deque()
-        self._timing: list[tuple[int, int, int, int]] = []
+        self._timing = TimingHistory()
         self._stats = EngineStats()
         self._t0 = time.monotonic_ns()
         self._step = 0
@@ -196,9 +194,7 @@ class MockEngine:
             checkpoints=config.checkpoints,
             experts_cached=config.experts_cached,
             vram_used=(),
-            vram_free=(),
             host_pinned=0,
-            timing_fd=-1,
             version="mock",
             fetch_rows=self._fetch_rows,
         )
@@ -319,18 +315,14 @@ class MockEngine:
         return SlotStats() if s is None else SlotStats(steps=s.steps)
 
     def read_timing(self, max_records: int = 4096) -> TimingRecords:
-        rows = self._timing[:max_records]
-        del self._timing[:max_records]
-        out = np.zeros(len(rows), dtype=TIMING_DTYPE)
-        for i, (t, duration, step, aux) in enumerate(rows):
-            out[i] = (t, duration, step, 0, 0, aux, 0)
-        return out
+        return self._timing.read(max_records)
 
     def close(self) -> None:
         self._config = None
         self._asleep = False
         self._slots.clear()
         self._queue.clear()
+        self._timing.clear()
 
     def queue_stuck(self) -> bool:
         return False

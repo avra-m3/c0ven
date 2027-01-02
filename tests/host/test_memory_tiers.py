@@ -237,9 +237,7 @@ def test_qwen4exps_fit_report_is_what_it_was():
         checkpoints=8,
         experts_cached=389,
         vram_used=(),
-        vram_free=(),
         host_pinned=13 * GIB,
-        timing_fd=-1,
         version="t",
         host_read_bytes_per_s=32.7e9,
         loader_threads=8,
@@ -534,9 +532,7 @@ def test_the_report_after_a_load_holds_the_tiers(monkeypatch: pytest.MonkeyPatch
         checkpoints=0,
         experts_cached=40,
         vram_used=(),
-        vram_free=(),
         host_pinned=GIB,
-        timing_fd=-1,
         version="t",
     )
     rows = {r.key: r for r in report(the_host, [card, card], p, 2, facts)[0]}

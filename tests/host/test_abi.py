@@ -46,7 +46,6 @@ def test_sizes_from_the_header():
     assert ctypes.sizeof(abi.CImage) == 24
     assert ctypes.sizeof(abi.CStats) == 8 * 64
     assert ctypes.sizeof(abi.CSlotStats) == 8 * 7
-    assert ctypes.sizeof(abi.CTimingRing) == 32
 
 
 def test_against_the_core():

@@ -472,7 +472,6 @@ def serve(
             "checkpoints": str(facts.checkpoints),
             "experts_cached": str(facts.experts_cached),
             "pid": str(os.getpid()),
-            "timing_fd": str(facts.timing_fd),
             "image_tokens_max": str(facts.image_tokens_max),
             "image_patch_side": str(layout.side),
             "image_merge": str(layout.merge),
