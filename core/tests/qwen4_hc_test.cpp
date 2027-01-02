@@ -326,6 +326,18 @@ int main() {
       L.copy(got_outb.data(), doutb, got_outb.size() * sizeof(uint16_t));
       L.synchronize();
 
+      // Qwen4Exp keeps p_hc_norm's scalar columns and reduction tree, including the rounding of each partial.
+      if (embd == 2560) {
+        L.copy(drr, init_rr.data(), init_rr.size() * sizeof(float));
+        L.copy(doutb, init_outb.data(), init_outb.size() * sizeof(uint16_t));
+        L.launch(lib.get(card, module, "p_hc_norm"), {dR, dgamma, pp, drr, doutb, r0, r1}, Q_HC, r1 - r0, 1, 256);
+        L.copy(init_rr.data(), drr, init_rr.size() * sizeof(float));
+        L.copy(init_outb.data(), doutb, init_outb.size() * sizeof(uint16_t));
+        L.synchronize();
+        EXPECT(got_rr == init_rr, "Qwen4Exp fused and standalone RMS scales differ");
+        EXPECT(got_outb == init_outb, "Qwen4Exp fused and standalone BF16 rows differ");
+      }
+
       for (size_t i = 0; i < got_R.size(); i++) {
         EXPECT(std::fabs(got_R[i] - ref_R[i]) <= 1e-6f, "p_hc_combine_norm R[%zu]: got %g ref %g", i, got_R[i],
                ref_R[i]);

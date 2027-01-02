@@ -43,6 +43,7 @@ __kernel void p_hc_init(__global const float *e, __global const PromptPlan *pp, 
 
 // The four streams' RMS norms of R[t], as bf16 for the bf16 products: outb[t][s] = R[t][s] * rr[t][s] * gamma[s],
 // with rr[t][s] = 1 / rms kept for p_hc_mix. Groups (Q_HC, r1 - r0), 256.
+__attribute__((intel_reqd_sub_group_size(32)))
 __kernel void p_hc_norm(__global const float *in, __global const float *gamma, __global const PromptPlan *pp,
                         __global float *rr, __global ushort *outb, uint r0, uint r1) {
   __local float red[64];
@@ -118,14 +119,17 @@ __kernel void p_hc_combine(__global const half *p0, __global const half *p1, __g
     R[(ulong)t * Q_HC_DIM + s * Q_EMBD + i] += hc_gain(inj[t * Q_HC + s]) * y;
 }
 
-// One group per row reads both partials once for all streams. Keep each model's sum order.
+// One group per row reads both partials once. The scalar layout sums like p_hc_norm.
+// The 2048-column layout groups four adjacent squares per lane before its SIMD16 reduction.
 #if Q_HC != 4 || Q_EMBD % 256
 #error "Prompt hyper-connections need four streams and complete 256-value tiles"
 #endif
-REQD_SG __kernel void p_hc_combine_norm(__global const half *p0, __global const half *p1, __global const float *inj,
-                                        __global const float *gamma, __global const PromptPlan *pp, __global float *R,
-                                        __global float *rr, __global ushort *outb, uint r0, uint r1) {
-  __local float red[Q_HC * 16 + Q_HC];
+enum { HC_LANES = Q_EMBD == 2048 ? 16 : 32, HC_POSTS = 256 / HC_LANES };
+__attribute__((intel_reqd_sub_group_size(HC_LANES)))
+__kernel void p_hc_combine_norm(__global const half *p0, __global const half *p1, __global const float *inj,
+                                __global const float *gamma, __global const PromptPlan *pp, __global float *R,
+                                __global float *rr, __global ushort *outb, uint r0, uint r1) {
+  __local float red[Q_HC * HC_POSTS + Q_HC];
   const uint lid = get_local_id(0), sg = sg_id(), lane = sg_lane(), t = r0 + get_group_id(1);
   OWN_ROW_OR_RETURN(t)
   const ulong row_embd = (ulong)t * Q_EMBD, base = (ulong)t * Q_HC_DIM;
@@ -171,19 +175,19 @@ REQD_SG __kernel void p_hc_combine_norm(__global const half *p0, __global const 
 #endif
   __attribute__((opencl_unroll_hint)) for (uint s = 0; s < Q_HC; s++) {
     const float ps = sg_sum(ss[s]);
-    if (lane == 0) red[s * 16 + sg] = ps;
+    if (lane == 0) red[s * HC_POSTS + sg] = ps;
   }
   barrier(CLK_LOCAL_MEM_FENCE);
   if (sg == 0 && lane < Q_HC) {
     float sum = 0.0f;
-    __attribute__((opencl_unroll_hint)) for (uint k = 0; k < 16; k++) sum += red[lane * 16 + k];
+    __attribute__((opencl_unroll_hint)) for (uint k = 0; k < HC_POSTS; k++) sum += red[lane * HC_POSTS + k];
     const float inv_rms = rsqrt(sum / (float)Q_EMBD + Q_EPS);
-    red[Q_HC * 16 + lane] = inv_rms;
+    red[Q_HC * HC_POSTS + lane] = inv_rms;
     rr[t * Q_HC + lane] = inv_rms;
   }
   barrier(CLK_LOCAL_MEM_FENCE);
   __attribute__((opencl_unroll_hint)) for (uint s = 0; s < Q_HC; s++) {
-    const float r = red[Q_HC * 16 + s];
+    const float r = red[Q_HC * HC_POSTS + s];
 #if Q_EMBD == 2048
     const ulong g_off = ((ulong)s * Q_EMBD) / 4 + lid;
     const float4 g0 = ((__global const float4 *)gamma)[g_off];

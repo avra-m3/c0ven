@@ -93,7 +93,9 @@ docker exec engine-dev bash -c 'cd /src/build && ENGINE_EXPECT_GPUS=2 ctest -L g
 | `ze_smoke_test` | 2 | a kernel runs on every card, and one card waits on another's event |
 | `matvec_test` | 3 | the weight products of every quantised type on random blocks, and of every type the file holds on its rows, against ggml's dequantisation, 1e-5 |
 | `moe_test` | 3 | the decode step's grouped expert products of `moe.cl` equal `matvec.cl`'s bit for bit, for every type `moe.cl` takes on random blocks and every one the file holds on its experts, and every group size |
-| `qwen4_hc_test` | 3 | split prompt activations, single and paired mirrors, router decisions and rank-ordered expert sums |
+| `qwen4_hc_test` | 3 | split prompt activations, single and paired mirrors, router decisions and rank-ordered expert sums. Qwen4Exp's fused RMS scales and BF16 rows match the separate normalisation bit for bit |
+| `gdn_chunk_test` | 3 | Qwen4Exp's chunked DeltaNet against the scalar delta rule and sequential recurrence. Packed runs match single runs exactly. Two rows near an FP16 midpoint check which square rounds first in the output norm |
+| `qwen4_gdn_chunk_test` | 3 | Qwen4's prompt DeltaNet against the scalar delta rule across chunk boundaries |
 | `qwen4_qsa_selection_test` | 3 | both Qwen index policies against a global block sort for one or two ranks, prompt and decode |
 | `qwen_router_test` | 3 | both Qwen routers against host ranks and weights at full and partial widths, prompt scans across tile boundaries and route sums |
 | `nemochonk_kernels_test` | 3 | Nano attention, packing, connections, projections, GDP state and padding, routing and MXFP4 products against scalar references; on Xe-HPG, at most 32 KiB of local memory and no spills for prompt attention |

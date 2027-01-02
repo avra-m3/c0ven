@@ -144,8 +144,9 @@ REQD_SG __kernel void p_gdn_intra_out(__global const half *u16, uint nch, __glob
     if (r_sg >= len) continue;
     float8 out[Q_GDN_D / 16];
     wy_intra(u16, nch, u, wu_stride, nkh, nvh, first, len, raw16, exp_g, r_sg, out);
-    float8 sq = out[0] * out[0];
-    __attribute__((opencl_unroll_hint)) for (uint i = 1; i < Q_GDN_D / 16; ++i) sq += out[i] * out[i];
+    // The second square rounds first. Contracting it instead can move the gated result across an FP16 midpoint.
+    float8 sq = fma(out[0], out[0], out[1] * out[1]);
+    __attribute__((opencl_unroll_hint)) for (uint i = 2; i < Q_GDN_D / 16; ++i) sq = fma(out[i], out[i], sq);
     float8 inv_rms;
     __attribute__((opencl_unroll_hint)) for (uint i = 0; i < 8; ++i)
       inv_rms[i] = rsqrt(sg_sum(sq[i]) / (float)Q_GDN_D + Q_EPS);
