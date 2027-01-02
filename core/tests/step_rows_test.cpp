@@ -284,6 +284,30 @@ void check_hpg_bf16(ze::Runtime &rt, ze::Library &lib, ze::List &L, uint32_t car
     L.copy(dX, hX.data(), hX.size() * 2);
     L.synchronize();
     const auto mv = kernel_layout::select_mv_xmx(lib.arch(card), s.rows, s.K);
+    auto *counts = static_cast<uint32_t *>(rt.alloc_host(2 * sizeof(uint32_t)));
+    counts[0] = 8;
+    counts[1] = 5;
+    auto narrow = [&](uint32_t i, uint32_t tiles) {
+      L.launch(lib.get(card, "common_r8", mv.entry),
+               {dW, s.rows, s.K, s.K, dX + i * 8 * s.K, counts + i, dY + i * 8 * s.stride, s.stride,
+                s.mode, s.scale, s.post_rows, mv.ksplit, s.yb ? dYb + i * 8 * s.post_rows : nullptr},
+               mv.groups_n(s.rows), tiles, 1, mv.local_x);
+    };
+    std::fill_n(dY, y_n, 0.f);
+    std::fill_n(dYb, yb_n, 0);
+    narrow(0, 1);
+    narrow(1, 1);
+    L.synchronize();
+    const std::vector<float> separate(dY, dY + y_n);
+    const std::vector<uint16_t> separate_bf16(dYb, dYb + yb_n);
+    std::fill_n(dY, y_n, 0.f);
+    std::fill_n(dYb, yb_n, 0);
+    narrow(0, 2);
+    L.synchronize();
+    EXPECT(!std::memcmp(dY, separate.data(), y_n * sizeof(float)) &&
+               !std::memcmp(dYb, separate_bf16.data(), yb_n * sizeof(uint16_t)),
+           "%s batched tile or tail differs", mv.entry);
+    rt.free(counts);
     constexpr float sentinel = -12345.0f;
     for (uint32_t ntok : {1u, 5u, 8u, 12u}) {
       plan->nrows = ntok;

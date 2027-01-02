@@ -134,7 +134,7 @@ struct Checkpoints {
   }
 };
 
-size_t draft_cell_bytes(Model &m) {
+size_t cell_bytes(Model &m) {
   const auto width = shared::configured_group_widths(m.info().cards).back();
   const bool indexed = width == 2 || m.pages_per_slot() * KV_PAGE_CELLS > 2048;
   return sizeof(uint16_t) * (width * 2 * 256 + (indexed ? 128 : 0));
@@ -156,7 +156,7 @@ void prompt_windows(Model &m, Trace &trace) {
     if (last) trace.record({batch.back()});
     m.commit(0, pos, n);
     pos += n;
-    if (m.drafter()) require(nemochonk::draft_cells(m, 0).size() == (pos - 1) * draft_cell_bytes(m), "missing prompt pairs");
+    if (m.drafter()) require(nemochonk::draft_cells(m, 0).size() == (pos - 1) * cell_bytes(m), "missing prompt pairs");
   }
   Checkpoints cp{m};
   const auto expected = cp.save(0, pos);
@@ -715,7 +715,7 @@ ReplayRun serving_drafts(Model &m, Trace *trace) {
     ConfirmedRun run{seq[s], 0, 4, anchor[s]};
     DraftRequest request{seq[s], 4, anchor[s], 3};
     auto stalled = draft->advance({RowSource::prompt, 0, rows}, {&run, 1}, {&request, 1}, sampler);
-    require(stalled.at(0).tokens.empty() && nemochonk::draft_cells(m, s).size() == 4 * draft_cell_bytes(m),
+    require(stalled.at(0).tokens.empty() && nemochonk::draft_cells(m, s).size() == 4 * cell_bytes(m),
             "unmapped draft or missing confirmed pair");
     m.set_pages(s, 1, pages.data() + 1, 5);
   }
@@ -865,7 +865,7 @@ void windows(Model &m, Trace &trace, const char *path, uint32_t slots) {
       if (i == accept) {
         r.accepted = cp.save(r.slot, row.pos + 1);
         r.cells = target_cells(m, r.slot);
-        require(r.cells.size() == size_t(row.pos + 1) * 8 * (4 * 256 + 128) * 2, "valid cell bytes");
+        require(r.cells.size() == size_t(row.pos + 1) * 8 * cell_bytes(m), "valid cell bytes");
       }
       row = row_after(row, trace.rows[id].front().token);
     }
@@ -993,7 +993,7 @@ struct Replay {
   void check(Model &m, Trace &trace) const {
     State fresh;
     const auto n = uint32_t(tokens.size() - 1);
-    require(residual.size() == n * width && cells.size() == n * (4 * 256 + 128) * 2, "draft replay size");
+    require(residual.size() == n * width && cells.size() == n * cell_bytes(m), "draft replay size");
     const auto start = trace.record(nemochonk::replay_draft(m, residual.data(), tokens.data(), n, fresh), 3);
     require(cells.size() == fresh.size(), "draft replay byte count");
     const auto diff = std::mismatch(cells.begin(), cells.end(), fresh.begin());
@@ -1002,7 +1002,7 @@ struct Replay {
                                " rows, byte " + std::to_string(diff.first - cells.begin()) +
                                ": live " + std::to_string(*diff.first) + ", replay " + std::to_string(*diff.second));
     for (size_t j = 0; j < 3; ++j) trace.comparisons.emplace_back(predictions[j], start + j);
-    std::printf("full replay rows=%u live_bytes=%zu both K/V replicas and striped index exact\n", n, cells.size());
+    std::printf("full replay rows=%u live_bytes=%zu K/V and index exact\n", n, cells.size());
   }
 };
 
@@ -1026,7 +1026,7 @@ void histories(Model &m, Trace &trace, const char *path) {
   Model::PromptRun first{0, 0, tokens.data(), 2020, -1, -1, -1};
   trace.record(m.prompt_runs(&first, 1));
   runs[0].append(trace, first.n, tokens.data(), first.n);
-  require(draft_cells(m, 0).size() == 2019 * draft_cell_bytes(m), "missing early prompt pairs");
+  require(draft_cells(m, 0).size() == 2019 * cell_bytes(m), "missing early prompt pairs");
   Model::PromptRun pieces[]{{1, 0, tokens.data(), 27, -1, -1, -1},
                             {0, 2020, tokens.data() + 2020, 27, -1, -1, -1}};
   trace.record(m.prompt_runs(pieces, 2), 2);
@@ -1163,7 +1163,7 @@ void histories(Model &m, Trace &trace, const char *path) {
   const uint32_t index = 3;
   trace.record(nemochonk::native_draft(m).mtp_catchup(&final, 1, {0}, &index));
   invalid([&] { nemochonk::native_draft(m).mtp_draft(0, 2056, 1, 0); });
-  require(draft_cells(m, 0).size() == 2056 * draft_cell_bytes(m), "context end");
+  require(draft_cells(m, 0).size() == 2056 * cell_bytes(m), "context end");
   std::puts("checkpoint, aligned/partial copy, reset, reuse, isolation, unmapped and context limits OK");
   m.reset_slot(0);
   m.set_pages(0, 0, a.data(), pages);

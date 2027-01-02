@@ -855,23 +855,24 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
         // Only the target has three streams. The previous draft already includes mtp_norm.
         q.copy(d.norm, d.draft_hidden[(depth - 1) % 2], bytes);
       }
+      const auto *w = reinterpret_cast<const uint16_t *>(h.trunk().at("mtp_linear.weight"));
+      // Batch the same split-K dot per eight-row tile. A single concatenated dot changes the BF16 sum.
+      auto project = [&](const uint16_t *matrix, uint32_t stride, const uint16_t *x, float *out) {
+        const auto mv = kernel_layout::select_mv_xmx(lib.arch(h.card), E, E, 4u);
+        q.launch(lib.get(h.card, "common_r8", mv.entry),
+                 {matrix, E, E, stride, x, d.counts, out, E, 0u, 1.f, E, mv.ksplit, nullptr},
+                 mv.groups_n(E), (n + 7) / 8, 1, mv.local_x);
+      };
       if (!pair) {
         h.rms(q, n, d.residual, "mtp_norm_e", d.block);
         h.rms(q, n, d.norm, "mtp_norm_h", d.collapsed);
-        const auto *w = reinterpret_cast<const uint16_t *>(h.trunk().at("mtp_linear.weight"));
-        for (uint32_t r = 0; r < n; r += 8) {
-          const uint32_t live = std::min(8u, n - r);
-          const uint32_t at = replay ? r * E : 0;
-          for (uint32_t i = 0; i < 2; ++i) {
-            const auto *x = (i ? d.collapsed : d.block) + r * E;
-            const auto mv = kernel_layout::select_mv_xmx(lib.arch(0), E, E, 4u);
-            q.launch(lib.get(0, "common_r8", mv.entry),
-                     {w + i * E, E, E, 2 * E, x, d.counts + r / 8, (i ? d.remote : d.partial) + at,
-                      E, 0u, 1.f, E, mv.ksplit, nullptr}, mv.groups_n(E), 1, 1, mv.local_x);
-          }
-          q.launch(lib.get(0, "common_r8", "sum_pair_bf16_v4"),
-                   {d.partial + at, d.remote + at, d.shortcut + r * E}, live * E / 256, 1, 1, 64);
-        }
+        // Each residual holds three BF16 streams. The live draft needs only the first shortcut stream.
+        // Replay keeps the inputs for the trace and has its own full-size partials.
+        auto *embedding = replay ? d.partial : reinterpret_cast<float *>(d.residual);
+        auto *hidden = replay ? d.remote : reinterpret_cast<float *>(d.shortcut + size_t(n) * E);
+        project(w, 2 * E, d.block, embedding);
+        project(w + E, 2 * E, d.collapsed, hidden);
+        q.launch(lib.get(0, "common_r8", "sum_pair_bf16_v4"), {embedding, hidden, d.shortcut}, n * E / 256, 1, 1, 64);
         if (!replay) h.rms(q, n, d.shortcut, "mtp_layers.0.attention_norm", d.norm);
         return;
       }
@@ -889,12 +890,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
                  {h.trunk().at("mtp_linear.weight"), E, E, E, d.block, d.counts, d.partial, E, 0u, 1.f, 4u,
                    none, E, direct}, E / 16, 1, 1, 64);
       } else {
-        const auto mv = kernel_layout::select_mv_xmx(lib.arch(h.card), E, E, 4u);
-        const void *none = nullptr;
-        for (uint32_t r = 0; r < n; r += 8)
-          q.launch(lib.get(h.card, "common_r8", mv.entry),
-                   {h.trunk().at("mtp_linear.weight"), E, E, E, d.block + r * E, d.counts + r / 8,
-                    d.partial + r * E, E, 0u, 1.f, E, mv.ksplit, none}, mv.groups_n(E), 1, 1, mv.local_x);
+        project(w, E, d.block, d.partial);
       }
       if (direct)
         active_pair->reduce_y2(h.card, 1, d.partial, d.remote, d.shortcut, n * E);
@@ -1553,10 +1549,9 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       d.shortcut = bf(rows * 3 * E);
       d.allocate(capacity, bf);
       if (!weights.draft_experts.empty()) {
-        if (!pair) {
-          const size_t partial_rows = trace.is_open() ? rows : kRows;
-          d.partial = fp(partial_rows * E);
-          d.remote = fp(partial_rows * E);
+        if (!pair && trace.is_open()) {
+          d.partial = fp(rows * E);
+          d.remote = fp(rows * E);
         }
         d.target = bf(rows * E);
         d.deferred = bf(slots.size() * E);

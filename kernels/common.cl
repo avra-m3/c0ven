@@ -431,14 +431,19 @@ static inline float mv_sum(__local float red[][8][16], uint m, uint col, uint ks
 // (docs/measurements/MEASUREMENTS.md#2026-11-11-products-read-the-steps-rows). W: N rows ldw apart. W, xb 64-byte
 // aligned; K, ldw multiples of 32. Groups ceil(N / 16), 16 ksplit (ksplit <= 16, K / ksplit a multiple of 16);
 // ksplit sub-groups (or pairs on 8-lane XMX) reduce in order. A tile's sums do not depend on the tiles after it.
+// Group Y selects a STEP_ROWS input/output tile with its own live count. A decode step uses one tile.
 #define MV_TILES (STEP_ROWS / 8)
 #define MV_HALVES (16 / XMX_LANES)
 REQD_XMX_SG __kernel void mv_xmx_bf16(__global const ushort *W, uint N, uint K, uint ldw, __global const ushort *xb,
                                       __global const uint *ntok_p, __global float *y, uint y_stride, uint mode,
                                       float scale, uint post_rows, uint ksplit, __global ushort *yb) {
+  const ulong row0 = (ulong)get_group_id(1) * STEP_ROWS;
+  xb += row0 * K;
+  if (y) y += row0 * y_stride;
+  if (yb) yb += row0 * post_rows;
   __local float red[16][8][16];
   const uint lane = sg_lane(), s = sg_id(), kq = s / MV_HALVES, ch = s % MV_HALVES;
-  const uint n0 = get_group_id(0) * 16 + ch * XMX_LANES, ntok = *ntok_p, tiles = (ntok + 7) / 8;
+  const uint n0 = get_group_id(0) * 16 + ch * XMX_LANES, ntok = min(ntok_p[get_group_id(1)], (uint)STEP_ROWS), tiles = (ntok + 7) / 8;
   const uint kc = K / ksplit, k0 = kq * kc, kend = k0 + kc;
   float8 acc[MV_TILES];
   __attribute__((opencl_unroll_hint)) for (uint t = 0; t < MV_TILES; t++) acc[t] = (float8)0.0f;
@@ -720,10 +725,14 @@ static inline void bf16_row_accum(__global const ushort *wrow, __global const us
 REQD_SG __kernel void mv_bf16_ks_hpg(__global const ushort *W, uint N, uint K, uint ldw, __global const ushort *xb,
                                      __global const uint *ntok_p, __global float *y, uint y_stride, uint mode,
                                      float scale, uint post_rows, uint ksplit, __global ushort *yb) {
+  const ulong row0 = (ulong)get_group_id(1) * STEP_ROWS;
+  xb += row0 * K;
+  if (y) y += row0 * y_stride;
+  if (yb) yb += row0 * post_rows;
   __local float red[STEP_ROWS][16];
   const uint r = get_group_id(0);
   if (r >= N) return;
-  const uint lane = sg_lane(), s = sg_id(), ntok = *ntok_p;
+  const uint lane = sg_lane(), s = sg_id(), ntok = min(ntok_p[get_group_id(1)], (uint)STEP_ROWS);
   const uint kc = K / ksplit, k0 = s * kc, kend = k0 + kc;
   __global const ushort *wrow = W + (ulong)r * ldw;
   float acc[STEP_ROWS];
@@ -748,12 +757,16 @@ REQD_SG __kernel void mv_bf16_ks_hpg(__global const ushort *W, uint N, uint K, u
 REQD_SG __kernel void mv_bf16_hpg(__global const ushort *W, uint N, uint K, uint ldw, __global const ushort *xb,
                                   __global const uint *ntok_p, __global float *y, uint y_stride, uint mode,
                                   float scale, uint post_rows, uint ksplit, __global ushort *yb) {
+  const ulong row0 = (ulong)get_group_id(1) * STEP_ROWS;
+  xb += row0 * K;
+  if (y) y += row0 * y_stride;
+  if (yb) yb += row0 * post_rows;
   (void)ksplit;
   const uint r0 = (get_group_id(0) * get_num_sub_groups() + sg_id()) * 2u;
   if (r0 >= N) return;
   const uint r1 = r0 + 1u;
   const bool has1 = r1 < N;
-  const uint lane = sg_lane(), ntok = *ntok_p;
+  const uint lane = sg_lane(), ntok = min(ntok_p[get_group_id(1)], (uint)STEP_ROWS);
   __global const ushort *wrow0 = W + (ulong)r0 * ldw;
   __global const ushort *wrow1 = has1 ? W + (ulong)r1 * ldw : wrow0;
   float acc0[STEP_ROWS], acc1[STEP_ROWS];
