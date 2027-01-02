@@ -298,8 +298,9 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   std::vector<std::vector<Candidate>> mtp_target_rows(RowSource source, const StepIn *rows, uint32_t n,
                                                       const std::vector<uint32_t> &keep, const uint32_t *from) override;
   MtpScores mtp_drafts(const StepIn *rows, uint32_t n, const uint32_t *src_rows) override;
-  void load_mtp_weights(Card &card);
-  void load_mtp(Card &card, Transition *tx);
+  struct MtpFiles;
+  void load_mtp_weights(Card &card, MtpFiles &files);
+  void load_mtp(Transition *tx);
   std::vector<std::vector<Candidate>> run_mtp(const StepIn *rows, uint32_t n, uint32_t nkeep, bool chain,
                                               uint64_t src_rows);
   std::vector<std::vector<Candidate>> catchup(const StepIn *rows, uint32_t n, const std::vector<uint32_t> &keep,
@@ -308,7 +309,7 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
                             std::span<const DfBlock> blocks) override;
   DfCandidates df_submit(const DfBlock *blocks, uint32_t nblocks);
   void init_dflash(shared::DfFeature feature, Transition *tx);  // DFlash 2's host buffers, when Options::draft_dir holds its files
-  void load_dflash(Card &card, Transition *tx);
+  void load_dflash(Transition *tx);
   void record_df(Card &card, uint32_t width, bool block, uint32_t head_width = 0);
   // Upload the encoder's device weights and bind the prompt regions at load and wake.
   void load_vision(Transition *tx);

@@ -325,12 +325,8 @@ void Runtime::load_cards(bool first, Transition *tx) {
       else tx->transfer.exchange(*card->up, card->xp);
     }
   load_vision(tx);
-  if (mtp_shape_)
-    for (auto &card : cards_)
-      if (card->last()) load_mtp(*card, tx);
-  if (df_on_)
-    for (auto &card : cards_)
-      if (card->last()) load_dflash(*card, tx);
+  if (mtp_shape_) load_mtp(tx);
+  if (df_on_) load_dflash(tx);
   // Swap rounds rewrite the small routing maps independently of the weights.
   // Keep those transfers on the direct USM copy path.
   rt_->end_binding();

@@ -56,8 +56,8 @@ class DflashFile {
   DflashFile(const DflashFile &) = delete;
   DflashFile &operator=(const DflashFile &) = delete;
 
-  // Read `elements` BF16 words for `name` and advise the OS to drop page-cache pages after reading.
-  std::vector<uint16_t> tensor(const std::string &name, size_t elements) const;
+  // Read `elements` BF16 words for `name`. Only the last reader drops the range from the page cache.
+  std::vector<uint16_t> tensor(const std::string &name, size_t elements, bool last = true) const;
 
  private:
   struct Fd {

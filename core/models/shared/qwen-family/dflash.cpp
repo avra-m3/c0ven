@@ -1,6 +1,7 @@
 // DFlash 2: bind target taps, embeddings, group exchanges and the output head to the shared block recorder.
 #include <algorithm>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -64,24 +65,30 @@ void Runtime::init_dflash(shared::DfFeature feature, Transition *tx) {
   dffirst_.assign(opt_.slots, 0);
 }
 
-void Runtime::load_dflash(Card &card, Transition *tx) {
-  card.df = std::make_unique<DfCard>();
-  DfCard &D = *card.df;
-  D.projected = selector.projected;
-  D.load_vocab(df_vocab_, card.vocab0, card.vocab_n,
-               [&](const void *src, size_t bytes) { return upload<uint32_t>(card, src, bytes); });
-  auto put = [&](const void *src, size_t bytes) -> void * { return upload<uint8_t>(card, src, bytes); };
+void Runtime::load_dflash(Transition *tx) {
+  std::optional<shared::DflashFile> file;
+  std::vector<shared::DraftOwner> old;
   if (tx) {
-    std::vector<shared::DraftOwner> old;
     Runtime &source = tx->source;
     for (uint32_t c = 0; c < source.last_width(); ++c) {
       auto &a = source.group_card(source.ngroups() - 1, c);
       old.push_back({*a.df, a.up.get()});
     }
-    shared::df_rebind(D, dfc_.shape, card.c, card.C, opt_.slots, put, *card.up, old, tx->transfer);
   } else {
-    const shared::DflashFile file(opt_.draft_dir, dfc_.shape);
-    shared::df_load_card(D, file, dfc_.shape, card.c, card.C, opt_.slots, put);
+    file.emplace(opt_.draft_dir, dfc_.shape);
+  }
+  for (uint32_t c = 0; c < last_width(); ++c) {
+    auto &card = group_card(ngroups() - 1, c);
+    card.df = std::make_unique<DfCard>();
+    DfCard &D = *card.df;
+    D.projected = selector.projected;
+    D.load_vocab(df_vocab_, card.vocab0, card.vocab_n,
+                 [&](const void *src, size_t bytes) { return upload<uint32_t>(card, src, bytes); });
+    auto put = [&](const void *src, size_t bytes) -> void * { return upload<uint8_t>(card, src, bytes); };
+    if (tx)
+      shared::df_rebind(D, dfc_.shape, c, card.C, opt_.slots, put, *card.up, old, tx->transfer);
+    else
+      shared::df_load_card(D, *file, dfc_.shape, c, card.C, opt_.slots, put);
   }
 }
 
