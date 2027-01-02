@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 539" width="920" height="539" role="img" aria-labelledby="title desc">
-  <title id="title">Time to finish a reply on Intel Arc Pro B60</title>
-  <desc id="desc">Seconds from sending a request to the last output. Writing, math, code, summary: Qwen4-35B-A3B, 1 B60, no drafting: 1.50, 1.51, 1.55, 1.75; Qwen4-35B-A3B, 1 B60, MTP: 1.33, 1.11, 0.98, 1.48; Qwen4-35B-A3B, 1 B60, DFlash 2: 1.24, 0.73, 0.72, 1.22; Qwen4-35B-A3B, 2 B60s, no drafting: 1.15, 1.15, 1.17, 1.33; Qwen4-35B-A3B, 2 B60s, MTP: 0.95, 0.75, 0.72, 1.03; Qwen4-35B-A3B, 2 B60s, DFlash 2: 0.87, 0.51, 0.52, 0.86; Qwen3.8-Flash-Next, 1 B60, no drafting: 3.93, 3.90, 4.48, 5.02; Qwen3.8-Flash-Next, 1 B60, MTP: 3.82, 3.28, 3.86, 4.81; Qwen3.8-Flash-Next, 1 B60, DFlash 2: 2.85, 2.15, 2.33, 3.70; Qwen3.8-Flash-Next, 2 B60s, no drafting: 1.95, 1.93, 2.03, 2.35; Qwen3.8-Flash-Next, 2 B60s, MTP: 1.73, 1.26, 1.16, 1.95; Qwen3.8-Flash-Next, 2 B60s, DFlash 2: 1.44, 0.90, 0.84, 1.77; NemoChonk Nano, 1 B60, no drafting: 4.84, 5.44, 6.14, 7.90; NemoChonk Nano, 1 B60, MTP: 6.47, 6.88, 6.99, 9.68; NemoChonk Nano, 1 B60, DFlash 2: 5.52, 6.29, 6.09, 8.21; NemoChonk Nano, 2 B60s, no drafting: 2.16, 2.57, 2.66, 3.18; NemoChonk Nano, 2 B60s, MTP: 1.85, 1.66, 1.47, 2.60; NemoChonk Nano, 2 B60s, DFlash 2: 1.91, 1.46, 1.39, 2.66. Two-card Nano runs use host memory for transfers.</desc>
+  <title id="title">Time by task on Intel Arc Pro B60: 128-token limit</title>
+  <desc id="desc">Short test: at most 128 output tokens. Seconds from sending a request to the last output. Writing, math, code, summary: Qwen4-35B-A3B, 1 B60, no drafting: 1.50, 1.51, 1.55, 1.75; Qwen4-35B-A3B, 1 B60, MTP: 1.33, 1.11, 0.98, 1.48; Qwen4-35B-A3B, 1 B60, DFlash 2: 1.24, 0.73, 0.72, 1.22; Qwen4-35B-A3B, 2 B60s, no drafting: 1.15, 1.15, 1.17, 1.33; Qwen4-35B-A3B, 2 B60s, MTP: 0.95, 0.75, 0.72, 1.03; Qwen4-35B-A3B, 2 B60s, DFlash 2: 0.87, 0.51, 0.52, 0.86; Qwen3.8-Flash-Next, 1 B60, no drafting: 3.93, 3.90, 4.48, 5.02; Qwen3.8-Flash-Next, 1 B60, MTP: 3.82, 3.28, 3.86, 4.81; Qwen3.8-Flash-Next, 1 B60, DFlash 2: 2.85, 2.15, 2.33, 3.70; Qwen3.8-Flash-Next, 2 B60s, no drafting: 1.95, 1.93, 2.03, 2.35; Qwen3.8-Flash-Next, 2 B60s, MTP: 1.73, 1.26, 1.16, 1.95; Qwen3.8-Flash-Next, 2 B60s, DFlash 2: 1.44, 0.90, 0.84, 1.77; NemoChonk Nano, 1 B60, no drafting: 4.84, 5.44, 6.14, 7.90; NemoChonk Nano, 1 B60, MTP: 6.47, 6.88, 6.99, 9.68; NemoChonk Nano, 1 B60, DFlash 2: 5.52, 6.29, 6.09, 8.21; NemoChonk Nano, 2 B60s, no drafting: 2.16, 2.57, 2.66, 3.18; NemoChonk Nano, 2 B60s, MTP: 1.85, 1.66, 1.47, 2.60; NemoChonk Nano, 2 B60s, DFlash 2: 1.91, 1.46, 1.39, 2.66. Two-card Nano runs use host memory for transfers.</desc>
   <style>
     text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; font-size: 16px; fill: #17342e; font-variant-numeric: tabular-nums; }
     .title { font-size: 24px; font-weight: 700; }
@@ -19,9 +19,9 @@
     }
   </style>
   <rect class="sheet" x="0.5" y="0.5" width="919" height="538" rx="14"/>
-  <text x="24" y="40" class="title" text-anchor="start">Time to finish a reply on Intel Arc Pro B60</text>
+  <text x="24" y="40" class="title" text-anchor="start">Time by task on Intel Arc Pro B60: 128-token limit</text>
   <text x="895" y="38" class="sub" text-anchor="end">C0ven 0.60.4</text>
-  <text x="24" y="67" class="sub" text-anchor="start">Mean seconds from sending a request to the last output. Lower is faster.</text>
+  <text x="24" y="67" class="sub" text-anchor="start">Mean seconds from send to last output, including replies cut short. Lower is faster.</text>
   <path class="rule" d="M24 87L896 87"/>
   <text x="24" y="144" class="label" text-anchor="start">Model</text>
   <text x="260" y="144" class="label" text-anchor="end">Drafting</text>
@@ -198,7 +198,7 @@
   <path class="rule" d="M24 272L896 272"/>
   <path class="rule" d="M24 388L896 388"/>
   <path class="rule" d="M24 505L896 505"/>
-  <text x="24" y="527" class="note" text-anchor="start">25 replies per cell · up to 128 tokens each</text>
+  <text x="24" y="527" class="note" text-anchor="start">25 requests per cell. Darker cells mean longer waits.</text>
   <text x="626" y="527" class="note" text-anchor="end">0 s</text>
   <defs>
     <linearGradient id="scale">

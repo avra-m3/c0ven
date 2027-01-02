@@ -1,20 +1,88 @@
 # Benchmarks
 
-The [benchmark client](../tools/benchmark.py) times a single user on an idle C0ven server. It is optional
-before a pull request. The prompts come with the checkout. No second build or model is needed.
+The [whole-answer tests](#whole-answers) time two everyday requests.
+The [benchmark client](../tools/benchmark.py) runs a separate [short test](#short-replies)
+on one idle C0ven server. Its prompts come with the checkout. The test is optional before a pull request.
 
 ## One or two B60s
 
-The [C0ven 0.60.4 results](measurements/MEASUREMENTS.md#2027-01-01-b60-baselines) compare three settings
-for each model: drafting off, multi-token prediction (MTP) and DFlash 2.
-The [README chart](../README.md#benchmarks) shows throughput across all tasks.
-Each cell below gives the mean time to finish a reply, including the wait for the first token.
+The tests use one or two Intel Arc Pro B60s in [the same PC](measurements/MEASUREMENTS.md#the-test-machine).
+Each model runs with drafting off, with multi-token prediction (MTP) and with DFlash 2.
+The [README](../README.md#benchmarks) shows DFlash 2, the drafter included in the
+[model download](MODEL_FILES.md#getting-the-files).
 
-[![Mean seconds per reply on one and two B60s by model, drafting setting and task. Darker cells mean a longer wait.](images/benchmark-latency.svg)](measurements/MEASUREMENTS.md#2027-01-01-b60-baselines-tasks)
+### Whole answers
 
-With [Nano on one B60](measurements/MEASUREMENTS.md#2027-01-01-b60-baselines-nano), DFlash 2
-shortens the mean wait for the first token compared with drafting off. The mean wait for the
-whole reply is longer.
+The [weekend plan](measurements/MEASUREMENTS.md#2027-01-02-b60-kyoto) starts with a short question.
+The [book summary](measurements/MEASUREMENTS.md#2027-01-02-b60-book) includes the entire novel in each request.
+The tables give the wait for the first text, total time and actual answer length. A model can
+finish sooner by writing less. The tests do not grade the answers.
+
+In the README, both charts use the same time scale. Each bar changes color at the median wait
+for first text and ends at the median total time.
+
+The [engine](#read-the-results) measures reading and writing separately. The chart below shows
+the writing rate after the first token. Models can split the same words into different numbers of tokens.
+
+[![Median output tokens per second and range for the plan and book summary, on one and two B60s with drafting off, MTP and DFlash 2.](images/benchmark-writing.svg)](measurements/MEASUREMENTS.md#2027-01-02-b60-kyoto)
+
+#### Repeat the requests
+
+To repeat the examples, use the [server settings below](#compare-drafting-settings) with
+`--context 49152` in place of `--context 8192`. The measurements use the
+[streaming client in `tools/check.py`](../tools/check.py) on the same machine as the server.
+
+Send one user message per request to `/v1/chat/completions` with no chat history.
+Set `temperature` to 0, `stream` and `stream_options.include_usage` to true, and
+`chat_template_kwargs.enable_thinking` to false ([low effort on Nano](MODEL_FILES.md#nemochonk-nano)).
+Warm up once with “What is the capital of France?” and a limit of 16 tokens. Then set
+`max_tokens` to 4096 and send the following pair five times, one request at a time.
+
+For the weekend plan, send:
+
+> Plan a two-day weekend in Kyoto for two first-time visitors who like gardens, local food and
+> walking. Give a practical morning, afternoon and evening plan for each day. Include how to get
+> around and one rainy-day alternative. Write about 500 words in plain English, without tables.
+
+For the book summary, send:
+
+> Here is the text of Alice’s Adventures in Wonderland by Lewis Carroll.
+>
+> [Book text]
+>
+> Write a summary of about 300 words in plain English for a book club. Cover the beginning, middle and
+> ending of the story. Explain how Alice changes along the way.
+
+Replace `[Book text]` with [Project Gutenberg’s plain text](https://www.gutenberg.org/files/11/11-0.txt)
+of Lewis Carroll’s *Alice’s Adventures in Wonderland*. Use UTF-8 with LF line breaks.
+Start at the line equal to `CHAPTER I.` after the contents. Stop before `THE END`.
+Trim outer whitespace and keep the line breaks inside the book. Leave one blank line on either side
+of the book. The inserted text has SHA-256
+`cc405b17285cfd208b77b40e98a4e4b1f7a2572ed9346493df27297145ab8bd1`.
+
+Start the clock just before sending each request. First text is when the client receives the first
+`delta.content` chunk with a letter or digit. A Markdown heading marker or a reasoning chunk does
+not start the answer. Total time ends when the client reads `[DONE]`. Both times include reading the prompt.
+
+Check for `finish_reason: stop` and zero cached prompt tokens in each stream.
+Read `completion_tokens_per_sec` and `prompt_tokens_per_sec` from `usage` for the writing and
+reading rates.
+Count words in the joined answer text. A word is a run of letters or numbers, including internal
+apostrophes and hyphens. Report the median of each measure and the range over the five replies.
+
+### Short replies
+
+The client limits output to 128 tokens. On the B60s,
+[1,703 of 1,800 replies](measurements/MEASUREMENTS.md#2027-01-01-b60-baselines) stop because of that limit.
+Use these results to compare output rates on a fixed set of prompts.
+
+[![Output tokens per second, including prompt time, with a 128-token limit. One and two B60s with drafting off, MTP and DFlash 2.](images/benchmarks.svg)](measurements/MEASUREMENTS.md#2027-01-01-b60-baselines)
+
+The next chart shows mean time from sending a request to the last output, even when the client
+cuts the answer short. On [one B60 with Nano](measurements/MEASUREMENTS.md#2027-01-01-b60-baselines-nano),
+DFlash 2 gives an earlier first token than drafting off, but the last token arrives later.
+
+[![Mean seconds to the last output by model, card count, drafting setting and task, with a 128-token limit.](images/benchmark-latency.svg)](measurements/MEASUREMENTS.md#2027-01-01-b60-baselines-tasks)
 
 ### Compare drafting settings
 
@@ -45,7 +113,8 @@ For the other settings, replace the last argument:
 For two cards, set `ZE_AFFINITY_MASK=0,1`. For all three two-card Nano runs, also set
 `ENGINE_NO_P2P=1` so the cards [exchange data through host memory](adr/0080-peer-exchanges-fall-back-to-host-memory.md).
 
-Once `/health` returns 200, run the client in a second terminal. The timeout below is for Nano.
+For the [short test](#short-replies), wait for `/health` to return 200. Run the client in a second
+terminal. The timeout below is for Nano.
 Use `--timeout 1200` for the Qwen models.
 
 ```bash

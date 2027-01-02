@@ -38,9 +38,11 @@ The prompts `long-4k` to `long-256k`, `s512`, `s1024` and `s4352` are separate i
 ### Single-user benchmark on B60s
 
 C0ven 0.60.4 ([`f98396f7`](https://github.com/avra-m3/c0ven/commit/f98396f75c7c79be541aa0eb1009f6ef0f9d7295)), Release for
-`zen4` and `bmg-g21`, on [the test machine](#the-test-machine) with Linux 7.0.0-56. Each row uses
-a fresh server and an empty engine cache. The server has one slot, 8,192 tokens of context, reserved
-huge pages and no prompt checkpoints. One card means card 0.
+`zen4` and `bmg-g21`, on [the test machine](#the-test-machine) with Linux 7.0.0-56.
+Each combination of model, card count and drafting setting uses one fresh server for the pair of
+whole-answer tasks and another for the short test. Each server starts with one slot, an empty
+engine cache, reserved huge pages and no prompt checkpoints. One card means card 0.
+The client runs on the same PC. No timed request fails or reuses cached prompt tokens.
 [Server and client commands](../BENCHMARKS.md#compare-drafting-settings).
 
 The files are [Qwen4 UD-Q4_K_XL](../MODEL_FILES.md#qwen4-35b-a3b), Flash-Next IQ3_S and
@@ -51,15 +53,90 @@ The DFlash 2 runs use [model-specific weights](../BENCHMARKS.md#compare-drafting
 On two cards, Nano uses `ENGINE_NO_P2P=1` for every setting. The cards exchange data through host
 memory. With direct transfers on this machine, Nano with DFlash 2 rejects the first prompt.
 Both Qwen models use direct transfers between cards.
+The engine places experts and n-grams automatically. Both tests exclude warm-ups.
 
-The engine places experts and n-grams automatically. With one card, Flash-Next caches 1 GiB of
+#### Whole answers
+
+The [two requests](../BENCHMARKS.md#whole-answers) ask for a weekend plan and a book summary.
+Each server uses 49,152 tokens of context. After one warm-up, the client sends the pair five times
+in that order. All 180 answers stop naturally, with 203 to 911 output tokens each.
+None reaches the 4,096-token limit. System-wide swap writes during a run, including warm-up,
+reach 2,982 MiB. On one card, Flash-Next caches 1 GiB of n-grams in RAM with drafting off
+and none with either drafter. On two cards, it caches 21 GiB with drafting off and 20 GiB
+with either drafter. With MTP on one card, Nano leaves 331.5 MiB of expert weights on disk.
+
+Both times start when the client sends the request. First text is the wait for the first letter
+or digit of the answer. Total includes the entire stream. Words count only the visible answer.
+Output tokens include any reasoning.
+
+Write and Read are the engine’s [generation and prompt rates](../BENCHMARKS.md#read-the-results).
+Each column gives the median and the range of the five runs.
+A single value means all five agree at the precision shown.
+
+##### Weekend plan
+
+A 46-word request asks for about 500 words on a two-day trip to Kyoto. With the chat template,
+the request takes 82 tokens on Qwen4, 71 on Flash-Next and 73 on Nano.
+
+| Model | B60s | Drafting | First text (s) | Total (s) | Words | Write (tokens/s) | Read (tokens/s) | Output tokens | Measured (UTC) |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| <a id="2027-01-02-b60-kyoto"></a>Qwen4-35B-A3B | 1 | Off | 0.11 (0.11–0.12) | 9.47 (8.61–9.84) | 572 (528–604) | 88.0 (87.5–89.6) | 875 (859–876) | 841 (750–859) | [2027-01-02](#2027-01-02-b60-kyoto) |
+| Qwen4-35B-A3B | 1 | MTP | 0.12 (0.11–0.12) | 8.16 (7.46–8.41) | 586 (533–630) | 103.6 (102.4–106.3) | 874 (867–875) | 829 (783–863) | [2027-01-02](#2027-01-02-b60-kyoto) |
+| Qwen4-35B-A3B | 1 | DFlash 2 | 0.11 (0.11–0.13) | 8.07 (7.89–9.18) | 598 (525–648) | 103.0 (97.4–104.5) | 868 (860–870) | 827 (760–897) | [2027-01-02](#2027-01-02-b60-kyoto) |
+| Qwen4-35B-A3B | 2 | Off | 0.07 | 7.21 (7.20–7.24) | 553 | 116.1 (115.7–116.3) | 1,420 (1,390–1,428) | 831 | [2027-01-02](#2027-01-02-b60-kyoto) |
+| Qwen4-35B-A3B | 2 | MTP | 0.07 | 5.66 (5.65–5.69) | 553 | 148.4 (147.6–148.6) | 1,425 (1,388–1,429) | 831 | [2027-01-02](#2027-01-02-b60-kyoto) |
+| <a id="2027-01-01-b60-kyoto-qwen4"></a>Qwen4-35B-A3B | 2 | DFlash 2 | 0.08 | 5.88 (5.87–5.91) | 553 | 142.6 (141.9–142.9) | 1,408 (1,367–1,413) | 831 | [2027-01-01](#2027-01-02-b60-kyoto) |
+| Qwen3.8-Flash-Next | 1 | Off | 0.33 (0.32–0.37) | 17.32 (17.14–18.34) | 585 (572–605) | 45.6 (44.3–46.7) | 219 (197–228) | 788 (749–822) | [2027-01-02](#2027-01-02-b60-kyoto) |
+| Qwen3.8-Flash-Next | 1 | MTP | 0.35 (0.33–0.37) | 14.27 (12.91–15.14) | 586 (559–618) | 58.9 (54.7–60.7) | 211 (201–217) | 801 (764–829) | [2027-01-02](#2027-01-02-b60-kyoto) |
+| Qwen3.8-Flash-Next | 1 | DFlash 2 | 0.35 (0.34–0.36) | 15.21 (14.64–15.46) | 579 (568–624) | 53.8 (51.7–57.4) | 206 (202–216) | 797 (770–836) | [2027-01-02](#2027-01-02-b60-kyoto) |
+| Qwen3.8-Flash-Next | 2 | Off | 0.14 (0.13–0.14) | 11.30 (10.63–13.14) | 603 (552–667) | 71.4 (70.0–71.8) | 540 (531–543) | 796 (750–911) | [2027-01-02](#2027-01-02-b60-kyoto) |
+| Qwen3.8-Flash-Next | 2 | MTP | 0.14 | 7.56 (7.46–7.73) | 581 (538–587) | 103.6 (101.6–104.1) | 536 (525–541) | 774 (745–788) | [2027-01-02](#2027-01-02-b60-kyoto) |
+| Qwen3.8-Flash-Next | 2 | DFlash 2 | 0.14 | 8.53 (8.01–8.69) | 569 (548–589) | 92.1 (90.2–95.2) | 527 (508–536) | 768 (751–788) | [2027-01-02](#2027-01-02-b60-kyoto) |
+| <a id="2027-01-02-b60-kyoto-nano"></a>NemoChonk Nano | 1 | Off | 0.33 (0.33–0.35) | 14.23 (13.98–17.66) | 348 (338–439) | 34.4 (33.8–34.5) | 224 (209–224) | 479 (471–597) | [2027-01-02](#2027-01-02-b60-kyoto) |
+| NemoChonk Nano | 1 | MTP | 0.40 (0.38–0.55) | 21.26 (20.41–24.49) | 338 (327–394) | 22.4 (21.7–22.6) | 186 (151–200) | 464 (452–534) | [2027-01-02](#2027-01-02-b60-kyoto) |
+| NemoChonk Nano | 1 | DFlash 2 | 0.41 (0.33–0.44) | 19.53 (16.35–24.63) | 336 (282–417) | 24.1 (23.9–25.1) | 183 (172–227) | 457 (400–584) | [2027-01-02](#2027-01-02-b60-kyoto) |
+| NemoChonk Nano | 2 | Off | 0.18 (0.17–0.22) | 10.63 (10.46–12.47) | 357 (332–416) | 46.7 (46.1–47.0) | 415 (338–433) | 492 (481–575) | [2027-01-02](#2027-01-02-b60-kyoto) |
+| NemoChonk Nano | 2 | MTP | 0.21 (0.21–0.28) | 16.90 (16.39–18.44) | 358 (343–385) | 29.6 (29.2–30.6) | 356 (269–365) | 504 (477–531) | [2027-01-02](#2027-01-02-b60-kyoto) |
+| NemoChonk Nano | 2 | DFlash 2 | 0.26 (0.20–0.28) | 15.94 (15.63–17.02) | 383 (367–394) | 33.2 (32.7–34.9) | 290 (270–382) | 534 (512–550) | [2027-01-02](#2027-01-02-b60-kyoto) |
+
+##### Book summary
+
+The request includes all 12 chapters of *Alice’s Adventures in Wonderland* (26,545 words) and
+asks for a summary of about 300 words. The request takes 37,859 tokens on Qwen4, 37,848 on Flash-Next and 37,861 on Nano.
+
+| Model | B60s | Drafting | First text (s) | Total (s) | Words | Write (tokens/s) | Read (tokens/s) | Output tokens | Measured (UTC) |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| <a id="2027-01-02-b60-book"></a>Qwen4-35B-A3B | 1 | Off | 9.33 (9.19–9.51) | 13.86 (13.76–14.00) | 285 (281–295) | 79.2 (76.3–82.3) | 4,088 (4,007–4,152) | 361 (353–366) | [2027-01-02](#2027-01-02-b60-book) |
+| Qwen4-35B-A3B | 1 | MTP | 9.21 (9.20–9.23) | 12.66 (12.64–12.89) | 287 (285–290) | 102.6 (97.3–103.3) | 4,144 (4,135–4,146) | 358 (356–369) | [2027-01-02](#2027-01-02-b60-book) |
+| Qwen4-35B-A3B | 1 | DFlash 2 | 9.19 (9.19–9.24) | 12.58 (12.48–12.88) | 286 (276–296) | 101.1 (100.0–107.4) | 4,151 (4,140–4,153) | 349 (346–375) | [2027-01-02](#2027-01-02-b60-book) |
+| Qwen4-35B-A3B | 2 | Off | 5.95 (5.94–5.97) | 9.17 (9.16–9.20) | 291 | 109.0 (108.8–109.1) | 6,419 (6,393–6,430) | 353 | [2027-01-02](#2027-01-02-b60-book) |
+| Qwen4-35B-A3B | 2 | MTP | 5.95 (5.95–5.98) | 8.49 (8.48–8.52) | 291 | 138.2 (138.0–138.2) | 6,422 (6,386–6,423) | 353 | [2027-01-02](#2027-01-02-b60-book) |
+| <a id="2027-01-01-b60-book-qwen4"></a>Qwen4-35B-A3B | 2 | DFlash 2 | 5.98 (5.98–6.01) | 8.48 (8.47–8.51) | 291 | 140.1 (139.5–140.5) | 6,404 (6,369–6,406) | 353 | [2027-01-01](#2027-01-02-b60-book) |
+| Qwen3.8-Flash-Next | 1 | Off | 20.24 (20.12–20.75) | 30.71 (29.26–31.19) | 363 (330–365) | 41.9 (41.2–44.3) | 1,874 (1,829–1,887) | 433 (397–438) | [2027-01-02](#2027-01-02-b60-book) |
+| Qwen3.8-Flash-Next | 1 | MTP | 20.17 (20.15–20.97) | 28.56 (27.81–29.23) | 356 (355–362) | 53.4 (47.8–55.0) | 1,882 (1,811–1,883) | 429 (423–434) | [2027-01-02](#2027-01-02-b60-book) |
+| Qwen3.8-Flash-Next | 1 | DFlash 2 | 20.27 (20.23–21.57) | 28.62 (28.14–30.31) | 328 (322–352) | 49.7 (45.0–50.4) | 1,871 (1,760–1,877) | 394 (393–420) | [2027-01-02](#2027-01-02-b60-book) |
+| Qwen3.8-Flash-Next | 2 | Off | 11.65 (11.64–11.77) | 17.71 (17.66–18.48) | 337 (330–345) | 67.8 (64.7–68.2) | 3,262 (3,232–3,265) | 410 (408–435) | [2027-01-02](#2027-01-02-b60-book) |
+| Qwen3.8-Flash-Next | 2 | MTP | 11.77 (11.70–12.37) | 16.30 (16.21–16.89) | 342 (329–356) | 94.9 (91.5–97.1) | 3,231 (3,071–3,247) | 430 (408–441) | [2027-01-02](#2027-01-02-b60-book) |
+| Qwen3.8-Flash-Next | 2 | DFlash 2 | 11.73 (11.71–11.90) | 16.50 (16.09–16.80) | 333 (316–371) | 91.1 (84.6–93.5) | 3,244 (3,197–3,245) | 410 (390–463) | [2027-01-02](#2027-01-02-b60-book) |
+| <a id="2027-01-02-b60-book-nano"></a>NemoChonk Nano | 1 | Off | 40.00 (39.30–40.27) | 52.01 (50.87–53.63) | 213 (186–245) | 21.7 (21.4–21.9) | 948 (941–965) | 268 (230–299) | [2027-01-02](#2027-01-02-b60-book) |
+| NemoChonk Nano | 1 | MTP | 43.30 (42.65–44.70) | 59.26 (58.36–61.44) | 226 (206–254) | 17.1 (16.8–17.4) | 876 (848–889) | 283 (258–316) | [2027-01-02](#2027-01-02-b60-book) |
+| NemoChonk Nano | 1 | DFlash 2 | 45.65 (40.83–47.44) | 58.51 (53.34–61.24) | 193 (186–206) | 17.8 (16.9–18.3) | 830 (800–929) | 241 (230–258) | [2027-01-02](#2027-01-02-b60-book) |
+| NemoChonk Nano | 2 | Off | 24.16 (23.67–25.36) | 33.92 (31.79–34.98) | 218 (186–231) | 28.3 (28.2–28.4) | 1,571 (1,496–1,602) | 272 (230–286) | [2027-01-02](#2027-01-02-b60-book) |
+| NemoChonk Nano | 2 | MTP | 26.51 (25.94–27.65) | 39.77 (37.96–41.63) | 201 (165–222) | 18.5 (18.0–19.6) | 1,431 (1,372–1,462) | 246 (203–278) | [2027-01-02](#2027-01-02-b60-book) |
+| NemoChonk Nano | 2 | DFlash 2 | 29.80 (26.12–30.14) | 43.75 (40.92–46.61) | 214 (186–244) | 16.4 (15.8–20.5) | 1,274 (1,259–1,452) | 263 (230–299) | [2027-01-02](#2027-01-02-b60-book) |
+
+#### Short replies
+
+The server has 8,192 tokens of context.
+With one card, Flash-Next caches 1 GiB of
 n-grams in host RAM with drafting off and none with either drafter. With two cards it caches
 22 GiB with drafting off, 20 GiB with MTP and 21 GiB with DFlash 2.
+With MTP on one card, Nano leaves 60.6 MiB of expert weights on disk.
 The host is shared. System-wide swap writes reach 1,489 MiB in one run, including warm-ups.
 
-The client runs on the same machine. Four warm-ups precede five passes of
-[20 prompts](../BENCHMARKS.md#workload). Of 1,800 timed replies, 1,704 contain the full 128 tokens.
-No timed request fails or reuses cached prompt tokens.
+Four warm-ups precede five passes of [20 prompts](../BENCHMARKS.md#workload).
+Of 1,800 timed replies, 1,703 stop at the 128-token limit (`finish_reason: length`).
+One more ends naturally at 128 tokens. The last output can be part of an unfinished answer.
 
 Throughput counts output tokens per second over a whole pass, including prompt time. The table gives the
 mean and [approximate 95% confidence interval](../BENCHMARKS.md#how-much-to-trust-a-number).
@@ -116,7 +193,8 @@ different numbers of tokens. The benchmark does not test answer quality.
 | NemoChonk Nano | 2 | MTP | 540 | 94.9 | 5,601/8,685 | 1,852/1,890 | 12,446 | 53 |
 | NemoChonk Nano | 2 | DFlash 2 | 552 | 102.5 | 5,953/9,344 | 1,768/1,813 | 12,441 | 51 |
 
-Mean seconds from send to last output, 25 requests per task in the [same runs](#2027-01-01-b60-baselines):
+Mean seconds from send to last output with the 128-token limit. Each cell covers 25 requests
+from the [same runs](#2027-01-01-b60-baselines):
 
 | Model | B60s | Drafting | Writing | Math | Code | Summary |
 | --- | ---: | --- | ---: | ---: | ---: | ---: |

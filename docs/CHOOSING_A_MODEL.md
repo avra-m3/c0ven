@@ -2,8 +2,8 @@
 
 The tables below compare Qwen3.8-Flash-Next files. A smaller file needs less RAM and can be less accurate.
 For [Qwen4-35B-A3B](MODEL_FILES.md#qwen4-35b-a3b) and [NemoChonk Nano](MODEL_FILES.md#nemochonk-nano),
-see the model files. The [B60 benchmarks](BENCHMARKS.md#one-or-two-b60s) cover all three models with and
-without drafting.
+see the model files. Compare [time to first text and total wait](BENCHMARKS.md#whole-answers) for all
+three models on one or two B60s, with and without drafting.
 
 Two publishers make Flash-Next files. ISTA-DASLab has four, and these are the ones to start with: we have run them all and
 ISTA-DASLab publishes their accuracy. Unsloth has ten: we have run one, and expect the rest to work.
