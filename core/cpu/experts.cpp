@@ -356,18 +356,18 @@ uint32_t CpuExperts::compute_many(const CpuProduct &product, const std::vector<J
     // The pool hands out tasks in order. By the first down task every gate task has a worker.
     // Each expert can be read once all its tasks have published their quantised blocks.
     pool_.run(ngu + ndown, [&](uint64_t task) {
-      if (task < ngu) {
-        try {
+      try {
+        if (task < ngu) {
           gate_up(task);
-        } catch (...) {
-          // Down tasks may already be waiting for this block.
-          failed.store(true, std::memory_order_relaxed);
-          throw;
+          ready[task / ft].ref().fetch_add(1, std::memory_order_release);
+        } else {
+          down(task - ngu);
         }
-        ready[task / ft].ref().fetch_add(1, std::memory_order_release);
-        return;
+      } catch (...) {
+        // Release consumers waiting for another expert before the pool drains the failed job.
+        failed.store(true, std::memory_order_relaxed);
+        throw;
       }
-      down(task - ngu);
     });
     return nd;
   }
