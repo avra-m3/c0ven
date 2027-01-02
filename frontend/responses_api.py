@@ -19,15 +19,18 @@ from frontend.body import (
     JSONObject,
     array,
     boolean,
+    content_blocks,
+    mixed_content,
     number,
     obj,
     requested_effort,
     settings,
     streaming,
     template_conversation,
+    text_content,
 )
 from frontend.generate import BadRequest, End, Finish, Request, Result
-from frontend.images import ImageError, from_data_url
+from frontend.images import from_data_url
 from frontend.openai_api import check_json_output, with_json_instruction
 from frontend.output import Content, Piece, Reasoning, ToolCall, ToolCallStart
 from frontend.template import Efforts, TextParts
@@ -68,47 +71,20 @@ def _join_text(first: str, second: str, sep: str = "") -> str:
     return TextParts((*left, *mid, *right))
 
 
-def _parts_text(content: object, what: str) -> str:
-    """A message's content as text: a string, or text parts kept as TextParts for segment encoding."""
-    if content is None:
-        return ""
-    if isinstance(content, str):
-        return content
-    parts: list[str] = []
-    for part in array(content, what):
-        p = obj(part, what)
-        if p.get("type") not in _TEXT_PARTS:
-            raise BadRequest(f"{what}: only text parts are supported here, not {p.get('type')!r}")
-        parts.append(str(p.get("text", "")))
-    return TextParts(parts)
-
-
 def _user_content(content: object, what: str, images: list[bytes]) -> str | list[JSONObject]:
-    """A user message's content: text, or template items with each image's bytes added to `images`."""
     if content is None or isinstance(content, str):
-        return _parts_text(content, what)
-    parts = [obj(part, what) for part in array(content, what)]
-    if all(p.get("type") in _TEXT_PARTS for p in parts):
-        return TextParts(str(p.get("text", "")) for p in parts)
-    items: list[JSONObject] = []
-    for p in parts:
-        match p.get("type"):
-            case "input_text" | "output_text" | "text":
-                items.append({"type": "text", "text": str(p.get("text", ""))})
-            case "input_image":
-                url = p.get("image_url")
-                if not isinstance(url, str):
-                    raise BadRequest(f"{what}: an input_image needs image_url; file ids are not supported")
-                try:
-                    images.append(from_data_url(url))
-                except ImageError as exc:
-                    raise BadRequest(f"{what}: {exc}") from None
-                items.append({"type": "image"})
-            case "input_audio":
-                raise BadRequest(f"{what}: input_audio is unavailable; this model has no audio encoder weights")
-            case kind:
-                raise BadRequest(f"{what}: only text and input_image parts are supported, not {kind!r}")
-    return items
+        return content or ""
+
+    def media(part: JSONObject) -> str:
+        if part.get("type") != "input_image":
+            raise BadRequest(f"{what}: only text and input_image parts are supported, not {part.get('type')!r}")
+        url = part.get("image_url")
+        if not isinstance(url, str):
+            raise BadRequest(f"{what}: an input_image needs image_url; file ids are not supported")
+        images.append(from_data_url(url))
+        return "image"
+
+    return mixed_content(content_blocks(content, what), what, media, _TEXT_PARTS)
 
 
 def _reasoning_text(item: JSONObject, what: str) -> str:
@@ -177,14 +153,14 @@ def _messages(raw: object, instructions: str | None, images: list[bytes]) -> lis
             match item.get("role"):
                 case "system" | "developer":
                     flush(all_calls=True)
-                    _append_system(out, _parts_text(item.get("content"), what))
+                    _append_system(out, text_content(item.get("content"), what, _TEXT_PARTS))
                 case "user":
                     flush(all_calls=True)
                     out.append({"role": "user", "content": _user_content(item.get("content"), what, images)})
                 case "assistant":
                     flush()
                     msg = assistant()
-                    msg["content"] = _join_text(msg["content"], _parts_text(item.get("content"), what))
+                    msg["content"] = _join_text(msg["content"], text_content(item.get("content"), what, _TEXT_PARTS))
                 case role:
                     raise BadRequest(f"{what}: unknown role {role!r}")
         elif kind == "reasoning":

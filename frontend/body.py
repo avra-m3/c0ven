@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import replace
 from typing import Any, cast
 
 import protocol
 from frontend.generate import BadRequest
-from frontend.template import Conversation, Efforts
+from frontend.images import ImageError
+from frontend.template import Conversation, Efforts, TextParts
 
 type JSONObject = dict[str, Any]
 
@@ -23,6 +25,49 @@ def array(value: object, what: str) -> list[Any]:
     if not isinstance(value, list):
         raise BadRequest(f"{what} must be an array")
     return cast(list[Any], value)
+
+
+def content_blocks(value: object, what: str) -> list[JSONObject]:
+    """Normalize a string to one text block. Otherwise require a list of objects or raise BadRequest."""
+    if isinstance(value, str):
+        return [{"type": "text", "text": value}]
+    return [obj(part, what) for part in array(value, what)]
+
+
+def text_content(value: object, what: str, kinds: tuple[str, ...] = ("text",)) -> str:
+    """Read nullable text or text blocks of the supplied kinds. Reject media with BadRequest."""
+    if value is None or isinstance(value, str):
+        return value or ""
+    parts: list[str] = []
+    for block in content_blocks(value, what):
+        if block.get("type") not in kinds:
+            raise BadRequest(f"{what}: only text parts are supported here, not {block.get('type')!r}")
+        parts.append(str(block.get("text", "")))
+    return TextParts(parts)
+
+
+def mixed_content(
+    blocks: list[JSONObject],
+    what: str,
+    media: Callable[[JSONObject], str],
+    kinds: tuple[str, ...] = ("text",),
+) -> str | list[JSONObject]:
+    """Keep text boundaries and media order. For each non-text block, media stores the bytes and
+    returns the template kind. Report unsupported or malformed parts as BadRequest."""
+    items: list[JSONObject] = []
+    only_text = True
+    for block in blocks:
+        if block.get("type") in kinds:
+            items.append({"type": "text", "text": str(block.get("text", ""))})
+        elif block.get("type") == "input_audio":
+            raise BadRequest(f"{what}: input_audio is unavailable; this model has no audio encoder weights")
+        else:
+            only_text = False
+            try:
+                items.append({"type": media(block)})
+            except ImageError as exc:
+                raise BadRequest(f"{what}: {exc}") from None
+    return TextParts(item["text"] for item in items) if only_text else items
 
 
 def boolean(value: object) -> bool | None:

@@ -20,6 +20,8 @@ from frontend import tool_calls, video
 from frontend.body import (
     JSONObject,
     array,
+    content_blocks,
+    mixed_content,
     number,
     obj,
     requested_effort,
@@ -27,9 +29,10 @@ from frontend.body import (
     stop_strings,
     streaming,
     template_conversation,
+    text_content,
 )
 from frontend.generate import BadRequest, End, Finish, Request, Result
-from frontend.images import ImageError, from_data_url
+from frontend.images import from_data_url
 from frontend.output import Content, Piece, Reasoning, ToolCall, ToolCallStart
 from frontend.template import Conversation, Efforts, TextParts
 
@@ -45,21 +48,6 @@ _FINISH = {
 }
 
 
-def _text(content: object, what: str) -> str:
-    """A message's content: a string, or text parts. Pictures are refused here: only user messages carry them."""
-    if content is None:
-        return ""
-    if isinstance(content, str):
-        return content
-    parts: list[str] = []
-    for part in array(content, what):
-        p = obj(part, what)
-        if p.get("type") != "text":
-            raise BadRequest(f"{what}: only text parts are supported, not {p.get('type')!r}")
-        parts.append(str(p.get("text", "")))
-    return TextParts(parts)
-
-
 def _url(part: JSONObject, key: str, what: str) -> str:
     ref = part.get(key)
     url = ref if isinstance(ref, str) else obj(ref, f"{what}.{key}").get("url")
@@ -69,35 +57,21 @@ def _url(part: JSONObject, key: str, what: str) -> str:
 
 
 def _user_content(content: object, what: str, images: list[bytes], videos: list[bytes]) -> str | list[JSONObject]:
-    """A user message's content: text as `_text` reads it, or, with images or videos, the template's list of text,
-    image and video items; each image's bytes go to `images`, each video's to `videos`."""
     if content is None or isinstance(content, str):
-        return _text(content, what)
-    parts = [obj(part, what) for part in array(content, what)]
-    if all(p.get("type") == "text" for p in parts):
-        return _text(content, what)
-    items: list[JSONObject] = []
-    for p in parts:
-        match p.get("type"):
-            case "text":
-                items.append({"type": "text", "text": str(p.get("text", ""))})
+        return content or ""
+
+    def media(part: JSONObject) -> str:
+        match part.get("type"):
             case "image_url":
-                try:
-                    images.append(from_data_url(_url(p, "image_url", what)))
-                except ImageError as exc:
-                    raise BadRequest(f"{what}: {exc}") from None
-                items.append({"type": "image"})
+                images.append(from_data_url(_url(part, "image_url", what)))
+                return "image"
             case "video_url":
-                try:
-                    videos.append(video.from_data_url(_url(p, "video_url", what)))
-                except ImageError as exc:
-                    raise BadRequest(f"{what}: {exc}") from None
-                items.append({"type": "video"})
-            case "input_audio":
-                raise BadRequest(f"{what}: input_audio is unavailable; this model has no audio encoder weights")
+                videos.append(video.from_data_url(_url(part, "video_url", what)))
+                return "video"
             case kind:
                 raise BadRequest(f"{what}: only text, image_url and video_url parts are supported, not {kind!r}")
-    return items
+
+    return mixed_content(content_blocks(content, what), what, media)
 
 
 def _messages(raw: list[Any], images: list[bytes], videos: list[bytes]) -> list[JSONObject]:
@@ -124,11 +98,11 @@ def _messages(raw: list[Any], images: list[bytes], videos: list[bytes]) -> list[
             flush()
         match role:
             case "system" | "developer":
-                out.append({"role": "system", "content": _text(m.get("content"), what)})
+                out.append({"role": "system", "content": text_content(m.get("content"), what)})
             case "user":
                 out.append({"role": "user", "content": _user_content(m.get("content"), what, images, videos)})
             case "assistant":
-                msg: JSONObject = {"role": "assistant", "content": _text(m.get("content"), what)}
+                msg: JSONObject = {"role": "assistant", "content": text_content(m.get("content"), what)}
                 reasoning = m.get("reasoning_content", m.get("reasoning"))
                 if isinstance(reasoning, str):
                     msg["reasoning_content"] = reasoning
@@ -143,7 +117,7 @@ def _messages(raw: list[Any], images: list[bytes], videos: list[bytes]) -> list[
                     msg["tool_calls"] = calls
                 out.append(msg)
             case "tool":
-                msg = {"role": "tool", "content": _text(m.get("content"), what)}
+                msg = {"role": "tool", "content": text_content(m.get("content"), what)}
                 if "tool_call_id" in m:
                     call_id = m["tool_call_id"]
                     if not isinstance(call_id, str) or not call_id:

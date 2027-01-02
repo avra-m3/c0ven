@@ -18,15 +18,18 @@ from frontend import tool_calls
 from frontend.body import (
     JSONObject,
     array,
+    content_blocks,
+    mixed_content,
     obj,
     requested_effort,
     settings,
     stop_strings,
     streaming,
     template_conversation,
+    text_content,
 )
 from frontend.generate import BadRequest, End, Finish, Request, Result
-from frontend.images import ImageError, from_base64
+from frontend.images import from_base64
 from frontend.output import Content, Piece, Reasoning, ToolCall, ToolCallStart
 from frontend.template import Conversation, Efforts, TextParts
 
@@ -42,31 +45,30 @@ _STOP_REASON = {
 }
 
 
-def _blocks(content: object, what: str) -> list[JSONObject]:
-    if isinstance(content, str):
-        return [{"type": "text", "text": content}]
-    return [obj(b, what) for b in array(content, what)]
-
-
-def _block_text(content: object, what: str) -> str:
-    parts: list[str] = []
-    for b in _blocks(content, what):
-        if b.get("type") != "text":
-            raise BadRequest(f"{what}: only text blocks are supported here, not {b.get('type')!r}")
-        parts.append(str(b.get("text", "")))
-    return TextParts(parts)
-
-
 def _media(block: JSONObject, what: str, kind: str = "image") -> bytes:
     """An image or video block's bytes: a base64 source of that kind. URL sources are refused: this engine does not
     fetch. A `video` block is this engine's own, shaped as an image block."""
     source = obj(block.get("source"), f"{what}.source")
     if source.get("type") != "base64" or not str(source.get("media_type", "")).startswith(f"{kind}/"):
         raise BadRequest(f"{what}: a {kind}'s source must be base64 {kind} data")
-    try:
-        return from_base64(str(source.get("data", "")))
-    except ImageError as exc:
-        raise BadRequest(f"{what}: {exc}") from None
+    return from_base64(str(source.get("data", "")))
+
+
+def _prompt_content(
+    blocks: list[JSONObject], what: str, images: list[bytes], videos: list[bytes] | None = None
+) -> str | list[JSONObject]:
+    def media(block: JSONObject) -> str:
+        match block.get("type"):
+            case "image":
+                images.append(_media(block, what))
+                return "image"
+            case "video" if videos is not None:
+                videos.append(_media(block, what, "video"))
+                return "video"
+            case kind:
+                raise BadRequest(f"{what}: unsupported block {kind!r}")
+
+    return mixed_content(blocks, what, media)
 
 
 def _tool_id(block: JSONObject, key: str, what: str) -> str:
@@ -137,19 +139,10 @@ def _tool_result(block: JSONObject, what: str, images: list[bytes], tools: _Clie
     prefix = "Error: " if block.get("is_error") else ""
     if isinstance(content, str):
         return prefix + content
-    items: list[JSONObject] = [{"type": "text", "text": prefix}] if prefix else []
-    has_image = False
-    for part in _blocks(content, what):
-        match part.get("type"):
-            case "text":
-                items.append({"type": "text", "text": str(part.get("text", ""))})
-            case "image":
-                images.append(_media(part, what))
-                items.append({"type": "image"})
-                has_image = True
-            case kind:
-                raise BadRequest(f"{what}: unsupported tool result block {kind!r}")
-    return items if has_image else TextParts(item["text"] for item in items)
+    parts = content_blocks(content, what)
+    if prefix:
+        parts.insert(0, {"type": "text", "text": prefix})
+    return _prompt_content(parts, what, images)
 
 
 def _messages(
@@ -158,41 +151,28 @@ def _messages(
     out: list[JSONObject] = []
     pending: dict[str, JSONObject] = {}
     if system:
-        out.append({"role": "system", "content": _block_text(system, "system")})
+        out.append({"role": "system", "content": text_content(system, "system")})
     for i, m in enumerate(raw):
         m = obj(m, f"messages[{i}]")
         what = f"messages[{i}]"
         role = m.get("role")
-        blocks = _blocks(m.get("content"), what)
+        blocks = content_blocks(m.get("content"), what)
         if role == "user":
-            text: list[str] = []
-            items: list[JSONObject] = []
+            user: list[JSONObject] = []
             for b in _ordered_user_blocks(blocks, pending, what):
-                match b.get("type"):
-                    case "text":
-                        text.append(str(b.get("text", "")))
-                        items.append({"type": "text", "text": text[-1]})
-                    case "image":
-                        images.append(_media(b, what))
-                        items.append({"type": "image"})
-                    case "video":
-                        videos.append(_media(b, what, "video"))
-                        items.append({"type": "video"})
-                    case "tool_result":
-                        body = _tool_result(b, f"{what}.tool_result", images, tools)
-                        out.append({"role": "tool", "tool_call_id": b["tool_use_id"], "content": body})
-                    case kind:
-                        raise BadRequest(f"{what}: unsupported block {kind!r}")
+                if b.get("type") == "tool_result":
+                    body = _tool_result(b, f"{what}.tool_result", images, tools)
+                    out.append({"role": "tool", "tool_call_id": b["tool_use_id"], "content": body})
+                else:
+                    user.append(b)
             pending.clear()
-            if len(items) > len(text):
-                out.append({"role": "user", "content": items})
-            elif text:
-                out.append({"role": "user", "content": TextParts(text)})
+            if user:
+                out.append({"role": "user", "content": _prompt_content(user, what, images, videos)})
         elif role == "assistant":
             if pending:
                 raise BadRequest(f"{what}: expected a user message with tool results")
             msg: JSONObject = {"role": "assistant", "content": ""}
-            text = []
+            text: list[str] = []
             for b in blocks:
                 match b.get("type"):
                     case "text":
