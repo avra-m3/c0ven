@@ -31,6 +31,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import time
+from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum, auto
@@ -347,8 +348,30 @@ class Scheduler:
         out: list[protocol.Event] = []
         self._admit(out)
         self._plan()
+        pending: defaultdict[int, list[int]] = defaultdict(list)
+
+        def flush() -> None:
+            for rid, ids in pending.items():
+                out.append(protocol.Tokens(rid, tuple(ids)))
+            pending.clear()
+
         for event in self.engine.wait(timeout_s):
+            if event.kind is EventKind.TOKEN:
+                if (r := self.by_slot.get(event.slot)) is None:
+                    continue
+                if r.t_first is None:
+                    r.t_first = self.clock()
+                r.phase = Phase.DECODE
+                r.generated += 1
+                r.written.append(event.a)
+                pending[r.rid].append(event.a)
+                continue
+            # A speculative round can interleave slots. Never move tokens past a visible reply.
+            if pending and event.kind in (EventKind.PROMPT_DONE, EventKind.FINISHED, EventKind.ERROR):
+                flush()
             self._handle(event, out)
+        if pending:
+            flush()
         return out
 
     def _producer_for(self, r: Request, have: int) -> int | None:
@@ -569,6 +592,9 @@ class Scheduler:
         if any(q.preempting or q.stop_sent for q in self.by_slot.values()):
             return
         running = [q for q in self.by_slot.values() if not q.cancelled]
+        # A pending checkpoint cannot be evicted yet. Retry that first, before replaying the only writer.
+        if len(running) == 1 and any(not ck.ready for ck in self.state.checkpoints):
+            return
         if running:
             min(running, key=lambda q: (q.priority, -q.admitted)).preempting = True
 
@@ -659,6 +685,7 @@ class Scheduler:
     # Events.
 
     def _handle(self, event: Event, out: list[protocol.Event]) -> None:
+        assert event.kind is not EventKind.TOKEN  # tick batches tokens before dispatch
         match event.kind:
             case EventKind.STEP_DONE:
                 if self.options.fixed_work:
@@ -691,13 +718,6 @@ class Scheduler:
             return
         now = self.clock()
         match event.kind:
-            case EventKind.TOKEN:
-                if r.t_first is None:
-                    r.t_first = now
-                r.phase = Phase.DECODE
-                r.generated += 1
-                r.written.append(event.a)
-                out.append(protocol.Tokens(r.rid, (event.a,)))
             case EventKind.PROMPT_DONE:
                 r.done_pos = event.a
                 self._span_done(r.slot)

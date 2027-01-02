@@ -692,6 +692,53 @@ def test_a_full_pool_evicts_checkpoints_before_it_stops_a_slot():
     assert all(not p.stop for p in run.engine.plans), "no slot was preempted"
 
 
+def test_only_writer_waits_for_an_inflight_checkpoint_before_eviction():
+    options = SchedulerOptions(decode_lookahead=4, decode_batch=8)
+    run = make(open_config(slots=1, context=512, pages=128, checkpoints=1), marks_at(256), options, history)
+    run.add(1, prompt(300, start=77), 1)
+    run.until_idle()
+    (ck,) = run.scheduler.state.checkpoints
+    ck.ready = False
+    run.add(2, prompt(32), 450)
+    for _ in range(512):
+        run.tick()
+        if (writer := run.scheduler.by_slot.get(0)) is not None and writer.stalled_at is not None:
+            break
+    else:
+        pytest.fail("writer did not stall behind the checkpoint")
+    assert not writer.preempting
+    done = Event(EventKind.CHECKPOINT_DONE, NO_SLOT, 1, ck.id)
+    run.scheduler._handle(done, run.events)  # pyright: ignore[reportPrivateUsage]
+    run.until_idle()
+    assert len(run.tokens(2)) == 450
+    assert not run.errors()
+    assert all(not p.stop for p in run.engine.plans)
+
+
+def test_a_verification_round_emits_one_token_batch_per_writer(monkeypatch: pytest.MonkeyPatch):
+    run = make(open_config(slots=2, context=512), script=history)
+    for rid in (1, 2):
+        run.add(rid, prompt(8, start=rid), 8)
+    for _ in range(32):
+        run.tick()
+        if len(run.scheduler.by_slot) == 2 and all(r.phase is Phase.DECODE for r in run.scheduler.by_slot.values()):
+            break
+    else:
+        pytest.fail("both slots must reach decode")
+    run.events.clear()
+    events = [Event(EventKind.TOKEN, slot, 3, i + slot) for i in (10, 20, 30) for slot in (0, 1)]
+    events.append(Event(EventKind.ERROR, 0, 3, 1))
+
+    def wait(timeout_s: float) -> list[Event]:
+        return events
+
+    monkeypatch.setattr(run.engine, "wait", wait)
+    run.tick()
+    assert run.events[:2] == [protocol.Tokens(1, (10, 20, 30)), protocol.Tokens(2, (11, 21, 31))]
+    assert isinstance(run.events[2], protocol.Error)
+    assert run.scheduler.by_slot[1].written[-3:] == [11, 21, 31]
+
+
 def test_writers_that_outgrow_the_pool_all_finish_with_their_own_tokens():
     small = SchedulerOptions(decode_lookahead=8, decode_batch=32)  # three admissions of 80 cells fit
     alone = make(open_config(slots=1, context=512), options=small, script=history)
