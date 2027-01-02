@@ -580,13 +580,14 @@ driver's debug switch on the host.
 
 ## 8. Compared with other engines
 
-C0ven runs one model on one kind of machine. llama.cpp and vLLM run many models on many kinds of hardware.
+Each C0ven server runs one [model](MODEL_FILES.md) at a time. The [single-user benchmarks](BENCHMARKS.md#one-or-two-b60s)
+cover all three models on one and two Intel Arc Pro B60 cards.
 
 | | C0ven | llama.cpp | vLLM |
 | --- | --- | --- | --- |
-| Made for | One model on two Intel Arc Pro B60 cards | Many models on almost any computer | Many users at once on data-centre GPUs |
+| Made for | Local use on [one to eight Intel Arc cards](OPTIONS.md#card-groups) | Many models on almost any computer | Many users at once on data-centre GPUs |
 | Requests at once | One person, or a few | A few | Many |
-| Two cards | One process drives both. Each card does its part of each layer, at the same time | By default each card holds some of the layers, and the cards take turns ([`--split-mode`][l-split]) | One process per card, with the model split between them ([architecture][v-arch]) |
+| Two cards | One process drives both. By default the cards split each layer and work on it at the same time | By default each card holds some of the layers, and the cards take turns ([`--split-mode`][l-split]) | One process per card, with the model split between them ([architecture][v-arch]) |
 | A model too big for the cards | The experts used most stay on the cards, and the CPU computes the rest. Which experts stay follows what you ask | You choose which layers' experts stay on the CPU when you start it ([`--n-cpu-moe`][l-split]) | Part of the weights can stay in RAM, read over PCIe on every step ([`cpu_offload_gb`][v-offload]) |
 | The web server | Its own process. It stays up if the engine crashes, and starts it again | In the same process as the model ([server queue][l-queue]) | Its own process ([architecture][v-arch]) |
 | How it reaches the GPU | Level Zero, Intel's lowest-level GPU interface | SYCL, on Intel cards | PyTorch |
