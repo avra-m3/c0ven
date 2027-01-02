@@ -21,8 +21,7 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
 void Model::record_steps(Card &card) {
   const auto combine = kernel_layout::select_hc_combine(lib_->arch(card.dev));
   const DecodeLayout layout{.gdn_parts = GDN_PARTS, .gdn_tiles = 1, .feature_cols = 64,
-                            .split_combine = combine == kernel_layout::HcCombineMode::split_pair,
-                            .merge_scores = true};
+                            .split_combine = combine == kernel_layout::HcCombineMode::split_pair};
   for (uint32_t W : kStepWidths) {
     record_step(card, layout, W);
     if (W == STEP_MAX_RUN) record_step(card, layout, W, StepVariant::prompt);
@@ -41,8 +40,6 @@ void Model::record_prompt(ze::List &list, Card &card, uint32_t width, uint32_t r
                                       .gdn_prompt_cols = Q_GDN_PROMPT_COLS,
                                       .gdn_prompt_gr = Q_GDN_PROMPT_GR,
                                       .df_feat_tile = 64,
-                                      .hc_combine_per_stream = true,
-                                      .merge_scores = true,
                                       .allow_down_bands = false,
                                       .df_attention_input = false};
   record_prompt_list(list, card, width, runs, layout);

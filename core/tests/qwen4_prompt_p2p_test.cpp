@@ -1,4 +1,4 @@
-// Qwen prompt P2P: p_moe_combine row bounds and mirrors in both families, and Qwen4
+// Qwen prompt P2P: p_moe_combine row bounds and mirrors and
 // p_hc_mix coalesced loads and bit-exact FP16 and BF16 peer mirrors.
 #include <algorithm>
 #include <cmath>
@@ -126,28 +126,30 @@ int main() {
   }
 
   // 2. p_hc_mix: both sides of a split, including a partially filled last half.
-  {
-    auto *d_R = static_cast<float *>(rt.alloc_host((size_t)T * Q_HC_DIM * sizeof(float)));
+  for (const uint32_t embd : {2048u, 2560u}) {
+    const char *module = embd == 2048 ? "qwen4_35b_prompt" : "qwen4exp_prompt";
+    const uint32_t dim = Q_HC * embd;
+    auto *d_R = static_cast<float *>(rt.alloc_host((size_t)T * dim * sizeof(float)));
     auto *d_rr = static_cast<float *>(rt.alloc_host((size_t)T * Q_HC * sizeof(float)));
-    auto *d_gamma = static_cast<float *>(rt.alloc_host((size_t)Q_HC_DIM * sizeof(float)));
-    auto *d_a = static_cast<uint16_t *>(rt.alloc_host((size_t)T * Q_HC_DIM * sizeof(uint16_t)));
-    auto *d_x16 = static_cast<uint16_t *>(rt.alloc_host((size_t)T * Q_EMBD * sizeof(uint16_t)));
-    auto *d_xb = static_cast<uint16_t *>(rt.alloc_host((size_t)T * Q_EMBD * sizeof(uint16_t)));
-    auto *d_xbp = static_cast<uint16_t *>(rt.alloc_host((size_t)T * Q_EMBD * sizeof(uint16_t)));
-    auto *d_x16p = static_cast<uint16_t *>(rt.alloc_host((size_t)T * Q_EMBD * sizeof(uint16_t)));
+    auto *d_gamma = static_cast<float *>(rt.alloc_host((size_t)dim * sizeof(float)));
+    auto *d_a = static_cast<uint16_t *>(rt.alloc_host((size_t)T * dim * sizeof(uint16_t)));
+    auto *d_x16 = static_cast<uint16_t *>(rt.alloc_host((size_t)T * embd * sizeof(uint16_t)));
+    auto *d_xb = static_cast<uint16_t *>(rt.alloc_host((size_t)T * embd * sizeof(uint16_t)));
+    auto *d_xbp = static_cast<uint16_t *>(rt.alloc_host((size_t)T * embd * sizeof(uint16_t)));
+    auto *d_x16p = static_cast<uint16_t *>(rt.alloc_host((size_t)T * embd * sizeof(uint16_t)));
 
-    for (size_t i = 0; i < (size_t)T * Q_HC_DIM; i++) {
+    for (size_t i = 0; i < (size_t)T * dim; i++) {
       d_R[i] = normal(rng);
       d_a[i] = ggml_fp32_to_fp16(normal(rng));
     }
     for (size_t i = 0; i < (size_t)T * Q_HC; i++) d_rr[i] = 0.5f + std::fabs(normal(rng));
-    for (size_t i = 0; i < Q_HC_DIM; i++) d_gamma[i] = normal(rng);
+    for (size_t i = 0; i < dim; i++) d_gamma[i] = normal(rng);
 
     auto ref_mix = [&](uint32_t t, uint32_t i) -> float {
       float acc = 0.0f;
-      const size_t base = (size_t)t * Q_HC_DIM;
+      const size_t base = (size_t)t * dim;
       for (uint32_t s = 0; s < Q_HC; s++) {
-        const float n = d_R[base + (size_t)s * Q_EMBD + i] * d_rr[t * Q_HC + s] * d_gamma[(size_t)s * Q_EMBD + i];
+        const float n = d_R[base + (size_t)s * embd + i] * d_rr[t * Q_HC + s] * d_gamma[(size_t)s * embd + i];
         acc += n * host_sigmoid(ggml_fp16_to_fp32(d_a[base + (size_t)i * Q_HC + s]));
       }
       return acc * Q_HC_MEAN;
@@ -156,33 +158,33 @@ int main() {
     // sigmoid(0) = 1/2. BF16(1.004) differs from BF16(FP16(1.004)) on both sides of the split.
     for (uint32_t t = 0; t < T; t++)
       for (uint32_t h = 0; h < Q_HC; h++) {
-        d_R[(size_t)t * Q_HC_DIM + h * Q_EMBD] = 2.008f;
+        d_R[(size_t)t * dim + h * embd] = 2.008f;
         d_rr[t * Q_HC + h] = 1.0f;
-        d_gamma[h * Q_EMBD] = 1.0f;
-        d_a[(size_t)t * Q_HC_DIM + h] = 0;
+        d_gamma[h * embd] = 1.0f;
+        d_a[(size_t)t * dim + h] = 0;
       }
     struct MixCase {
       uint32_t r0, r1;
-      bool with_peer;
+      bool f16, bf16;
     };
-    for (auto [r0, r1, with_peer] : {MixCase{0, T, false}, MixCase{0, T / 2, true}, MixCase{T / 2, T, true}}) {
+    for (auto [r0, r1, f16, bf16] : {MixCase{0, T, false, false}, MixCase{0, T / 2, true, true},
+                                    MixCase{T / 2, T, true, true}, MixCase{0, T, true, false},
+                                    MixCase{0, T, false, true}}) {
       pp->n = 5;
-      std::fill_n(d_x16, (size_t)T * Q_EMBD, kSentinel);
-      std::fill_n(d_xb, (size_t)T * Q_EMBD, kSentinel);
-      uint16_t *xbp = with_peer ? d_xbp : nullptr;
-      uint16_t *x16p = with_peer ? d_x16p : nullptr;
-      if (with_peer) {
-        std::fill_n(x16p, (size_t)T * Q_EMBD, kSentinel);
-        std::fill_n(xbp, (size_t)T * Q_EMBD, kSentinel);
-      }
-      list.launch(lib.get(card, "qwen4_35b_prompt", "p_hc_mix"),
-                  {d_R, d_rr, d_gamma, d_a, pp, d_x16, d_xb, r0, r1, x16p, xbp}, Q_EMBD / 256, r1 - r0, 1, 64);
+      std::fill_n(d_x16, (size_t)T * embd, kSentinel);
+      std::fill_n(d_xb, (size_t)T * embd, kSentinel);
+      uint16_t *xbp = bf16 ? d_xbp : nullptr;
+      uint16_t *x16p = f16 ? d_x16p : nullptr;
+      if (x16p) std::fill_n(x16p, (size_t)T * embd, kSentinel);
+      if (xbp) std::fill_n(xbp, (size_t)T * embd, kSentinel);
+      list.launch(lib.get(card, module, "p_hc_mix"),
+                  {d_R, d_rr, d_gamma, d_a, pp, d_x16, d_xb, r0, r1, x16p, xbp}, embd / 256, r1 - r0, 1, 64);
       list.synchronize();
 
       for (uint32_t t = 0; t < T; t++) {
         const bool active = t >= r0 && t < std::min(r1, pp->n);
-        for (uint32_t i = 0; i < Q_EMBD; i++) {
-          const size_t idx = (size_t)t * Q_EMBD + i;
+        for (uint32_t i = 0; i < embd; i++) {
+          const size_t idx = (size_t)t * embd + i;
           if (active) {
             const float ref = ref_mix(t, i);
             const float got16 = ggml_fp16_to_fp32(d_x16[idx]);
@@ -192,17 +194,13 @@ int main() {
             EXPECT(std::fabs(got16 - want16) <= 2e-3f, "p_hc_mix x16 mismatch at t=%u i=%u", t, i);
             EXPECT(std::fabs(gotb - wantb) <= 2e-2f, "p_hc_mix xb mismatch at t=%u i=%u", t, i);
             if (i == 0) EXPECT(d_xb[idx] == test::to_bf16(1.004f), "p_hc_mix double rounding at t=%u", t);
-            if (with_peer) {
-              EXPECT(xbp[idx] == d_xb[idx], "p_hc_mix xbp mirror mismatch at t=%u i=%u", t, i);
-              EXPECT(x16p[idx] == d_x16[idx], "p_hc_mix x16p mirror mismatch at t=%u i=%u", t, i);
-            }
+            if (xbp) EXPECT(xbp[idx] == d_xb[idx], "p_hc_mix xbp mirror mismatch at t=%u i=%u", t, i);
+            if (x16p) EXPECT(x16p[idx] == d_x16[idx], "p_hc_mix x16p mirror mismatch at t=%u i=%u", t, i);
           } else {
             EXPECT(d_x16[idx] == kSentinel, "p_hc_mix x16 wrote out of bounds at t=%u i=%u", t, i);
             EXPECT(d_xb[idx] == kSentinel, "p_hc_mix xb wrote out of bounds at t=%u i=%u", t, i);
-            if (with_peer) {
-              EXPECT(xbp[idx] == kSentinel, "p_hc_mix xbp wrote out of bounds at t=%u i=%u", t, i);
-              EXPECT(x16p[idx] == kSentinel, "p_hc_mix x16p wrote out of bounds at t=%u i=%u", t, i);
-            }
+            if (xbp) EXPECT(xbp[idx] == kSentinel, "p_hc_mix xbp wrote out of bounds at t=%u i=%u", t, i);
+            if (x16p) EXPECT(x16p[idx] == kSentinel, "p_hc_mix x16p wrote out of bounds at t=%u i=%u", t, i);
           }
         }
       }

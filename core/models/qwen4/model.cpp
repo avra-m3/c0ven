@@ -25,7 +25,7 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
 
 void Model::record_steps(Card &card) {
   constexpr DecodeLayout layout{.gdn_parts = GDN_PARTS, .gdn_tiles = GDN_TILES, .feature_cols = DF_FEAT_TILE,
-                                .split_combine = false, .merge_scores = false};
+                                .split_combine = false};
   for (uint32_t W : kStepWidths) {
     record_step(card, layout, W);
     if (W >= 4 && opt_.slots >= 4) record_step(card, layout, W, StepVariant::tiled);
@@ -45,8 +45,6 @@ void Model::record_prompt(ze::List &list, Card &card, uint32_t width, uint32_t r
                                       .gdn_prompt_cols = Q_GDN_PROMPT_COLS,
                                       .gdn_prompt_gr = Q_GDN_PROMPT_GR,
                                       .df_feat_tile = DF_FEAT_TILE,
-                                      .hc_combine_per_stream = false,
-                                      .merge_scores = false,
                                       .allow_down_bands = true,
                                       .df_attention_input = true};
   record_prompt_list(list, card, width, runs, layout);

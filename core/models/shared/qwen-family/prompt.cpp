@@ -769,7 +769,7 @@ void Runtime::record_prompt_list(ze::List &L, Card &card, uint32_t T, uint32_t r
     }
     if (next_norm)
       L.launch(q4("p_hc_combine_norm"), {p0, p1, inj, next_norm, pp, P.R, P.rr, P.nb, r0, r1},
-               layout.hc_combine_per_stream ? shape_.hc : 1u, r1 - r0, 1, 256);
+               1, r1 - r0, 1, 256);
     else
       L.launch(q4("p_hc_combine"), {p0, p1, inj, pp, P.R, r0, r1}, shape_.embd / 64, r1 - r0, 1, 64);
   };
@@ -793,8 +793,6 @@ void Runtime::record_prompt_list(ze::List &L, Card &card, uint32_t T, uint32_t r
   PromptAttention attn{
       .module = layout.attn_module,
       .runs = runs,
-      .new_kv_groups = layout.merge_scores ? (2 * card.nkv * shape_.att_key / 32 + 63) / 64 : 1u,
-      .merge_scores = layout.merge_scores,
   };
   for (uint32_t l = card.l0; l < card.l1; l++) {
     Layer &Ly = card.layers[l];

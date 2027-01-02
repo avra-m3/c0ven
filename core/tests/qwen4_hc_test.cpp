@@ -248,15 +248,17 @@ int main() {
   }
 
   // 2. Vectorized `p_hc_combine_norm` against scalar CPU reference, with and without p1, and clamped [r0, min(r1, pp.n)).
-  {
+  for (const uint32_t embd : {2048u, 2560u}) {
+    const char *module = embd == 2048 ? "qwen4_35b_prompt" : "qwen4exp_prompt";
+    const uint32_t dim = Q_HC * embd;
     const uint32_t card = 0;
     ze::List L(rt, card, ze::List::immediate);
     constexpr uint32_t rows = 20, r0 = 3, r1 = 19, pp_n = 17;
     std::mt19937 rng(9042);
     std::normal_distribution<float> normal(0.0f, 1.0f);
 
-    std::vector<uint16_t> h_p0((size_t)rows * Q_EMBD), h_p1((size_t)rows * Q_EMBD);
-    std::vector<float> h_inj((size_t)rows * Q_HC), h_gamma(Q_HC_DIM), h_R0((size_t)rows * Q_HC_DIM);
+    std::vector<uint16_t> h_p0((size_t)rows * embd), h_p1((size_t)rows * embd);
+    std::vector<float> h_inj((size_t)rows * Q_HC), h_gamma(dim), h_R0((size_t)rows * dim);
     for (uint16_t &x : h_p0) x = ggml_fp32_to_fp16(0.25f * normal(rng));
     for (uint16_t &x : h_p1) x = ggml_fp32_to_fp16(0.25f * normal(rng));
     for (float &x : h_inj) x = normal(rng);
@@ -283,37 +285,37 @@ int main() {
     constexpr float guard_rr = -123.5f;
     for (bool two_cards : {false, true}) {
       std::vector<float> ref_R = h_R0, ref_rr((size_t)rows * Q_HC, guard_rr);
-      std::vector<uint16_t> ref_outb((size_t)rows * Q_HC_DIM, guard16);
+      std::vector<uint16_t> ref_outb((size_t)rows * dim, guard16);
       for (uint32_t t = r0; t < std::min(r1, pp_n); t++) {
         for (uint32_t s = 0; s < Q_HC; s++) {
           const float g = 2.0f * sigmoid_f(h_inj[t * Q_HC + s] * Q_HC_MEAN);
           double ss = 0.0;
-          for (uint32_t i = 0; i < Q_EMBD; i++) {
-            float y = ggml_fp16_to_fp32(h_p0[(size_t)t * Q_EMBD + i]);
-            if (two_cards) y += ggml_fp16_to_fp32(h_p1[(size_t)t * Q_EMBD + i]);
-            const size_t idx = (size_t)t * Q_HC_DIM + s * Q_EMBD + i;
+          for (uint32_t i = 0; i < embd; i++) {
+            float y = ggml_fp16_to_fp32(h_p0[(size_t)t * embd + i]);
+            if (two_cards) y += ggml_fp16_to_fp32(h_p1[(size_t)t * embd + i]);
+            const size_t idx = (size_t)t * dim + s * embd + i;
             const float v = ref_R[idx] + g * y;
             ref_R[idx] = v;
             ss += (double)v * v;
           }
-          const float r = 1.0f / std::sqrt((float)(ss / (double)Q_EMBD + (double)Q_EPS));
+          const float r = 1.0f / std::sqrt((float)(ss / (double)embd + (double)Q_EPS));
           ref_rr[t * Q_HC + s] = r;
-          for (uint32_t i = 0; i < Q_EMBD; i++) {
-            const size_t idx = (size_t)t * Q_HC_DIM + s * Q_EMBD + i;
-            ref_outb[idx] = test::to_bf16((ref_R[idx] * r) * h_gamma[s * Q_EMBD + i]);
+          for (uint32_t i = 0; i < embd; i++) {
+            const size_t idx = (size_t)t * dim + s * embd + i;
+            ref_outb[idx] = test::to_bf16((ref_R[idx] * r) * h_gamma[s * embd + i]);
           }
         }
       }
 
       L.copy(dR, h_R0.data(), h_R0.size() * sizeof(float));
       std::vector<float> init_rr((size_t)rows * Q_HC, guard_rr);
-      std::vector<uint16_t> init_outb((size_t)rows * Q_HC_DIM, guard16);
+      std::vector<uint16_t> init_outb((size_t)rows * dim, guard16);
       L.copy(drr, init_rr.data(), init_rr.size() * sizeof(float));
       L.copy(doutb, init_outb.data(), init_outb.size() * sizeof(uint16_t));
       L.synchronize();
 
       uint16_t *p1_arg = two_cards ? dp1 : nullptr;
-      L.launch(lib.get(card, "qwen4_35b_prompt", "p_hc_combine_norm"),
+      L.launch(lib.get(card, module, "p_hc_combine_norm"),
                {dp0, p1_arg, dinj, dgamma, pp, dR, drr, doutb, r0, r1}, 1, r1 - r0, 1, 256);
       L.synchronize();
 
@@ -338,7 +340,7 @@ int main() {
         }
       }
       for (size_t i = 0; i < got_outb.size(); i++) {
-        const uint32_t t = (uint32_t)(i / Q_HC_DIM);
+        const uint32_t t = (uint32_t)(i / dim);
         if (t < r0 || t >= std::min(r1, pp_n)) {
           EXPECT(got_outb[i] == guard16, "p_hc_combine_norm wrote outb outside [%u, %u) at row %u", r0, pp_n, t);
         } else {

@@ -208,12 +208,8 @@ void Runtime::record_list(Card &card, const DecodeLayout &layout, uint32_t W, St
       cand.publish(L, (size_t)W * shape_.idx_cand());
       if (C > 1) L.wait({(*events_)[idx_ev(Ly.idx, 1 - c)]});
       const uint32_t rows_apart_c = STEP_MAX_ROWS;
-      if (layout.merge_scores)
-        L.launch(q4("idx_merge"), {cand.rows, C, rows_apart_c, plan, card.merged, card.blocks, card.bscores,
-                                   card.cells, card.ncells}, W, 1, 1, 1024);
-      else
-        L.launch(q4("idx_merge"), {cand.rows, C, rows_apart_c, plan, card.merged, card.blocks, card.cells,
-                                   card.ncells}, W, 1, 1, 1024);
+      L.launch(q4("idx_merge"), {cand.rows, C, rows_apart_c, plan, card.merged, card.blocks, card.bscores,
+                                 card.cells, card.ncells}, W, 1, 1, 1024);
       if (kv_res_ && kvs) {  // streamed: every page the rows read gets a resident copy before the attention reads it
         if (kv_staged_) {
           L.launch(q4("kvs_claim_staged"),

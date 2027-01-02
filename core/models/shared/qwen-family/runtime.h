@@ -238,7 +238,7 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
 
   struct DecodeLayout {
     uint32_t gdn_parts, gdn_tiles, feature_cols;
-    bool split_combine, merge_scores;
+    bool split_combine;
   };
   enum class StepVariant { full, tiled, prompt };
   void record_step(Card &card, const DecodeLayout &layout, uint32_t width, StepVariant variant = StepVariant::full);
@@ -252,7 +252,7 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   struct PromptRecordLayout {
     const char *attn_module, *gdn_module, *gdn_chunk_module;
     uint32_t gdn_prompt_cols, gdn_prompt_gr, df_feat_tile;
-    bool hc_combine_per_stream, merge_scores, allow_down_bands, df_attention_input;
+    bool allow_down_bands, df_attention_input;
   };
   void record_prompt_list(ze::List &list, Card &card, uint32_t width, uint32_t runs, const PromptRecordLayout &layout);
 
@@ -268,8 +268,7 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   struct PromptGemm;
   struct PromptAttention {
     std::string module;
-    uint32_t runs, new_kv_groups;
-    bool merge_scores;
+    uint32_t runs;
     uint32_t flushes = 0, pending[2]{};  // Previous layer using each host copy buffer.
   };
   void record_prompt_attention(const PromptGemm &gemm, const Layer &layer, PromptCard *peer, PromptAttention &attn);

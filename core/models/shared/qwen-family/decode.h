@@ -171,11 +171,10 @@ std::vector<std::vector<Candidate>> Runtime::step_rows(const StepIn *rows, uint3
   const uint32_t idx_cells = shape_.idx_cells();
   for (uint32_t r = 0; kv_res_ && r < n && !kvs; r++)
     kvs = rows[r].pos + 1 > idx_cells || kvs_to_[rows[r].slot] <= rows[r].pos;
-  bool apart = Tiled;
-  if constexpr (Tiled)
-    for (uint32_t r = 0; r < n && apart; r++)
-      for (uint32_t q = 0; q < r && apart; q++) apart = rows[q].slot != rows[r].slot;
-  const bool tiled_gdn = !window && head && apart && W >= 4 && opt_.slots >= 4;
+  bool apart = !window;
+  for (uint32_t r = 0; r < n && apart; r++)
+    for (uint32_t q = 0; q < r && apart; q++) apart = rows[q].slot != rows[r].slot;
+  const bool tiled_gdn = Tiled && head && apart && W >= 4 && opt_.slots >= 4;
   const uint32_t key = step_list_key(W, !kv_res_ || kvs, head, tiled_gdn);
   last_width_ = key;
   plan_->nrows = n;
