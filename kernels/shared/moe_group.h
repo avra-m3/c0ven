@@ -4,7 +4,7 @@
 #define KERNELS_SHARED_MOE_GROUP_H
 
 #include "builtins.h"
-#include "moe_tile.h"
+#include "group_slots.h"
 #include "step.h"
 
 #ifndef MG_USED
@@ -26,33 +26,7 @@
 // sl holds MG_WG entries and scan holds MG_SCAN_SLM entries in local memory. Called by one REQD_SG group of MG_WG.
 static inline void group_slots(__global const int *slots, __global const StepPlan *plan, __global MoeGroup *groups,
                                __global uint *ngroups, __local int *sl, __local uint *scan) {
-  const uint a = get_local_id(0), n = plan->nrows * MG_USED;
-  const uint sg = sg_id(), lane = sg_lane(), nsg = MG_SCAN_SLM;
-  sl[a] = a < n ? slots[a] : -1;
-  barrier(CLK_LOCAL_MEM_FENCE);
-  const int s = sl[a];
-  uint prev = 0;
-  if (s >= 0)
-    for (uint b = 0; b < a; b++) prev += (uint)(sl[b] == s);
-  const uint head = (s >= 0 && (prev % MOE_GROUP_MAX) == 0u) ? 1u : 0u;
-  const uint sg_off = sub_group_scan_exclusive_add(head);
-  const uint sg_tot = sub_group_reduce_add(head);
-  if (lane == 0) scan[sg] = sg_tot;
-  barrier(CLK_LOCAL_MEM_FENCE);
-  uint grp_off = 0, total = 0;
-  for (uint i = 0; i < nsg; i++) {
-    if (i < sg) grp_off += scan[i];
-    total += scan[i];
-  }
-  if (head) {
-    const uint g = grp_off + sg_off;
-    uint cnt = 0;
-    for (uint b = a; b < n && cnt < MOE_GROUP_MAX; b++)
-      if (sl[b] == s) groups[g].asg[cnt++] = b;
-    groups[g].slot = s;
-    groups[g].n = cnt;
-  }
-  if (a == 0) *ngroups = total;
+  pack_slots(slots, plan->nrows * MG_USED, MOE_GROUP_MAX, groups, ngroups, sl, scan);
 }
 
 // Single-row fast path for group_slots, run by one sub-group of SG_SIZE: lane a < MG_USED holds assignment a's slot.

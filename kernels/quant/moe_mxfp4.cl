@@ -7,11 +7,11 @@
 #include "group_slots.h"
 
 // Keep the original row and rank as the activation index in both products.
-kernel void moe_decode_groups(global const uint *ids, global const uint *slots, uint experts, uint ranks,
+REQD_SG kernel void moe_decode_groups(global const uint *ids, global const uint *slots, uint experts, uint ranks,
                               global uchar *mask, global uint *request,
                               global uint *count, global uint *asg, global MoeGroup *groups, uint limit) {
   local int sl[128];
-  local uint head_of[128], scan[128];
+  local uint scan[128 / SG_SIZE];
   uint i = get_local_id(0);
   if (!i && request) publish_request(request, 1);
   // The assignment array doubles as the slot map until the group's local copy is complete.
@@ -19,7 +19,7 @@ kernel void moe_decode_groups(global const uint *ids, global const uint *slots, 
     asg[i] = ids[i] < experts ? slots[ids[i]] : ~0u;
     mask[i] = asg[i] == ~0u;
   }
-  group_slots((global const int *)asg, ranks, limit, groups, count, sl, head_of, scan);
+  pack_slots((global const int *)asg, ranks, limit, groups, count, sl, scan);
   if (i < ranks)
     asg[i] = i;
 }

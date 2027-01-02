@@ -2,6 +2,7 @@
 // are normalized without bias and scaled together.
 #include "nano_hc.h"
 #include "topk.h"
+#include "sync.h"
 #define RT_SG SG_SIZE
 #define RT_EXPERTS 512
 #define RT_USED 10
@@ -32,7 +33,8 @@ __kernel void route_sum(__global const float *products, __global const float *pr
                         __global const float *misses,
                         __global const uchar *on_host, __global const float *weights,
                         __global ushort *sum) {
-  uint i = get_global_id(0), row = i / 768, col = i % 768;
+  bool acquired = false;
+  const uint row = get_group_id(1), col = get_global_id(0), i = row * 768 + col;
   float v = 0;
   for (uint k = 0; k < RT_USED; k++) {
     uint job = row * RT_USED + k;
@@ -40,8 +42,9 @@ __kernel void route_sum(__global const float *products, __global const float *pr
     // A decode miss already spans the full intermediate width.
     float x;
     if (on_host[job]) {
-      // The CPU can publish while this list runs. Acquire again on each consuming work-item.
-      atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_all_svm_devices);
+      // The doorbell publishes all misses together. Each consuming work-item acquires once.
+      if (!acquired) svm_acquire_fence();
+      acquired = true;
       x = ((volatile __global const float *)misses)[j];
     } else {
       x = products1 ? products[j] + products1[j] : products[j];
@@ -54,7 +57,7 @@ __kernel void route_sum(__global const float *products, __global const float *pr
 // Local weighted reduction of one card's [n, 10, 768] expert products into [n, 768] FP32.
 __kernel void route_sum_local(__global const float *products, __global const float *weights,
                               __global float *out) {
-  uint i = get_global_id(0), row = i / 768, col = i % 768;
+  const uint row = get_group_id(1), col = get_global_id(0), i = row * 768 + col;
   float v = 0;
   for (uint k = 0; k < RT_USED; k++) {
     uint job = row * RT_USED + k;

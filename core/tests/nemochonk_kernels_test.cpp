@@ -512,7 +512,7 @@ static void check_routes(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
   weights[2] = 2.f / 64;
   for (auto *peer : {static_cast<float *>(nullptr), second}) {
     list.launch(lib.get(0, "router_bf16", "route_sum"), {products, peer, cpu, mask, weights, sum},
-                rows * width / 128, 1, 1, 128);
+                width / 128, rows, 1, 128);
     list.barrier();
     list.launch(lib.get(0, "router_bf16", "latent_norm"), {sum, gamma, width, 1e-6f, norm}, rows, 1, 1, 256);
     list.synchronize();

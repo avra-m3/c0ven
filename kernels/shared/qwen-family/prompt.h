@@ -543,13 +543,13 @@ __kernel void p_moe_count(__global const int *ids, __global const PromptPlan *pp
 }
 
 // One work-group of MOE_SCAN_WG: scans counts into expert bases and cached/staged tiles (kernels/shared/moe_prompt.h).
-__kernel void p_moe_scan(__global uint *cnt, __global const int *slot_map, __global const int *stage_map,
+REQD_SG __kernel void p_moe_scan(__global uint *cnt, __global const int *slot_map, __global const int *stage_map,
                          __global uint *base, __global uint *cursor, __global MoeTile *tiles_c,
                          __global uint *ntiles_c, __global MoeTile *tiles_s, __global uint *ntiles_s,
                          __global uint *prof, uint cpu_rows, uint experts) {
-  __local uint sc[MOE_SCAN_WG], tc[MOE_SCAN_WG], ts[MOE_SCAN_WG];
+  __local uint3 posts[MOE_SCAN_WG / SG_SIZE];
   moe_prompt_scan(cnt, slot_map, stage_map, base, cursor, tiles_c, ntiles_c, tiles_s, ntiles_s, prof, cpu_rows,
-                  experts, sc, tc, ts);
+                  experts, posts);
 }
 
 // Each assignment a = t * Q_USED + k takes a row of its expert's run: inv[a] = row. Groups ceil(T * Q_USED / 64), 64.

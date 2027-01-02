@@ -333,7 +333,7 @@ struct Moe::Impl {
     auto &hc = l.router.hc;
     auto *p0 = c ? l.remote : l.products, *p1 = c ? l.products : l.remote;
     list.launch(hc.lib.get(hc.card, "router_bf16", "route_sum"),
-                {p0, p1, answers, mask, l.gate.weights, io.sum}, n * D / 128, 1, 1, 128);
+                {p0, p1, answers, mask, l.gate.weights, io.sum}, D / 128, n, 1, 128);
     l.router.finish(list, layer, batch(n), io.sum, l.latent, l.up);
     list.launch(hc.lib.get(hc.card, "router_bf16", "route_add"), {l.shared, l.up, io.output},
                 n * E / 128, 1, 1, 128);
@@ -465,7 +465,7 @@ struct Moe::Impl {
         list.barrier();
       }
       list.launch(hc.lib.get(c, "router_bf16", "route_sum_local"),
-                  {l.products, l.gate.weights, out_pkt}, n * D / 128, 1, 1, 128);
+                  {l.products, l.gate.weights, out_pkt}, D / 128, n, 1, 128);
       pair->exchange(c, 0, lane(1 - c).remote, out_pkt,
                      size_t(n) * (shared_y2 ? D : (D + E)) * sizeof(float));
       auto *p0 = c ? l.remote : out_pkt, *p1 = c ? out_pkt : l.remote;
@@ -659,7 +659,7 @@ struct Moe::Impl {
         auto &hc = l.router.hc;
         auto *out_pkt = l.prompt_packet(n);
         list.launch(hc.lib.get(c, "router_bf16", "route_sum_local"),
-                    {l.products, l.gate.weights, out_pkt}, n * D / 128, 1, 1, 128);
+                    {l.products, l.gate.weights, out_pkt}, D / 128, n, 1, 128);
         pair->exchange(c, 0, lane(1 - c).remote, out_pkt, size_t(n) * (D + E) * sizeof(float));
         auto *p0 = c ? l.remote : out_pkt, *p1 = c ? out_pkt : l.remote;
         list.launch(hc.lib.get(c, "common_r8", "sum_pair_bf16"), {p0, p1, io[c].sum}, n * D / 64, 1, 1, 64);
