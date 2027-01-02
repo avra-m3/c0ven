@@ -472,7 +472,6 @@ def serve(
             "checkpoints": str(facts.checkpoints),
             "experts_cached": str(facts.experts_cached),
             "pid": str(os.getpid()),
-            "timing_fd": str(facts.timing_fd),
             "image_tokens_max": str(facts.image_tokens_max),
             "image_patch_side": str(layout.side),
             "image_merge": str(layout.merge),
@@ -851,7 +850,7 @@ def main(argv: list[str] | None = None) -> int:
                 "--hugepages: checkpoints fell back from reserved huge pages to ordinary pinned host memory (%.2f GiB)",
                 plan.checkpoint_reserved_bytes / GIB,
             )
-            fell_back += plan.checkpoint_reserved_bytes
+            fell_back += plan.checkpoint_reserved_bytes - plan.checkpoint_staging_bytes
         limit = plan.ordinary_host_limit
         if fell_back > 0 and limit is not None and plan.host_bytes + fell_back > limit:
             return (
@@ -892,7 +891,11 @@ def main(argv: list[str] | None = None) -> int:
         options=sched,
         stdin=sys.stdin,
         stdout=sys.stdout,
-        info=lambda: {"backend": args.backend, "arch": arch, "experts_planned": str(plan.experts_per_layer)},
+        info=lambda: {
+            "backend": args.backend,
+            "arch": arch,
+            "experts_planned": str((controller.plan if controller else plan).experts_per_layer),
+        },
         swapout_limit_mib=args.swapout_limit_mib,
         fit_report=(lambda facts: report(the_host, cards, plan, config.cpu_workers, facts, working=working))
         if the_host is not None

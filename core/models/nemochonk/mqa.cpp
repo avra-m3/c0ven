@@ -1,6 +1,7 @@
 #include "models/nemochonk/mqa.h"
 #include "models/nemochonk/gemm.h"
 #include "models/nemochonk/rows.h"
+#include "models/shared/kernel_layout.h"
 
 #include <stdexcept>
 #include <string>
@@ -50,7 +51,7 @@ void MQA::select(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
   project(list, *this, prefix + "weights_proj.weight", rows, counts, ntok, 4, E, input, s.weights);
   const uint32_t pages = (length + KV_PAGE_CELLS - 1) / KV_PAGE_CELLS;
   const uint32_t span = ((pages + cards - 1) / cards) * KV_PAGE_CELLS;
-  if (!step && rows >= 2 && (uintptr_t(s.query) & 63u) == 0) {
+  if (!step && rows >= 2 && !lib.arch(card).is_hpg() && (uintptr_t(s.query) & 63u) == 0) {
     list.launch(kernel("index_scores_xmx"),
                 {s.query, index_cache, s.weights, cache.pages, cache.npp, slot, rows, length, s.scores, cards, card,
                  cache.host_index, cache.resident},
@@ -121,12 +122,11 @@ void MQA::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
   }
   if (prompt) {
     list.launch(kernel("attn_transpose"), {s.query, s.qt}, h, rows, 1, D);
-    const uint32_t group_rows = 8 / (h / 8);
-    const uint32_t groups = (rows + group_rows - 1) / group_rows;
+    const auto grid = kernel_layout::select_nano_prompt(lib.arch(card), h, rows);
     list.launch(kernel("p_attn_xmx"),
                 {s.qt, cache.pages, cache.key, cache.value, h, h, 1u, selected.cells, selected.count, prompt,
                  s.context, cache.npp, cache.pool_cells, cache.host_key, cache.host_value, cache.resident},
-                1, groups, 1, lib.arch(card).vector_sg * 16u);
+                1, grid.groups, 1, grid.local_x);
   } else {
     list.launch(kernel(dual ? "attn_split8" : "attn_split"),
                 {s.query, cache.key, cache.value, cache.pages, cache.npp, h, 1u, selected.cells, selected.count,

@@ -264,8 +264,10 @@ int main() {
       allocs.push_back(std::move(buf));
       return p;
     };
-    DflashCardBuffers d16;
+    DflashCardBuffers first, d16;
+    df_load_card(first, file, s, 0, 2, 2, upload);
     df_load_card(d16, file, s, 1, 2, 2, upload);
+    check(!std::memcmp(first.fc, d16.fc, size_t(s.embd) * s.feat_dim() * 2), "shared DFlash weights differ");
     check(d16.nq == 3 && d16.nkv == 1 && d16.ff == 96 && d16.layers[0].rk && d16.layers[1].qkv && d16.bplan,
           "uint16 ring card load");
     // Bad conv_kernel_size and bad card rank rejected.

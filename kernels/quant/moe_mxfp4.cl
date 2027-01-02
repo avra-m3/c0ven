@@ -7,11 +7,11 @@
 #include "group_slots.h"
 
 // Keep the original row and rank as the activation index in both products.
-kernel void moe_decode_groups(global const uint *ids, global const uint *slots, uint experts, uint ranks,
+REQD_SG kernel void moe_decode_groups(global const uint *ids, global const uint *slots, uint experts, uint ranks,
                               global uchar *mask, global uint *request,
                               global uint *count, global uint *asg, global MoeGroup *groups, uint limit) {
   local int sl[128];
-  local uint head_of[128], scan[128];
+  local uint scan[128 / SG_SIZE];
   uint i = get_local_id(0);
   if (!i && request) publish_request(request, 1);
   // The assignment array doubles as the slot map until the group's local copy is complete.
@@ -19,7 +19,7 @@ kernel void moe_decode_groups(global const uint *ids, global const uint *slots, 
     asg[i] = ids[i] < experts ? slots[ids[i]] : ~0u;
     mask[i] = asg[i] == ~0u;
   }
-  group_slots((global const int *)asg, ranks, limit, groups, count, sl, head_of, scan);
+  pack_slots((global const int *)asg, ranks, limit, groups, count, sl, scan);
   if (i < ranks)
     asg[i] = i;
 }
@@ -89,21 +89,14 @@ REQD_SG __kernel void moe_quantize_bf16_a8(global const ushort *x, uint K, uint 
 }
 
 // Gather in product order. Assignment numbers keep their original row and rank across tiles.
-// Groups (width / 256, assignments), 64 (ushort4 vectorized). Decode needs float input for quantize_a8.
+// Groups (width / 256, assignments), 64 (ushort4 vectorized).
 kernel void moe_gather_bf16(global const ushort *x, global const uint *asg, uint ranks, uint width,
-                            uint decode, global void *dst) {
+                            global half *dst) {
   uint a = get_group_id(1), i4 = get_global_id(0);
   uint src_row = asg[a] / ranks;
   ushort4 xv = vload4(i4, x + (ulong)src_row * width);
   float4 v = (float4)(bf16_to_f32(xv.s0), bf16_to_f32(xv.s1), bf16_to_f32(xv.s2), bf16_to_f32(xv.s3));
-  if (decode) vstore4(v, i4, (global float *)dst + (ulong)a * width);
-  else vstore4(convert_half4_rte(v), i4, (global half *)dst + (ulong)a * width);
-}
-
-// Only resident assignments have a source row. Leave the other ranks for the miss path.
-kernel void moe_scatter_f32(global const float *src, global const uint *asg, uint width, global float *y) {
-  uint a = get_group_id(1), i = get_global_id(0);
-  y[(ulong)asg[a] * width + i] = src[a * width + i];
+  vstore4(convert_half4_rte(v), i4, dst + (ulong)a * width);
 }
 
 static inline void init_pairs(local half2 *pairs) {
@@ -114,89 +107,15 @@ static inline void init_pairs(local half2 *pairs) {
 }
 
 // Scale byte 0 is 2^-127; 255 denotes NaN.
-static inline float scale_f32(uint e) { return as_float(e == 255 ? 0x7fc00000u : e << 23); }
+static inline float scale_f32(uint e) { return as_float(e == 255 ? 0x7fc00000u : e ? e << 23 : 0x00400000u); }
 
 static inline half8 unpack8_raw(uint q, local const half2 *pairs) {
   return (half8)(pairs[q & 255], pairs[(q >> 8) & 255], pairs[(q >> 16) & 255], pairs[q >> 24]);
 }
 
-// Four adjacent lanes share a scale and read one 32-value block. Reuse each lane's weights for up to four rows.
-// Multiply by scale_f32 in FP32 so small/large E8M0 scales never underflow or overflow FP16.
-REQD_SG __attribute__((reqd_work_group_size(128, 1, 1)))
-kernel void moe_mxfp4_g(global const uchar *cache, ulong slot_bytes, ulong matrix_offset, global const MoeGroup *groups,
-                        global const uint *ngroups, uint N, uint K, global const half *x, global float *y) {
-  if (get_group_id(1) >= *ngroups) return;
-  local half2 pairs[256];
-  init_pairs(pairs);
-  global const MoeGroup *g = groups + get_group_id(1);
-  global const uchar *codes = cache + (ulong)g->slot * slot_bytes + matrix_offset;
-  global const uchar *scales = codes + N * K / 2;
-  const uint r = get_group_id(0) * MOE_WG_ROWS + sg_id() * 4 + sg_lane() / 4;
-  const uint lane = sg_lane() & 3, n = g->n;
-  uint asg[4];
-  float acc[4] = {0};
-  for (uint i = 0; i < 4; i++) asg[i] = i < n ? g->asg[i] : 0;
-  for (uint u = 0; u < K / 32; u++) {
-    uint b = r * (K / 32) + u;
-    uint q = ld_u32(codes + 16 * b + 4 * lane);
-    half8 w = unpack8_raw(q, pairs);
-    float s = scale_f32(scales[b]);
-    float4 wlo = convert_float4(w.lo) * s;
-    float4 whi = convert_float4(w.hi) * s;
-    for (uint i = 0; i < 4; i++) {
-      if (i < n) {
-        half8 a = vload8(4 * u + lane, x + (ulong)asg[i] * K);
-        acc[i] += dot(convert_float4(a.lo), wlo) + dot(convert_float4(a.hi), whi);
-      }
-    }
-  }
-  for (uint i = 0; i < 4; i++) {
-    if (i < n) {
-      float v = acc[i] + sg_xor(acc[i], 1);
-      v += sg_xor(v, 2);
-      if (lane == 0) y[(ulong)asg[i] * N + r] = v;
-    }
-  }
-}
-
 #ifdef ENGINE_HPG
 #include "moe_mxfp4.h"
 #else
-// Each lane supplies one output column to DPAS. The 2D reads zero-fill past the tile's last assignment.
-// Normal scales (e in [113, 140]) apply an exact FP16 power-of-2 exponent shift; extreme scales apply scale_f32 in FP32.
-static inline void product_tile(global const uchar *codes, MoeTile t, uint N, uint K, global const half *x,
-                                global float *y, local const half2 *pairs, const uint chunks) {
-  const uint r = get_group_id(0) * 64 + sg_id() * SG_SIZE + sg_lane();
-  global const uchar *scales = codes + N * K / 2;
-  float8 acc[MOE_TILE / 8];
-  for (uint i = 0; i < 4 * chunks; i++) acc[i] = (float8)0;
-  for (uint u = 0; u < K / 32; u++) {
-    uint b = r * (K / 32) + u;
-    uint4 q = vload4(b, (global const uint *)codes);
-    const uint e = scales[b];
-    const bool fast_e = (e >= 113u && e <= 140u);
-    const half hs = fast_e ? as_half((ushort)((e - 112u) << 10)) : (half)1.0h;
-    const float fs = fast_e ? 1.0f : scale_f32(e);
-    for (uint h = 0; h < 2; h++) {
-      half16 wh = (half16)(unpack8_raw(q[2 * h], pairs), unpack8_raw(q[2 * h + 1], pairs));
-      if (fast_e) wh *= hs;
-      int8 w = as_int8(wh);
-      for (uint c = 0; c < chunks; c++) {
-        ushort a[32];
-        sg_load_rows32((global const ushort *)x, K * 2, t.start + t.count, K * 2, 32 * u + 16 * h, t.start + 32 * c, a);
-        for (uint i = 0; i < 4; i++) {
-          short8 av = as_short8(vload8(i, a));
-          if (fast_e) acc[4 * c + i] = dpas_f16(av, w, acc[4 * c + i]);
-          else acc[4 * c + i] += dpas_f16(av, w, (float8)0) * fs;
-        }
-      }
-    }
-  }
-  for (uint i = 0; i < 4 * chunks; i++)
-    for (uint j = 0; j < 8; j++)
-      if (8 * i + j < t.count) y[(ulong)(t.start + 8 * i + j) * N + r] = acc[i][j];
-}
-
 // TN=1, 8 subgroups/WG (128 output cols/WG, 128 GRF): 2D block-read transpose of MXFP4 codes (2 blocks = 64 weights/row
 // per load), shared SLM pairs[256] LUT across 8 subgroups. Exact FP16 exponent scale for e in [113, 140], and exact
 // post-DPAS FP32 scaling for small/large scales so no block loses precision to FP16 underflow/overflow.
@@ -219,7 +138,8 @@ static inline void product_tile_fused(global const uchar *codes, MoeTile t, uint
     const ushort e2 = ld_u16(scales + (ulong)r * kb + u);
     __attribute__((opencl_unroll_hint)) for (uint bu = 0; bu < 2; bu++) {
       const uint e = bu == 0 ? (e2 & 255u) : (e2 >> 8);
-      const bool fast_e = (e >= 113u && e <= 140u);
+      // DPAS takes its activation across the whole sub-group. Columns can have different exponents.
+      const bool fast_e = sub_group_all(e >= 113u && e <= 140u);
       const half hs = fast_e ? as_half((ushort)((e - 112u) << 10)) : (half)1.0h;
       const float fs = fast_e ? 1.0f : scale_f32(e);
       __attribute__((opencl_unroll_hint)) for (uint h = 0; h < 2; h++) {
@@ -309,18 +229,4 @@ kernel void moe_mxfp4_w2_scatter(global const uchar *cache, ulong slot_bytes, ul
     product_tile_fused(codes, t, N, K, x, y, asg, pairs, 1, 2);
   else
     product_tile_fused(codes, t, N, K, x, y, asg, pairs, 2, 2);
-}
-
-REQD_XMX_SG __attribute__((reqd_work_group_size(64, 1, 1)))
-kernel void moe_mxfp4_t(global const uchar *cache, ulong slot_bytes, ulong matrix_offset, global const MoeTile *tiles,
-                        global const uint *ntiles, uint N, uint K, global const half *x, global float *y) {
-  if (get_group_id(1) >= *ntiles) return;
-  local half2 pairs[256];
-  init_pairs(pairs);
-  MoeTile t = tiles[get_group_id(1)];
-  global const uchar *codes = cache + (ulong)t.slot * slot_bytes + matrix_offset;
-  if (t.count <= 32)
-    product_tile(codes, t, N, K, x, y, pairs, 1);
-  else
-    product_tile(codes, t, N, K, x, y, pairs, 2);
 }

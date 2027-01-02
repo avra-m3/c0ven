@@ -25,11 +25,6 @@ struct FFN {
   struct Scratch {
     uint16_t *hidden;  // [tile, local intermediate width]
     const uint32_t *ntok = nullptr;  // live rows per prompt tile
-
-    // A short tail uses matvec, not the second GEMM destination.
-    bool peer_prompt(uint32_t rows) const {
-      return rows > 8 && ntok && (rows % tile == 0 || rows % tile > 8);
-    }
   };
 
   // The schedule index of '-' or 'E'. Input and output are BF16 [rows,E]; pad the input

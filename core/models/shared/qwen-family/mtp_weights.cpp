@@ -8,6 +8,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 
 #include "cpu/multirow.h"
 #include "ggml.h"
@@ -119,25 +120,38 @@ uint64_t cache_key(const std::string &dir, const std::string &what) {
 
 }  // namespace
 
-// One tensor of the MTP directory, BF16, as raw words.
-static std::vector<uint16_t> mtp_tensor(const std::string &dir, const std::string &name, size_t elements) {
-  std::string path = dir + "/" + name;
-  int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-  if (fd < 0) throw std::runtime_error("cannot open the MTP tensor " + path);
-  std::vector<uint16_t> v(elements);
-  size_t got = 0;
-  while (got < elements * 2) {
-    ssize_t n = ::read(fd, reinterpret_cast<uint8_t *>(v.data()) + got, elements * 2 - got);
-    if (n <= 0) break;
-    got += (size_t)n;
-  }
-  ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);  // read once a load: its pages back to the host (ADR-0032)
-  ::close(fd);
-  if (got != elements * 2) throw std::runtime_error("the MTP tensor " + name + " is short");
-  return v;
-}
+// Ranks read the same raw tensors, but a hit in a per-card expert cache can skip a read.
+// Closing the group releases any file the last rank did not need (ADR-0032).
+struct Runtime::MtpFiles {
+  struct File {
+    explicit File(const std::string &path) : fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC)) {
+      if (fd < 0) throw std::runtime_error("cannot open the MTP tensor " + path);
+    }
+    File(const File &) = delete;
+    File &operator=(const File &) = delete;
+    ~File() {
+      ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+      ::close(fd);
+    }
+    int fd;
+  };
+  std::unordered_map<std::string, File> open;
 
-void Runtime::load_mtp_weights(Card &card) {
+  std::vector<uint16_t> read(const std::string &dir, const std::string &name, size_t elements, bool last) {
+    auto it = open.try_emplace(name, dir + "/" + name).first;
+    std::vector<uint16_t> v(elements);
+    size_t got = 0;
+    while (got < elements * 2) {
+      ssize_t n = ::pread(it->second.fd, reinterpret_cast<uint8_t *>(v.data()) + got, elements * 2 - got, got);
+      if (n <= 0) throw std::runtime_error("the MTP tensor " + name + " is short");
+      got += (size_t)n;
+    }
+    if (last) open.erase(it);
+    return v;
+  }
+};
+
+void Runtime::load_mtp_weights(Card &card, MtpFiles &files) {
   const auto &s = *mtp_shape_;
   const uint32_t E = s.target.embd;
   MtpCard &M = *card.mtp;
@@ -153,8 +167,9 @@ void Runtime::load_mtp_weights(Card &card) {
   auto source = [&](const char *suffix) -> const GgufTensor & {
     return staged_.read(weights.at(blk(L, suffix)), *reader_);
   };
+  auto raw_tensor = [&](const std::string &name) { return files.read(dir, name, s.elements.at(name), c + 1 == C); };
   auto tensor = [&](const std::string &raw, const char *gguf_suffix) {
-    return from_gguf ? gguf_bf16(source(gguf_suffix)) : mtp_tensor(dir, raw, s.elements.at(raw));
+    return from_gguf ? gguf_bf16(source(gguf_suffix)) : raw_tensor(raw);
   };
   // Raw BF16 norms take +1 (llama.cpp's converter already shifts GGUF norms).
   auto norm = [&](const std::string &raw, const char *gguf_suffix) {
@@ -165,7 +180,7 @@ void Runtime::load_mtp_weights(Card &card) {
       raw_to_float(t.type, t.data, f.data(), f.size());
       return devf(f);
     }
-    auto h = mtp_tensor(dir, raw, s.elements.at(raw));
+    auto h = raw_tensor(raw);
     std::vector<float> f(h.size());
     for (size_t i = 0; i < h.size(); i++) f[i] = bf16f(h[i]) + 1.0f;
     return devf(f);
@@ -344,10 +359,8 @@ void Runtime::load_mtp_weights(Card &card) {
       }
     }
     if (!cached) {
-      auto gu = mtp_tensor(dir, "mtp.layers.0.mlp.experts.gate_up_proj",
-                           s.elements.at("mtp.layers.0.mlp.experts.gate_up_proj"));
-      auto dn = mtp_tensor(dir, "mtp.layers.0.mlp.experts.down_proj",
-                           s.elements.at("mtp.layers.0.mlp.experts.down_proj"));
+      auto gu = raw_tensor("mtp.layers.0.mlp.experts.gate_up_proj");
+      auto dn = raw_tensor("mtp.layers.0.mlp.experts.down_proj");
       const size_t grow = ggml_row_size((ggml_type)qt, E), drow = ggml_row_size((ggml_type)qt, ff);
       // Written to a temporary file and renamed into place once complete, so a reader never sees half a file.
       std::string tmp = cache_path.empty() ? "" : cache_path + ".tmp." + std::to_string(::getpid());
@@ -408,26 +421,30 @@ void Runtime::load_mtp_weights(Card &card) {
   card.up->copy(M.first, M.first_host.data(), opt_.slots * 4);  // ordered before the counts upload below
 }
 
-void Runtime::load_mtp(Card &card, Transition *tx) {
+void Runtime::load_mtp(Transition *tx) {
+  MtpFiles files;
   const auto &s = *mtp_shape_;
   const uint32_t E = s.target.embd;
-  card.mtp = std::make_unique<MtpCard>();
-  MtpCard &M = *card.mtp;
-  if (tx) tx->mtp(card);
-  else load_mtp_weights(card);
-  constexpr size_t W = STEP_MAX_ROWS;
-  auto fbuf = [&](size_t n) { return upload<float>(card, nullptr, W * n * 4); };
-  M.R = fbuf(s.hc_dim());
-  M.e = fbuf(E);
-  M.en = fbuf(E);
-  M.hn = fbuf(s.hc_dim());
-  M.hs = fbuf(s.hc_dim());
-  M.plan = upload<StepPlan>(card, nullptr, sizeof(StepPlan));
-  M.rest = upload<StepPlan>(card, nullptr, sizeof(StepPlan));
-  {
-    std::vector<uint32_t> n(s.target.hc * W + 1);
-    for (uint32_t i = 0; i < n.size(); i++) n[i] = i;
-    M.counts = upload<uint32_t>(card, n.data(), n.size() * 4);
+  for (uint32_t c = 0; c < last_width(); ++c) {
+    auto &card = group_card(ngroups() - 1, c);
+    card.mtp = std::make_unique<MtpCard>();
+    MtpCard &M = *card.mtp;
+    if (tx) tx->mtp(card);
+    else load_mtp_weights(card, files);
+    constexpr size_t W = STEP_MAX_ROWS;
+    auto fbuf = [&](size_t n) { return upload<float>(card, nullptr, W * n * 4); };
+    M.R = fbuf(s.hc_dim());
+    M.e = fbuf(E);
+    M.en = fbuf(E);
+    M.hn = fbuf(s.hc_dim());
+    M.hs = fbuf(s.hc_dim());
+    M.plan = upload<StepPlan>(card, nullptr, sizeof(StepPlan));
+    M.rest = upload<StepPlan>(card, nullptr, sizeof(StepPlan));
+    {
+      std::vector<uint32_t> n(s.target.hc * W + 1);
+      for (uint32_t i = 0; i < n.size(); i++) n[i] = i;
+      M.counts = upload<uint32_t>(card, n.data(), n.size() * 4);
+    }
   }
 }
 

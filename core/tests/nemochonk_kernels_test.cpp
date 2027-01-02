@@ -2,11 +2,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <iterator>
 #include <numeric>
 #include <random>
+#include <string>
 #include <vector>
 
+#include "models/shared/kernel_layout.h"
 #include "moe_tile.h"
 #include "nemochonk_reference.h"
 #include "step.h"
@@ -25,7 +28,8 @@ static T *host(ze::Runtime &rt, size_t count) {
 
 static void check_attention(ze::Runtime &rt, ze::Library &lib, ze::List &list, uint32_t heads) {
   constexpr uint32_t width = 256, budget = 2048, pages = budget / KV_PAGE_CELLS;
-  constexpr uint32_t lengths[] = {1, 63, 64, 65, 67, 129, 2048};
+  // Nine rows leave the final Xe2 group partial with either head count.
+  constexpr uint32_t lengths[] = {1, 63, 64, 65, 67, 128, 129, 2047, 2048};
   constexpr uint32_t rows = std::size(lengths);
   const uint32_t size = rows * heads * width;
   auto *step = host<StepPlan>(rt, 1);
@@ -41,7 +45,7 @@ static void check_attention(ze::Runtime &rt, ze::Library &lib, ze::List &list, u
   for (uint32_t p = 0; p < pages; ++p) pt[p] = pages - 1 - p;
   for (uint32_t i = 0; i < budget; ++i) {
     const auto cell = kv_cell(pt[i / KV_PAGE_CELLS], i);
-    k[cell * width] = ggml_fp32_to_bf16(i == 64 ? 1.f : 0.f);
+    k[cell * width] = k[cell * width + width - 1] = ggml_fp32_to_bf16(i == 64 ? 1.f : 0.f);
     for (uint32_t d = 0; d < width; ++d)
       v[cell * width + d] = ggml_fp32_to_bf16((i < 64 ? 1.f : -1.f) * (d % 3 ? -1.f : 1.f));
   }
@@ -49,24 +53,34 @@ static void check_attention(ze::Runtime &rt, ze::Library &lib, ze::List &list, u
     counts[r] = lengths[r];
     step->rows[r].pos = counts[r] - 1;
     for (uint32_t i = 0; i < counts[r]; ++i) cells[r * budget + i] = i;
-    for (uint32_t h = 0; h < heads; ++h)
-      q[(r * heads + h) * width] = ggml_fp32_to_bf16(h % 2 ? 32.f : 0.f);
+    // The first and last channels cancel except on a different head in each four-head tile.
+    for (uint32_t h = 0; h < heads; ++h) {
+      const uint32_t at = (r * heads + h) * width;
+      q[at] = ggml_fp32_to_bf16(16.f);
+      q[at + width - 1] = ggml_fp32_to_bf16(h % 4 == h / 4 ? 16.f : -16.f);
+    }
   }
   auto kernel = [&](const char *name) { return lib.get(0, "attention_bf16", name); };
   list.launch(kernel("attn_transpose"), {q, qt}, heads, rows, 1, width);
-  const uint32_t g_rows = 8u / (heads / 8u);
-  list.launch(kernel("p_attn_xmx"), {qt, pt, k, v, heads, heads, 1u, cells, counts, prompt, prefill, pages, budget, nullptr, nullptr, budget},
-              1, (rows + g_rows - 1u) / g_rows, 1, width);
+  const auto grid = kernel_layout::select_nano_prompt(lib.arch(0), heads, rows);
+  const auto attn = kernel("p_attn_xmx");
+  if (lib.arch(0).is_hpg()) {
+    ze_kernel_properties_t props = {ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES};
+    ZE_CHECK(zeKernelGetProperties(attn, &props));
+    EXPECT(props.localMemSize <= 32768 && props.spillMemSize == 0, "Xe-HPG prompt: SLM %u, spills %u",
+           props.localMemSize, props.spillMemSize);
+  }
+  list.launch(attn, {qt, pt, k, v, heads, heads, 1u, cells, counts, prompt, prefill, pages, budget, nullptr, nullptr, budget},
+              1, grid.groups, 1, grid.local_x);
   list.launch(kernel(heads == 8 ? "attn_split8" : "attn_split"),
               {q, k, v, pt, pages, heads, 1u, cells, counts, step, part, nullptr, nullptr, budget}, 1, rows, budget / 64, width);
   list.launch(kernel(heads == 8 ? "attn_merge8" : "attn_merge"), {heads, counts, step, part, decode},
               heads, rows, 1, width);
   list.synchronize();
-  // Even heads have uniform scores. Odd heads put their maximum in the second 64-cell block.
   auto bf = [](float x) { return ggml_bf16_to_fp32(ggml_fp32_to_bf16(x)); };
   for (uint32_t r = 0; r < rows; ++r)
     for (uint32_t h = 0; h < heads; ++h) {
-      const double peak = h % 2 ? std::exp(2.) : 1.;
+      const double peak = h % 4 == h / 4 ? std::exp(2.) : 1.;
       const double sum = lengths[r] + (lengths[r] > 64 ? peak - 1. : 0.);
       double result = 0.;
       for (uint32_t i = 0; i < lengths[r]; ++i)
@@ -379,6 +393,41 @@ static float a8_scale(const uint8_t *row, uint32_t n, uint32_t i) {
   return scale;
 }
 
+// The peak tests tanh contraction. The other product rounds to 3.5f before the half-unit bias.
+static void check_full_w1(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
+  constexpr uint32_t n = MOE_WG_ROWS, k = 64, stride = k + k / 8, hidden = n + n / 8, ranks = 4;
+  constexpr float dots[] = {0x1.8d52a8p-2f, 0x1.2d44a6p+1f};
+  const float capped = float(16 * std::tanh(double(dots[1]) / 16));
+  const float scale = capped * capped / 127;
+  auto *w = host<uint8_t>(rt, n * k / 2 + n * k / 32), *x = host<uint8_t>(rt, stride);
+  w[0] = w[k / 2 + 16] = 2;  // Each row selects one block's first value with weight +1.
+  std::fill_n(w + n * k / 2, n * k / 32, 127);
+  x[0] = x[32] = 1;
+  x[1] = x[33] = 127;
+  std::memcpy(x + k, dots, sizeof(dots));
+  auto *group = host<MoeGroup>(rt, 1);
+  auto *count = host<uint32_t>(rt, 1);
+  *count = 1;
+  auto *h = host<uint8_t>(rt, ranks * hidden);
+  std::vector<uint8_t> want(ranks * hidden, 0xff);
+  const void *none = nullptr;
+  for (uint32_t g = 1; g <= ranks; ++g) {
+    *group = {0, g, {0, 1, 2, 3}};
+    std::fill_n(h, ranks * hidden, 0xff);
+    list.launch(lib.get(0, "moe_mxfp4_w1_g" + std::to_string(g), "moe_w1_act_a8"),
+                {w, uint64_t(0), group, count, n, k / 32, uint64_t(0), x, k, stride, ranks, h, none},
+                1, 1, 1, 16 * MOE_WG_ROWS / MOE_DOWN_ROWS(QT_MXFP4, g));
+    list.synchronize();
+    auto *row = want.data() + (g - 1) * hidden;
+    std::fill_n(row, hidden, 0);
+    row[0] = 4;
+    row[1] = 127;
+    std::memcpy(row + n, &scale, sizeof(scale));
+    check_bytes("full W1", h, want);
+  }
+  for (void *p : {(void *)w, (void *)x, (void *)group, (void *)count, (void *)h}) rt.free(p);
+}
+
 // Four blocks: one BF16 step below, at and above a power-of-two scale boundary, then all zeros.
 static void scale_boundaries(ggml_bf16_t *w, ggml_bf16_t *x) {
   constexpr float midpoints[] = {.25f, .75f, 1.25f, 1.75f, 2.5f, 3.5f, 5.f};
@@ -512,7 +561,7 @@ static void check_routes(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
   weights[2] = 2.f / 64;
   for (auto *peer : {static_cast<float *>(nullptr), second}) {
     list.launch(lib.get(0, "router_bf16", "route_sum"), {products, peer, cpu, mask, weights, sum},
-                rows * width / 128, 1, 1, 128);
+                width / 128, rows, 1, 128);
     list.barrier();
     list.launch(lib.get(0, "router_bf16", "latent_norm"), {sum, gamma, width, 1e-6f, norm}, rows, 1, 1, 256);
     list.synchronize();
@@ -556,4 +605,5 @@ int main() {
   check_gdp_padding(rt, lib, list);
   check_mxfp4(rt, lib, list, false);
   check_mxfp4(rt, lib, list, true);
+  check_full_w1(rt, lib, list);
 }

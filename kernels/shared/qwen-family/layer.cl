@@ -1,22 +1,9 @@
-// Decode steps for Qwen4-35B-A3B.
+// Qwen decode and draft kernels. The recorded width can exceed plan->nrows. A window groups
+// consecutive positions of each slot. All rows store keys and values before attention reads them.
 #include "a8.h"
-#include "sync.h"
+#include "attention_cells.h"
 #include "builtins.h"
 #include "layout.h"
-#include "moe_tile.h"
-#include "ring_commit.h"
-#include "step.h"
-#include "topk.h"
-#include "xmx.h"
-
-#define RT_USED Q_USED
-#define RT_SG SG_SIZE
-#include "qwen-family/decode_router.h"
-
-#define MG_USED Q_USED
-#include "moe_group.h"
-
-// Row arithmetic and positions for decode steps.
 #define ATT_D Q_ATT_D
 #define ATT_HEADS Q_ATT_H
 #define ATT_KV Q_ATT_KV
@@ -33,6 +20,20 @@
 #define INDEX_DIM Q_IDX_D
 #include "indexer.h"
 #include "math.h"
+#include "moe_tile.h"
+#include "plan.h"
+#include "ring_commit.h"
+#include "step.h"
+#include "sync.h"
+#include "qwen-family/selection.h"
+#include "xmx.h"
+
+#define RT_USED Q_USED
+#define RT_SG SG_SIZE
+#include "qwen-family/decode_router.h"
+
+#define MG_USED Q_USED
+#include "moe_group.h"
 
 // Hyper-connections (section 1)
 
@@ -97,6 +98,11 @@ REQD_SG __kernel void hc_up_mix_hpg(__global const ushort *W, __global const ush
 }
 #endif
 
+// Keep the Xe2 expansion identical to the standalone combine.
+#define HC_INJECT(y)                                                                                         \
+  for (uint s = 0; s < Q_HC; s++)                                                                            \
+    R[(ulong)r * Q_HC_DIM + s * Q_EMBD + i] += hc_gain(inject[r * inj_stride + s]) * y
+
 // After an exchange (1.2): y = the cards' partial sums added in card order, R_s += 2 sigma(inject_s / 4) y. P holds
 // ncards blocks of [width][Q_EMBD]; inject rows are inj_stride apart. Groups (Q_EMBD / 64, width), 64.
 __kernel void hc_combine(__global const float *P, uint ncards, uint width, __global const float *inject,
@@ -105,9 +111,21 @@ __kernel void hc_combine(__global const float *P, uint ncards, uint width, __glo
   ROW_OR_RETURN(r)
   float y = 0.0f;
   for (uint c = 0; c < ncards; c++) y += P[((ulong)c * width + r) * Q_EMBD + i];
-  for (uint s = 0; s < Q_HC; s++)
-    R[(ulong)r * Q_HC_DIM + s * Q_EMBD + i] += hc_gain(inject[r * inj_stride + s]) * y;
+  HC_INJECT(y);
 }
+
+#ifdef ENGINE_HPG
+// Before rms_norm, start with rank zero as in hc_combine_norm. Adding a leading +0 would lose -0.
+__kernel void hc_combine_pair(__global const float *P, uint ncards, uint width, __global const float *inject,
+                              uint inj_stride, __global const StepPlan *plan, __global float *R) {
+  uint i = get_global_id(0), r = get_group_id(1);
+  ROW_OR_RETURN(r)
+  float y = P[(ulong)r * Q_EMBD + i];
+  if (ncards > 1) y += P[((ulong)width + r) * Q_EMBD + i];
+  HC_INJECT(y);
+}
+#endif
+#undef HC_INJECT
 
 // hc_combine, then rms_norm of the block that follows (gamma) into out and outb, in one pass: the same sums in the
 // same order as the two kernels. Up to two cards. Groups (Q_HC, width), 256.
@@ -117,6 +135,7 @@ __kernel void hc_combine_norm(__global const float *P, uint ncards, uint width, 
   __local float red[64];
   hc_combine_norm_impl(P, ncards, width, inject, inj_stride, gamma, plan, R, out, outb, red);
 }
+
 // Gated DeltaNet (section 2). This card's share: nkh key heads and nvh value heads, local value head lv
 // reading local key head lv % nkh. Channels of m and u: [q: nkh x 128 | k: nkh x 128 | v: nvh x 128], rows nch apart.
 
@@ -134,7 +153,8 @@ __kernel void gdn_conv(__global const float *m, __global const float *w, __globa
 __kernel void gdn_conv_commit(__global const float *wm, __global float *state, ulong slot_stride, uint nch,
                               __global const CommitPlan *cp) {
   uint ch = get_global_id(0);
-  if (ch < nch) ring_commit_channel(wm, nch, state, slot_stride, nch, 0, ch, Q_GDN_HIST, cp);
+  if (ch >= nch) return;
+  ring_commit_channel(wm, nch, state, slot_stride, nch, 0u, ch, Q_GDN_HIST, cp);
 }
 
 // The recurrence (2.5) and the gated output norm (2.6), row after row: one work-group of 512 per local value head,
@@ -189,8 +209,8 @@ REQD_SG __kernel void gdn_recur(__global const float *u, uint nch, __global cons
     if (!window) gdn_store(sr, p, st);
     out *= rsqrt((float)Q_GDN_D);
     float ss = wg_sum(p == 0 ? out * out : 0.0f, red);
-    out = out * rsqrt(ss / (float)Q_GDN_D + Q_EPS) * norm[j] * sigmoid(z[((ulong)r * nvh + lv) * Q_GDN_D + j]);
     if (p == 0) {
+      out = out * rsqrt(ss / (float)Q_GDN_D + Q_EPS) * norm[j] * sigmoid(z[((ulong)r * nvh + lv) * Q_GDN_D + j]);
       o[((ulong)r * nvh + lv) * Q_GDN_D + j] = out;
       os[j] = out;
     }
@@ -201,6 +221,7 @@ REQD_SG __kernel void gdn_recur(__global const float *u, uint nch, __global cons
   }
 }
 
+#ifdef GDN_TILES
 // Each group owns one tile of value columns for wide distinct-slot steps. o holds unnormalized values for gdn_output.
 REQD_SG __kernel void gdn_recur_tiled(__global const float *u, uint nch, __global const float *ab,
                                       __global const float *A, __global const float *dt, __global float *gb,
@@ -271,6 +292,8 @@ REQD_SG __kernel void gdn_output(__global const float *o, __global const float *
     a8_store(vload2(sg_lane(), os + 32 * sg), oa + (ulong)r * (K + K / 8), K, lv * (Q_GDN_D / 32) + sg);
 }
 
+#endif
+
 #include "qwen-family/gdn_commit.h"
 
 REQD_SG __kernel void gdn_commit(__global const float *u, uint nch, __global const float *gb, __global float *S,
@@ -278,8 +301,7 @@ REQD_SG __kernel void gdn_commit(__global const float *u, uint nch, __global con
   gdn_commit_rows(u, nch, gb, S, slot_stride, nkh, nvh, cp);
 }
 
-// Sparse attention (section 3). Local query head lh reads KV head lh / (nq / nkv).
-
+// Sparse attention (section 3). Each card owns whole KV heads and their query heads.
 #include "qwen-family/decode_keys.h"
 
 // Q rows hold nq heads of 512: query (256) then gate (256). K and V rows hold nkv heads of 256. Work-groups
@@ -291,8 +313,9 @@ __kernel void attn_prep(__global float *Q, __global const float *K, __global con
                         __global const uint *pt, uint npp, __global const StepPlan *plan,
                         __global const SlotRope *sr, __global uchar *kh, __global uchar *vh,
                         __global const uint *where, float fs, uint yl, uint yh) {
-  __local float x[Q_ATT_D], y[Q_ATT_D], red[64];
-  attn_prep_impl(Q, K, V, qn, kn, nq, nkv, kc, vc, pt, npp, plan, sr, kh, vh, where, fs, yl, yh, false, x, y, red);
+  __local float x[Q_ATT_D], red[64];
+  __local uint4 blk[KV_HEAD_BYTES / 16];
+  attn_prep_impl(Q, K, V, qn, kn, nq, nkv, kc, vc, pt, npp, plan, sr, kh, vh, where, fs, yl, yh, false, x, red, blk);
 }
 
 // Staged KV streaming variant of attn_prep: writes the step's Q8_0 K and V rows into compact pinned staging buffers kh, vh.
@@ -301,8 +324,9 @@ __kernel void attn_prep_staged(__global float *Q, __global const float *K, __glo
                                __global uchar *kc, __global uchar *vc, __global const uint *pt, uint npp,
                                __global const StepPlan *plan, __global const SlotRope *sr, __global uchar *kh,
                                __global uchar *vh, __global const uint *where, float fs, uint yl, uint yh) {
-  __local float x[Q_ATT_D], y[Q_ATT_D], red[64];
-  attn_prep_impl(Q, K, V, qn, kn, nq, nkv, kc, vc, pt, npp, plan, sr, kh, vh, where, fs, yl, yh, true, x, y, red);
+  __local float x[Q_ATT_D], red[64];
+  __local uint4 blk[KV_HEAD_BYTES / 16];
+  attn_prep_impl(Q, K, V, qn, kn, nq, nkv, kc, vc, pt, npp, plan, sr, kh, vh, where, fs, yl, yh, true, x, red, blk);
 }
 
 // The indexer's keys are split by position between the cards (docs/DESIGN.md, section 4): block b belongs to card
@@ -344,8 +368,8 @@ __kernel void idx_score(__global const float *iq, __global const float *pooled, 
   scores[(ulong)r * nb_max + lb] = index_score(q, K);
 }
 
-// A row's candidates on this card: its best Q_IDX_BLOCKS blocks, in block order, as (block, score) pairs, after
-// their count: cand rows Q_IDX_CAND words apart. Rows within the width take every cell and send none. Groups (width),
+// A row's candidates on this card: its best IDX_CAPACITY blocks, in block order, as (block, score) pairs, after
+// their count: cand rows IDX_CAND words apart. Rows within the width take every cell and send none. Groups (width),
 // TOPK_WG.
 REQD_SG __kernel void idx_cand(__global const float *scores, uint nb_max, __global const StepPlan *plan,
                                __global uint *blocks_all, __global float *bscores_all, __global uint *cand_all, uint c,
@@ -355,42 +379,39 @@ REQD_SG __kernel void idx_cand(__global const float *scores, uint nb_max, __glob
   uint r = get_group_id(0), lid = get_local_id(0);
   ROW_OR_RETURN(r)
   uint nkv = plan->rows[r].pos + 1;
-  __global uint *cand = cand_all + (ulong)r * Q_IDX_CAND;
+  __global uint *cand = cand_all + (ulong)r * IDX_CAND;
   if (nkv <= Q_IDX_CELLS) {
     if (lid == 0) cand[0] = 0;
     return;
   }
   uint own = idx_own(nkv / Q_IDX_BLOCK, c, C);
-  __global uint *blocks = blocks_all + (ulong)r * Q_IDX_BLOCKS;
-  __global float *bscores = bscores_all + (ulong)r * Q_IDX_BLOCKS;
-  uint got = topk_select(scores + (ulong)r * nb_max, own, Q_IDX_BLOCKS, blocks, bscores, hist, scan);
+  __global uint *blocks = blocks_all + (ulong)r * IDX_CAPACITY;
+  __global float *bscores = bscores_all + (ulong)r * IDX_CAPACITY;
+  uint got = topk_select(scores + (ulong)r * nb_max, own, IDX_CAPACITY, blocks, bscores, hist, scan);
   barrier(CLK_GLOBAL_MEM_FENCE);
   for (uint i = lid; i < got; i += TOPK_WG) vstore2((uint2)(blocks[i] * C + c, as_uint(bscores[i])), 1 + i, cand);
   if (lid == 0) cand[0] = got;
 }
 
-// Merge the cards' candidates in block order so lower block IDs win ties across cards.
-// Emit the selected whole blocks in order, followed by every cell of the unfinished block.
+// Merge in block order to break ties by lower block on both cards. Groups (width), TOPK_WG.
 REQD_SG __kernel void idx_merge(__global const uint *cand_all, uint C, uint width, __global const StepPlan *plan,
-                                __global float *merged_all, __global uint *blocks_all,
+                                __global float *merged_all, __global uint *blocks_all, __global float *bscores_all,
                                 __global uint *cells_all, __global uint *ncells) {
   __local uint hist[TOPK_HIST];
   __local uint scan[TOPK_WG];
-  __local uint mb[2 * Q_IDX_BLOCKS], lb[2][Q_IDX_BLOCKS];
+  __local uint mb[2 * IDX_CAPACITY], lb[2][IDX_CAPACITY];
   uint r = get_group_id(0), lid = get_local_id(0);
   ROW_OR_RETURN(r)
   uint nkv = plan->rows[r].pos + 1;
   __global uint *cells = cells_all + (ulong)r * Q_IDX_CELLS;
   if (nkv <= Q_IDX_CELLS) {
-    for (uint i = lid; i < nkv; i += TOPK_WG)
-      cells[i] = i;
-    if (lid == 0) ncells[r] = nkv;
+    causal_cells(nkv, lid, TOPK_WG, cells, ncells + r);
     return;
   }
   // The cards' lists (C is 1 or 2) are host memory: read in one round trip, a count and a pair per work-item (a list
-  // has at most Q_IDX_BLOCKS < TOPK_WG pairs), with the blocks copied to local memory for the searches.
-  __global const uint *c0 = cand_all + (ulong)r * Q_IDX_CAND, *c1 = cand_all + ((ulong)width + r) * Q_IDX_CAND;
-  const bool has = lid < Q_IDX_BLOCKS;
+  // has at most IDX_CAPACITY < TOPK_WG pairs), with the blocks copied to local memory for the searches.
+  __global const uint *c0 = cand_all + (ulong)r * IDX_CAND, *c1 = C > 1 ? cand_all + ((ulong)width + r) * IDX_CAND : 0;
+  const bool has = lid < IDX_CAPACITY;
   uint n0 = c0[0], n1 = C > 1 ? c1[0] : 0;
   uint2 p0 = has ? vload2(1 + lid, c0) : (uint2)(0), p1 = has && C > 1 ? vload2(1 + lid, c1) : (uint2)(0);
   if (lid < n0) lb[0][lid] = p0.x;
@@ -398,7 +419,7 @@ REQD_SG __kernel void idx_merge(__global const uint *cand_all, uint C, uint widt
   barrier(CLK_LOCAL_MEM_FENCE);
   // The merged list, by block: each candidate's place is its rank in its own list plus the other list's candidates
   // of lower blocks.
-  __global float *merged = merged_all + (ulong)r * 2 * Q_IDX_BLOCKS;
+  __global float *merged = merged_all + (ulong)r * 2 * IDX_CAPACITY;
   const uint total = n0 + n1;
   if (lid < n0) {
     uint at = lid + idx_below(lb[1], n1, p0.x);
@@ -411,16 +432,8 @@ REQD_SG __kernel void idx_merge(__global const uint *cand_all, uint C, uint widt
     merged[at] = as_float(p1.y);
   }
   barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
-  __global uint *blocks = blocks_all + (ulong)r * Q_IDX_BLOCKS;
-  topk_select(merged, total, Q_IDX_BLOCKS, blocks, 0, hist, scan);
-  barrier(CLK_GLOBAL_MEM_FENCE);
-  if (lid < Q_IDX_BLOCKS) {
-    uint first = mb[blocks[lid]] * Q_IDX_BLOCK;
-    for (uint k = 0; k < Q_IDX_BLOCK; k++) cells[lid * Q_IDX_BLOCK + k] = first + k;
-  }
-  const uint tail = nkv % Q_IDX_BLOCK;
-  if (lid < tail) cells[Q_IDX_TOPK + lid] = nkv - tail + lid;
-  if (lid == 0) ncells[r] = Q_IDX_TOPK + tail;
+  selected_cells(nkv, false, merged, total, mb, blocks_all + (ulong)r * IDX_CAPACITY,
+                 bscores_all + (ulong)r * IDX_CAPACITY, cells, ncells + r, hist, scan);
 }
 
 REQD_SG __kernel void attn_split(__global const float *Q, __global const uchar *kc, __global const uchar *vc,
@@ -465,12 +478,7 @@ __kernel void cpu_wait(__global const uint *nmiss, __global const uint *ans_seq,
   uint any = 0;
   for (uint r = 0; r < plan->nrows; r++) any += nmiss[r];
   if (any == 0) return;
-  const uint want = plan->step;
-  for (uint i = 0; i < (1u << 30); i++) {
-    svm_acquire_fence();
-    if (*(volatile __global const uint *)ans_seq == want) return;
-  }
-  *stuck = 1;
+  if (!svm_wait_flag(ans_seq, plan->step, 1u << 30)) *stuck = 1;
 }
 
 // This card's partial sum of the block (4.3, 4.4) for row r: the cached experts' outputs y[r][k] weighted in rank
@@ -492,40 +500,12 @@ __kernel void moe_combine(__global const float *y, __global const float *w, __gl
   out[(ulong)r * Q_EMBD + i] = acc;
 }
 
+// The step's cached experts grouped (MoeGroup, kernels/shared/moe_group.h). One work-group of MG_WG.
 REQD_SG __kernel void moe_group(__global const int *slots, __global const StepPlan *plan, __global MoeGroup *groups,
                                 __global uint *ngroups) {
   __local int sl[MG_WG];
   __local uint scan[MG_SCAN_SLM];
   group_slots(slots, plan, groups, ngroups, sl, scan);
-}
-
-// The fused router's single sub-group groups the row's slots, including repeated slots.
-static inline void group_router_row(int slot, __global MoeGroup *groups, __global uint *ngroups) {
-  const uint a = sg_lane();
-  const int s = a < Q_USED ? slot : -1;
-  uint leader = a, rank = 0, cnt = 0;
-  for (uint b = 0; b < Q_USED; b++) {
-    const int sb = sub_group_broadcast(s, b);
-    if (s >= 0 && sb == s) {
-      if (b < a) {
-        if (leader == a) leader = b;
-        rank++;
-      } else {
-        cnt++;
-      }
-    }
-  }
-  const uint head = s >= 0 && leader == a;
-  const uint g = (uint)sg_shuffle_ul((ulong)sub_group_scan_exclusive_add(head), leader);
-  if (s >= 0) {
-    groups[g].asg[rank] = a;
-    if (head) {
-      groups[g].slot = s;
-      groups[g].n = cnt;
-    }
-  }
-  const uint ng = sub_group_reduce_add(head);
-  if (a == 0) *ngroups = ng;
 }
 
 // One group per step routes rows, then groups the slots. At the tuned width with a single row, sub-groups 0..2
@@ -561,7 +541,7 @@ REQD_SG __kernel void router_group(__global const float *rl, __global const int 
     const int id = (int)win.y, slot = lane < Q_USED ? sm[id] : 0;
     const uint n = rt_finish(0, id, rt_value(win.x), slot, ms, ids_all, w_all, slots_all, nmiss, jobs);
     if (jobs) rt_publish(jobs, n, plan);
-    group_router_row(slot, groups, ngroups);
+    group_row(slot, groups, ngroups);
     return;
   }
   if (sg < plan->nrows)
@@ -589,7 +569,8 @@ __kernel void swiglu_rows(__global const float *g, __global const float *u, uint
   ROW_OR_RETURN(r)
   if (i < ff) h[(ulong)r * ff + i] = silu(g[(ulong)r * ff + i]) * u[(ulong)r * ff + i];
 }
-// The PLE module on layer 1 (MODEL_IO.md, 1.3). k rows = W_k u (Q_HC x Q_EMBD), v rows = W_v u (Q_EMBD).
+
+// The PLE module on layer 1 (MODEL_IO.md, 1.3). k rows = W_k u (Q_HC_DIM), v rows = W_v u (Q_EMBD).
 
 #include "qwen-family/ple.h"
 
@@ -615,16 +596,12 @@ __kernel void ple_conv(__global const float *N, __global const float *v, __globa
 __kernel void ple_commit(__global const float *N, __global float *hist, ulong slot_stride,
                          __global const CommitPlan *cp) {
   uint ch = get_global_id(0);
-  for (uint k = 0; k < cp->nruns; k++) {
-    __global const CommitRun *run = cp->runs + k;
-    __global float *h = hist + run->slot * slot_stride;
-    for (uint r = 0; r < run->n; r++)
-      h[((run->pos0 + r) % 9) * Q_HC_DIM + ch] = N[(ulong)(run->row0 + r) * Q_HC_DIM + ch];
-  }
+  ring_commit_channel(N, Q_HC_DIM, hist, slot_stride, Q_HC_DIM, 0u, ch, Q_PLE_HIST, cp);
 }
+
 // The draft (MTP) layer's own steps (MODEL_IO.md, section 3); its decoder layer runs on the kernels above.
 
-// mtp_norm_e: out[r] = RMSNorm(e[r]) * g over the token's embedding. Groups (width), 256.
+// mtp_norm_e: out[r] = RMSNorm(e[r]) * g over Q_EMBD values (the token's embedding). Groups (width), 256.
 __kernel void mtp_norm_e(__global const float *e, __global const float *g, __global const StepPlan *plan,
                          __global float *out) {
   __local float red[64];
@@ -672,24 +649,25 @@ __kernel void mtp_cells(__global const uint *first, __global const StepPlan *pla
   for (uint i = get_local_id(0); i < n; i += get_local_size(0)) cells[i] = pos + 1 - n + i;
   if (get_local_id(0) == 0) ncells[r] = n;
 }
+
 #include "qwen-family/stream.h"
 
 REQD_SG __kernel void kvs_claim(__global const uint *pt, uint npp, uint npages, __global const uint *cells_all,
-                                __global const uint *ncells, __global const StepPlan *plan, __global uint *where,
+                                __global uint *ncells, __global const StepPlan *plan, __global uint *where,
                                 __global uint *spage, __global uint *ref, __global uint *mark, __global uint *kst,
-                                uint ahead, __global uint *miss, uint maxmiss) {
+                                uint ahead, __global uint *miss, uint maxmiss, __global uint *failed) {
   __local uint nm;
-  kvs_claim_core(pt, npp, npages, cells_all, ncells, plan, where, spage, ref, mark, kst, ahead, miss, maxmiss, &nm, 0);
+  kvs_claim_core(pt, npp, npages, cells_all, ncells, plan, where, spage, ref, mark, kst, ahead, miss, maxmiss, &nm, 0, failed);
 }
 
-// Staged KV streaming variant: publishes the missed page ids and signals the host doorbell `req` (`[seq, nmiss, pages...]`).
+// Staged KV streaming variant: publishes missed page ids and signals the host doorbell `req` (`[seq, nmiss, pages...]`).
 REQD_SG __kernel void kvs_claim_staged(__global const uint *pt, uint npp, uint npages, __global const uint *cells_all,
-                                       __global const uint *ncells, __global const StepPlan *plan,
+                                       __global uint *ncells, __global const StepPlan *plan,
                                        __global uint *where, __global uint *spage, __global uint *ref,
                                        __global uint *mark, __global uint *kst, uint ahead, __global uint *miss,
-                                       uint maxmiss, __global uint *req) {
+                                       uint maxmiss, __global uint *req, __global uint *failed) {
   __local uint nm;
-  kvs_claim_core(pt, npp, npages, cells_all, ncells, plan, where, spage, ref, mark, kst, ahead, miss, maxmiss, &nm, req);
+  kvs_claim_core(pt, npp, npages, cells_all, ncells, plan, where, spage, ref, mark, kst, ahead, miss, maxmiss, &nm, req, failed);
 }
 
 // One-work-item doorbell wait until the CPU has populated kvs_stage_ with kst[2] missed pages.

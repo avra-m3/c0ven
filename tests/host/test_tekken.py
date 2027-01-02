@@ -13,6 +13,7 @@ from starlette.testclient import TestClient
 from tokenizers import Tokenizer, models
 
 from engine.models.shared.dflash import draft_vocab
+from frontend import generate, openai_api
 from frontend.app import create_app
 from frontend.model import load
 from frontend.output import Content, Reasoning, ToolCallError, ToolCallStart
@@ -536,6 +537,24 @@ def test_audio_rejected_before_generation(tmp_path: Path, path: str, field: str)
     assert reply.status_code == 400
     assert "no audio encoder weights" in reply.json()["error"]["message"]
     assert not engine.prompts
+
+
+def test_tekken_renders_text_only_on_demand(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    model = load(None, tokenizer_json=_write_tekken(tmp_path / "tekken.json"))
+    calls = 0
+
+    def text(tk: Tokenizer, ids: list[int]) -> str:
+        nonlocal calls
+        calls += 1
+        return decode(tk, ids)
+
+    monkeypatch.setattr(generate, "decode", text)
+    req, _, _ = openai_api.parse_completion({"prompt": "go"}, model.defaults)
+    prompt = generate.render(model, req)
+    assert prompt.ids
+    assert not calls
+    assert prompt.text == decode(model.tokenizer, prompt.ids) == prompt.text
+    assert calls == 1
 
 
 @pytest.mark.parametrize("suffix", [None, "", "\n    return c[SUFFIX]"])

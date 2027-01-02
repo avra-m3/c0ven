@@ -32,7 +32,21 @@ bool fits(const std::vector<StepIn> &r, bool streamed, uint32_t row_claims, uint
 }  // namespace
 
 int main() {
+  using engine::qwen_family::begin_kv_claim;
+  uint32_t covered[]{16, 32}, flags[]{7, 1, 1, 9};
+  StepIn rows[]{{0, 15}, {1, 16}};
+  EXPECT(!begin_kv_claim(rows, 32, covered, flags, 2) && covered[0] == 16 && covered[1] == 32,
+         "lost a reusable claim");
+  ++rows[0].pos;
+  EXPECT(begin_kv_claim(rows, 32, covered, flags, 2) && !covered[0] && !covered[1], "stale coverage on eviction");
+  EXPECT(flags[0] == 7 && !flags[1] && !flags[2] && flags[3] == 9, "reset outside the claim flags");
+  flags[2] = 1;
+  --rows[0].pos;
+  EXPECT(begin_kv_claim(rows, 32, covered, flags, 2) && !flags[2], "failed claim survived the retry");
+  covered[0] = covered[1] = 32;
+  EXPECT(begin_kv_claim(rows, 16, covered, flags, 2), "sparse rows must claim again");
   static_assert(STEP_MAX_RUN == 8 && STEP_MAX_ROWS == 16, "the rows below are for 8 and 16");
+  EXPECT(kv_ring_cell(65536, 65536, 65543) == (1ull << 32) + 7, "ring offset exceeds 32 bits");
   const uint32_t claims = 40;  // a row's claims at most, as kvs_row_claims gives for a shape
 
   // Slot 0 at positions 100 to 105 claims 59 pages (its last row's page, 26, and the 32 after it, short of 6 rows'

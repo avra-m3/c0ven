@@ -20,7 +20,7 @@ from engine.models.nemochonk.split import split_of
 from engine.models.nemochonk.tensors import LAYER_PATTERN, read_table, same_checkpoint
 from engine.models.shared.dflash import DraftKind, classify_draft_dir, find_dflash_dir, require_dflash_or_mtp
 from engine.models.shared.groups import configured_group_widths
-from engine.models.shared.open_config import build_open_config
+from engine.models.shared.open_config import TensorView, build_open_config
 from engine.models.shared.turns import LONG_SYSTEM, boundary_checkpoint_rule
 from engine.safetensors import index_path, is_safetensors, read_index
 from engine.scheduler import CheckpointRule
@@ -145,7 +145,8 @@ def open_config(
             elif draft.is_dir():
                 raise PlanError("Nano GGUF drafting requires a GGUF file or a DFlash 2 directory")
         mtp = draft is not None and dflash is None
-        table = read_table(model, draft=draft if draft and mtp and not indexed else mtp)
+        head = draft if draft and mtp and not indexed else mtp
+        table = read_table(model, draft=head)
         pattern = table.params["hybrid_layer_pattern"]
         if dflash and (table.params["vocab_size"] != 262_144 or pattern != LAYER_PATTERN):
             raise PlanError("Nano DFlash requires its trained layer schedule and vocabulary")
@@ -166,15 +167,18 @@ def open_config(
             )
 
         memory = resize(options)
-        tensors = tuple(
-            Tensor(t.name, _TYPE[t.dtype], t.shard, t.offset, t.nbytes, t.shape, split_of(t.name, pattern), t.layer)
-            for t in table.tensors
-            if t.loaded
-        )
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise PlanError(f"{model}: {exc}") from exc
     if options.context == 0:
         options = replace(options, context=memory.trained_context)
+
+    def inspect() -> tuple[Tensor, ...]:
+        # Capturing table here would keep every expert's headers alive after compact_sizes.
+        return tuple(
+            Tensor(t.name, _TYPE[t.dtype], t.shard, t.offset, t.nbytes, t.shape, split_of(t.name, pattern), t.layer)
+            for t in read_table(model, draft=head).tensors
+            if t.loaded
+        )
 
     def measure(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         if o.vision:
@@ -190,7 +194,7 @@ def open_config(
     config = build_open_config(
         mp,
         shard_paths=tuple(map(str, table.shard_paths)),
-        tensors=tensors,
+        tensors=TensorView(inspect),
         eos_ids=(2,),  # </s> in the checkpoint's Tekken v15 special tokens
         vocab_size=table.params["vocab_size"],
         deterministic=deterministic,

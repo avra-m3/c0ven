@@ -13,6 +13,7 @@
 #include "models/qwen4exp/kernel_sizes.h"
 #include "models/qwen4exp/layout.h"
 #include "models/shared/kernel_layout.h"
+#include "models/shared/qwen-family/runtime.h"
 #include "moe_tile.h"
 #include "step.h"
 #include "quant_reference.h"
@@ -47,6 +48,111 @@ std::vector<Group> host_groups(const std::vector<int32_t> &slots, uint32_t n) {
     out[at].asg.push_back(a);
   }
   return out;
+}
+
+void check_cache(ze::Runtime &rt, ze::Library &lib, ze::List &list, uint32_t card) {
+  struct Heads {
+    StepPlan plan;
+    SlotRope rope;
+    PromptPlan runs[PROMPT_MAX_RUNS];
+    uint32_t pos[4], where;
+    float k[Q_ATT_D], v[Q_ATT_D], norm[Q_ATT_D];
+    alignas(16) uint8_t kc[KV_HEAD_BYTES], vc[KV_HEAD_BYTES], kh[KV_HEAD_BYTES], vh[KV_HEAD_BYTES];
+  };
+  auto *p = static_cast<Heads *>(rt.alloc_host(sizeof(Heads)));
+  *p = {};
+  p->plan.nrows = p->runs[0].n = 1;
+  uint8_t expected[KV_HEAD_BYTES] = {};
+  // Leave one block zero. Vary the location of the maximum across the sub-groups of each other block.
+  for (uint32_t i = 0; i < Q_ATT_D; ++i) {
+    p->norm[i] = 1.0f;
+    p->k[i] = float(i % 7) - 3;
+    const uint32_t b = i / 32, j = i % 32;
+    if (!b) continue;
+    const auto v = j == b * 11 % 32 ? -127 : (int)j - 16;
+    p->v[i] = float(v * (1 << b));
+    expected[b * Q8_BLOCK + 1] = uint8_t((15 + b) << 2);
+    expected[b * Q8_BLOCK + 2 + j] = uint8_t(v);
+  }
+  for (bool exp : {false, true})
+    for (bool prompt : {false, true}) {
+      std::memset(p->vc, 0x55, KV_HEAD_BYTES);
+      std::memset(p->vh, 0xaa, KV_HEAD_BYTES);
+      std::memset(p->kc, 0x55, KV_HEAD_BYTES);
+      std::memset(p->kh, 0xaa, KV_HEAD_BYTES);
+      if (prompt)
+        list.launch(lib.get(card, exp ? "qwen4exp_prompt" : "qwen4_35b_prompt", "p_attn_prep"),
+                    {&p->k[0], &p->k[0], &p->v[0], &p->norm[0], &p->norm[0], 0u, 1u, &p->kc[0], &p->vc[0],
+                     nullptr, 1u, &p->runs[0], &p->pos[0], 4u, &p->k[0], 0u, &p->kh[0], &p->vh[0], &p->where,
+                     1.0f, 0u, 0u}, 1, 1, 1, Q_ATT_D);
+      else
+        list.launch(lib.get(card, exp ? "qwen4exp" : "qwen4_35b", "attn_prep_staged"),
+                    {&p->k[0], &p->k[0], &p->v[0], &p->norm[0], &p->norm[0], 0u, 1u, &p->kc[0], &p->vc[0],
+                     nullptr, 1u, &p->plan, &p->rope, &p->kh[0], &p->vh[0], &p->where, 1.0f, 0u, 0u}, 1, 1, 1, Q_ATT_D);
+      list.synchronize();
+      EXPECT(std::memcmp(p->kh, p->kc, KV_HEAD_BYTES) == 0, "resident keys differ from staging");
+      EXPECT(std::memcmp(p->vh, p->vc, KV_HEAD_BYTES) == 0, "resident values differ from staging");
+      EXPECT(std::memcmp(p->vh, expected, KV_HEAD_BYTES) == 0, "packed Q8 values or scales differ");
+    }
+  rt.free(p);
+}
+
+void check_stream(ze::Runtime &rt, ze::Library &lib, ze::List &list, uint32_t card) {
+  struct Claim {
+    StepPlan plan;
+    uint32_t cells[3], n, where[3], spage[3], ref[3], mark[3], state[5], miss[6], flags[2], req[5];
+  };
+  auto *p = static_cast<Claim *>(rt.alloc_host(sizeof(Claim)));
+  for (auto module : {"qwen4exp", "qwen4_35b"}) {
+    auto reset = [&](uint32_t ring, uint32_t epoch) {
+      *p = {};
+      p->plan.nrows = 1;
+      p->plan.step = 6;
+      p->plan.rows[0].pos = 8;
+      p->n = 3;
+      for (uint32_t i = 0; i < 3; ++i) {
+        p->cells[i] = i * KV_PAGE_CELLS;
+        p->where[i] = p->spage[i] = KV_NO_PAGE;
+        p->ref[i] = epoch;
+      }
+      p->state[1] = epoch;
+      p->state[4] = ring;
+    };
+    auto claim = [&](uint32_t capacity, bool staged) {
+      ++p->plan.step;
+      const StepIn row{0, p->plan.rows[0].pos};
+      uint32_t covered[]{0};
+      EXPECT(qwen_family::begin_kv_claim({&row, 1}, 32, covered, p->flags, 1), "skipped claim");
+      if (staged)
+        list.launch(lib.get(card, module, "kvs_claim_staged"),
+                    {nullptr, 3u, 3u, &p->cells[0], &p->n, &p->plan, &p->where[0], &p->spage[0],
+                     &p->ref[0], &p->mark[0], &p->state[0], 0u, &p->miss[0], capacity, &p->req[0], &p->flags[1]}, 1, 1, 1, 1024);
+      else
+        list.launch(lib.get(card, module, "kvs_claim"),
+                    {nullptr, 3u, 3u, &p->cells[0], &p->n, &p->plan, &p->where[0], &p->spage[0],
+                     &p->ref[0], &p->mark[0], &p->state[0], 0u, &p->miss[0], capacity, &p->flags[1]}, 1, 1, 1, 1024);
+      list.synchronize();
+      if (staged) EXPECT(p->req[0] == p->plan.step && p->req[1] == p->state[2], "missing claim doorbell");
+    };
+    reset(3, UINT32_MAX);
+    claim(3, false);
+    EXPECT(!p->flags[1] && p->state[1] == 2 && p->state[2] == 3 && p->n == 3, "claim epoch wrapped");
+    for (uint32_t i = 0; i < 3; ++i)
+      EXPECT(p->where[i] < 3 && p->spage[p->where[i]] == i, "claim map mismatch");
+    reset(3, 1);
+    claim(2, true);
+    EXPECT(p->flags[1] && !p->n && !p->state[2], "claim overflow exposed a missing page");
+    p->n = 3;
+    claim(3, true);
+    EXPECT(!p->flags[1] && p->n == 3 && p->state[2] == 3, "staged claim failed after overflow");
+    reset(2, 1);
+    claim(3, true);
+    EXPECT(p->flags[1] && !p->n && p->state[2] == 2, "exhausted ring did not stop");
+    p->n = 2;
+    claim(3, false);
+    EXPECT(!p->flags[1] && p->n == 2 && p->where[0] < 2 && p->where[1] < 2, "failed to reclaim a partial ring");
+  }
+  rt.free(p);
 }
 
 // Compare each exchange with a scalar reference and the split path with the fused kernel, including inactive rows.
@@ -194,6 +300,30 @@ void check_hpg_bf16(ze::Runtime &rt, ze::Library &lib, ze::List &L, uint32_t car
     L.copy(dX, hX.data(), hX.size() * 2);
     L.synchronize();
     const auto mv = kernel_layout::select_mv_xmx(lib.arch(card), s.rows, s.K);
+    auto *counts = static_cast<uint32_t *>(rt.alloc_host(2 * sizeof(uint32_t)));
+    counts[0] = 8;
+    counts[1] = 5;
+    auto narrow = [&](uint32_t i, uint32_t tiles) {
+      L.launch(lib.get(card, "common_r8", mv.entry),
+               {dW, s.rows, s.K, s.K, dX + i * 8 * s.K, counts + i, dY + i * 8 * s.stride, s.stride,
+                s.mode, s.scale, s.post_rows, mv.ksplit, s.yb ? dYb + i * 8 * s.post_rows : nullptr},
+               mv.groups_n(s.rows), tiles, 1, mv.local_x);
+    };
+    std::fill_n(dY, y_n, 0.f);
+    std::fill_n(dYb, yb_n, 0);
+    narrow(0, 1);
+    narrow(1, 1);
+    L.synchronize();
+    const std::vector<float> separate(dY, dY + y_n);
+    const std::vector<uint16_t> separate_bf16(dYb, dYb + yb_n);
+    std::fill_n(dY, y_n, 0.f);
+    std::fill_n(dYb, yb_n, 0);
+    narrow(0, 2);
+    L.synchronize();
+    EXPECT(!std::memcmp(dY, separate.data(), y_n * sizeof(float)) &&
+               !std::memcmp(dYb, separate_bf16.data(), yb_n * sizeof(uint16_t)),
+           "%s batched tile or tail differs", mv.entry);
+    rt.free(counts);
     constexpr float sentinel = -12345.0f;
     for (uint32_t ntok : {1u, 5u, 8u, 12u}) {
       plan->nrows = ntok;
@@ -301,6 +431,8 @@ int main() {
   const uint32_t card = 0;
   ze::List L(rt, card, ze::List::immediate);
   int failures = 0;
+  check_stream(rt, lib, L, card);
+  check_cache(rt, lib, L, card);
   check_combine(rt, lib, L, card);
   check_matvec_bf16(rt, lib, L, card);
   if (lib.arch(card).prefer_simd16_bf16_mv) check_hpg_bf16(rt, lib, L, card);
@@ -407,7 +539,7 @@ int main() {
 
     auto *dW = static_cast<uint16_t *>(rt.alloc_device(card, W.size() * 2));
     auto *dX = static_cast<uint16_t *>(rt.alloc_device(card, X.size() * 2));
-    auto *ntok = static_cast<uint32_t *>(rt.alloc_host(4));
+    auto *ntok = static_cast<uint32_t *>(rt.alloc_host(2 * sizeof(uint32_t)));
     auto *y = static_cast<float *>(rt.alloc_host((size + N) * sizeof(float)));
     auto *peer = static_cast<float *>(rt.alloc_host((size + N) * sizeof(float)));
     auto *yb = static_cast<uint16_t *>(rt.alloc_host((size + N) * sizeof(uint16_t)));
@@ -417,8 +549,9 @@ int main() {
     for (uint32_t ks : {1u, 2u, 4u, 8u, 16u}) {
       // The compact kernel starts its DPAS blocks separately on Xe-HPG. Compare like with like.
       std::vector<float> full, compact_full;
-      auto run = [&](const char *module, uint32_t n, bool compact) {
-        *ntok = n;
+      auto run = [&](const char *module, uint32_t n, bool compact, uint32_t tiles = 1) {
+        ntok[0] = tiles == 1 ? n : STEP_NARROW_ROWS;
+        ntok[1] = n - ntok[0];
         std::fill_n(y, size + N, NAN);
         if (compact) std::fill_n(peer, size + N, NAN);
         std::fill_n(yb, size + N, 0x7fc0);
@@ -426,7 +559,7 @@ int main() {
         if (compact)
           L.launch(kernel, {dW, N, K, K, dX, ntok, y, N, 0u, 1.f, ks, yb, N, peer}, (N + 15) / 16, 1, 1, 16 * ks);
         else
-          L.launch(kernel, {dW, N, K, K, dX, ntok, y, N, 0u, 1.f, N, ks, yb}, (N + 15) / 16, 1, 1, 16 * ks);
+          L.launch(kernel, {dW, N, K, K, dX, ntok, y, N, 0u, 1.f, N, ks, yb}, (N + 15) / 16, tiles, 1, 16 * ks);
         L.synchronize();
         for (size_t i = 0; i < n * N; ++i) {
           EXPECT(std::isfinite(y[i]) && yb[i] == test::to_bf16(y[i]), "missing or misrounded output at %zu", i);
@@ -445,9 +578,8 @@ int main() {
       };
       for (uint32_t n = STEP_MAX_ROWS; n > 0; --n) {
         run("common", n, false);
-        if (n > STEP_NARROW_ROWS) continue;
-        run("common_r8", n, false);
-        if (ks <= 8) run("common_r8", n, true);
+        run("common_r8", n, false, n > STEP_NARROW_ROWS ? 2u : 1u);
+        if (n <= STEP_NARROW_ROWS && ks <= 8) run("common_r8", n, true);
       }
     }
     std::printf("mv_xmx_bf16 %ux%u: max error %g of %g\n", N, K, worst, big);

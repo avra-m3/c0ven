@@ -73,7 +73,7 @@ def test_the_host_gives_the_huge_page_size(tmp_path: Path):
 
 def test_the_arena_keeps_its_pieces_at_its_largest(tmp_path: Path):
     p = plan(MODEL, options_for(a_host(tmp_path)))
-    assert 16 * GIB < p.arena_bytes < 17 * GIB
+    assert p.arena_bytes == (512 - 326) * 48 * MODEL.expert_bytes
     # The bound: 16 experts a layer (5% of 326, rounded) fewer cached than the plan's count.
     assert p.experts_per_layer == 326
     assert p.arena_bound_bytes == (512 - 310) * 48 * MODEL.expert_bytes
@@ -96,6 +96,7 @@ def test_the_whole_table_goes_in_huge_pages_when_they_hold_it(tmp_path: Path):
     assert p.options.ngram_in_ram
     assert p.options.ngram_hugetlb == 27 * GIB
     assert p.ngram_host_bytes == 0
+    assert p.ngram_cache_rows == 0
     assert p.host_bytes == plan(MODEL, options_for(a_host(tmp_path / "b", free_pages=60))).host_bytes
 
 
@@ -105,6 +106,7 @@ def test_the_table_is_split_when_the_host_holds_the_rest_under_the_margin(tmp_pa
     assert p.options.ngram_in_ram
     assert p.options.ngram_hugetlb == 16 * GIB
     assert p.ngram_host_bytes == MODEL.ngram_bytes - 16 * GIB
+    assert p.ngram_cache_rows == 0
     # The margin covers only the part outside the reserved pages: the whole table would not fit in ordinary memory.
     assert not ngram_fits(plan(MODEL, options_for(h)), MEM_TOTAL)
 
@@ -146,9 +148,7 @@ def facts(**more: object) -> EngineFacts:
         checkpoints=8,
         experts_cached=326,
         vram_used=(),
-        vram_free=(),
         host_pinned=17 * GIB,
-        timing_fd=-1,
         version="t",
         ngram_read_us=76.0,
         ngram_cache_rows=NGRAM_CACHE_ROWS,
@@ -289,8 +289,9 @@ def test_host_page_budget_qwen4_streamed_pool_saves_ordinary_ram(tmp_path: Path)
     )
     assert not tight.hugetlb_vision
     saved = base.host_bytes - with_budget.host_bytes
-    assert saved == with_budget.streamed_kv_bytes + with_budget.checkpoint_bytes
-    assert 5.5 * GIB < saved < 6.0 * GIB
+    assert with_budget.checkpoint_staging_bytes == with_budget.checkpoint_bytes // opts.checkpoints
+    assert saved == with_budget.streamed_kv_bytes + with_budget.checkpoint_bytes - with_budget.checkpoint_staging_bytes
+    assert 5.5 * GIB < saved + with_budget.checkpoint_staging_bytes < 6.0 * GIB
     # Verify payload-only subtraction: never subtract page-rounded padding from host_bytes.
     assert with_budget.kv_reserved_bytes == with_budget.streamed_kv_bytes < budget.kv
     assert with_budget.checkpoint_reserved_bytes == with_budget.checkpoint_bytes < budget.checkpoints
@@ -356,7 +357,7 @@ def test_disabling_staging_leaves_kv_in_ordinary_ram():
     assert budget.kv == 0
     assert budget.checkpoints == GIB
     placed = plan(MODEL, replace(p.options, checkpoint_hugetlb=budget.checkpoints))
-    assert placed.host_bytes == p.host_bytes - p.checkpoint_bytes
+    assert placed.host_bytes == p.host_bytes - p.checkpoint_bytes + MODEL.checkpoint_bytes
     with pytest.raises(ValueError, match="host memory"):
         plan(MODEL, replace(placed.options, ram_max=placed.host_bytes - 1))
 

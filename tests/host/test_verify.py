@@ -15,8 +15,63 @@ from unittest.mock import patch
 import pytest
 
 from tools import check, verify
-from tools.verify_files import digest, encode
+from tools.verify_files import digest, encode, write_report
 from tools.verify_metrics import Snapshot
+
+
+def test_verification_inventory_covers_the_comparison_tools():
+    roles: dict[str, str] = json.loads(Path("tools/verify_inputs.json").read_bytes())
+    assert set(roles.values()) == {"import", "shared", "worker", "offline"}
+    assert all(name.isidentifier() and Path(f"tools/{name}.py").is_file() for name in roles)
+    for pattern in ("check*.py", "verify*.py"):
+        assert {p.stem for p in Path("tools").glob(pattern)} <= roles.keys()
+    # Import in isolation: test collection itself has already loaded unrelated tools.
+    imports = subprocess.check_output(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            "import sys; sys.path.insert(0, '.'); import tools.verify; "
+            "print(*(m[6:] for m in sys.modules if m.startswith('tools.')))",
+        ],
+        text=True,
+    )
+    assert set(imports.split()) == {name for name, role in roles.items() if role in {"import", "shared"}}
+
+
+def test_memory_guards(monkeypatch: pytest.MonkeyPatch):
+    samples = {"/proc/meminfo": "MemAvailable:   2621440 kB\nHugePages_Free: 3\n", "/proc/vmstat": "pswpout 7\n"}
+
+    def read(path: Path):
+        return samples[str(path)]
+
+    monkeypatch.setattr(Path, "read_text", read)
+    guard = verify.HostGuard.start(2.5, 0)
+    assert check.meminfo_gib() == 2.5
+    assert guard.guard() == 5 << 29
+    assert check.swapped_out() == guard.started_pages == 7
+    samples["/proc/meminfo"] = "MemTotal: 123 kB\n"
+    with pytest.raises(ValueError, match="missing MemAvailable"):
+        guard.guard()
+    samples["/proc/vmstat"] = "pswpin 8\n"
+    assert check.meminfo_gib() == check.swapped_out() == 0
+    with pytest.raises(ValueError, match="missing pswpout"):
+        guard.guard()
+
+
+def test_report_replaces_link_not_evidence(tmp_path: Path):
+    source, path = tmp_path / "source", tmp_path / "report"
+    source.write_bytes(b"evidence")
+    path.symlink_to(source)
+    write_report(path, b"report")
+    assert path.read_bytes() == b"report"
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert source.read_bytes() == b"evidence"
+    target = tmp_path / "dir"
+    target.mkdir()
+    with pytest.raises(IsADirectoryError):
+        write_report(target, b"not a file")
+    assert set(tmp_path.iterdir()) == {source, path, target}
 
 
 def test_visible_order_and_mask(monkeypatch: pytest.MonkeyPatch):
@@ -129,6 +184,7 @@ def _checkout(tree: Path) -> str:
 def _runner_files(runner: Path, links: dict[Path, Path]) -> None:
     for pattern in (
         "tools/*.py",
+        "tools/verify_inputs.json",
         "engine/__init__.py",
         "engine/gguf_files.py",
         "engine/host.py",
@@ -174,6 +230,7 @@ def _runner_files(runner: Path, links: dict[Path, Path]) -> None:
         "engine/safetensors.py",
         "tools/verify_hardware.py",
         "tools/verify_worker.py",
+        "tools/verify_inputs.json",
         "tools/verify_probe.py",
     ],
 )
@@ -192,6 +249,7 @@ def test_linked_runner_input(tmp_path: Path, name: str, monkeypatch: pytest.Monk
     command = [sys.executable, "-I", "tools/verify.py", *args]
     result = subprocess.run(command, cwd=linked, capture_output=True, text=True, check=False)
     assert result.returncode != 0
+    assert result.stderr.startswith("invalid runner:")
     assert f"linked or missing runner input: {name}" in result.stderr
     assert not marker.exists()
     assert not (linked / "out").exists()

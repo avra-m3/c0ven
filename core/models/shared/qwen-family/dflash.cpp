@@ -1,6 +1,7 @@
 // DFlash 2: bind target taps, embeddings, group exchanges and the output head to the shared block recorder.
 #include <algorithm>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -59,41 +60,35 @@ void Runtime::init_dflash(shared::DfFeature feature, Transition *tx) {
     std::memset(df_feat_host_, 0, size_t(STEP_MAX_ROWS) * dfc_.shape.feat_dim() * 2);
     if (tmax_) pdf_feat_host_ = static_cast<uint16_t *>(rt_->alloc_host((size_t)tmax_ * dfc_.shape.feat_dim() * 2));
   }
-  dfcplan_ = static_cast<DraftPlan *>(rt_->alloc_host(sizeof(DraftPlan)));
-  dfbplan_ = static_cast<DraftPlan *>(rt_->alloc_host(sizeof(DraftPlan)));
-  std::memset(dfcplan_, 0, sizeof(DraftPlan));
-  std::memset(dfbplan_, 0, sizeof(DraftPlan));
-  dfembed_ = static_cast<float *>(rt_->alloc_host(STEP_MAX_ROWS * dfc_.shape.embd * 4));
-  if (C > 1)
-    dfex_ = static_cast<float *>(rt_->alloc_host((size_t)2 * dfc_.shape.layers * C * STEP_MAX_ROWS * dfc_.shape.embd * 4));
-  const uint32_t k = std::max(opt_.candidates, selector.top_k);
-  dtop_idx_ = static_cast<uint32_t *>(rt_->alloc_host((size_t)C * STEP_MAX_ROWS * k * 4));
-  dtop_val_ = static_cast<float *>(rt_->alloc_host((size_t)C * STEP_MAX_ROWS * k * 4));
-  dtop_n_ = static_cast<uint32_t *>(rt_->alloc_host(C * STEP_MAX_ROWS * 4));
-  // The exchanges' events, then one a card: its context pass is done (each list runs on a queue of its own).
-  devents_ = std::make_unique<ze::EventPool>(*rt_, (2 * dfc_.shape.layers + 1) * C);
+  df_host_.emplace(*rt_, dfc_.shape, C, std::max(opt_.candidates, selector.top_k), shared::DflashHostBuffers::Input::host);
   dfprompt_ = static_cast<PromptPlan *>(rt_->alloc_host((1 + PROMPT_MAX_RUNS) * sizeof(PromptPlan)));
   dffirst_.assign(opt_.slots, 0);
 }
 
-void Runtime::load_dflash(Card &card, Transition *tx) {
-  card.df = std::make_unique<DfCard>();
-  DfCard &D = *card.df;
-  D.projected = selector.projected;
-  D.load_vocab(df_vocab_, card.vocab0, card.vocab_n,
-               [&](const void *src, size_t bytes) { return upload<uint32_t>(card, src, bytes); });
-  auto put = [&](const void *src, size_t bytes) -> void * { return upload<uint8_t>(card, src, bytes); };
+void Runtime::load_dflash(Transition *tx) {
+  std::optional<shared::DflashFile> file;
+  std::vector<shared::DraftOwner> old;
   if (tx) {
-    std::vector<shared::DraftOwner> old;
     Runtime &source = tx->source;
     for (uint32_t c = 0; c < source.last_width(); ++c) {
       auto &a = source.group_card(source.ngroups() - 1, c);
       old.push_back({*a.df, a.up.get()});
     }
-    shared::df_rebind(D, dfc_.shape, card.c, card.C, opt_.slots, put, *card.up, old, tx->transfer);
   } else {
-    const shared::DflashFile file(opt_.draft_dir, dfc_.shape);
-    shared::df_load_card(D, file, dfc_.shape, card.c, card.C, opt_.slots, put);
+    file.emplace(opt_.draft_dir, dfc_.shape);
+  }
+  for (uint32_t c = 0; c < last_width(); ++c) {
+    auto &card = group_card(ngroups() - 1, c);
+    card.df = std::make_unique<DfCard>();
+    DfCard &D = *card.df;
+    D.projected = selector.projected;
+    D.load_vocab(df_vocab_, card.vocab0, card.vocab_n,
+                 [&](const void *src, size_t bytes) { return upload<uint32_t>(card, src, bytes); });
+    auto put = [&](const void *src, size_t bytes) -> void * { return upload<uint8_t>(card, src, bytes); };
+    if (tx)
+      shared::df_rebind(D, dfc_.shape, c, card.C, opt_.slots, put, *card.up, old, tx->transfer);
+    else
+      shared::df_load_card(D, *file, dfc_.shape, c, card.C, opt_.slots, put);
   }
 }
 
@@ -106,10 +101,10 @@ void Runtime::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
   const uint32_t c = card.c, C = card.C, E = dfc_.shape.embd;
   const shared::DflashRecorder recorder{*lib_, dfc_.shape, df_module_, card.dev, c, C, opt_.trace};
   DraftPlan *pl = block ? D.bplan : D.cplan;
-  L.copy(pl, block ? dfbplan_ : dfcplan_, sizeof(DraftPlan));
+  L.copy(pl, block ? df_host_->block : df_host_->ctx, sizeof(DraftPlan));
   if (!block) {
-    recorder.record(L, D, W, false, *devents_, dfex_);
-    L.signal((*devents_)[2 * dfc_.shape.layers * C + c]);
+    recorder.record(L, D, W, false, df_host_->events, df_host_->staged);
+    L.signal(df_host_->ready(c));
     L.close();
     D.ctx_lists[W] = std::move(list);
     return;
@@ -119,10 +114,10 @@ void Runtime::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
     D.trace[key] = static_cast<uint64_t *>(rt_->alloc_host(8192 * 8));
     L.trace(D.trace[key], 8192);
   }
-  L.wait({(*devents_)[2 * dfc_.shape.layers * C + c]});  // the ring holds the context's keys and values
-  L.copy(D.h, dfembed_, (size_t)W * E * 4);
+  L.wait({df_host_->ready(c)});  // the ring holds the context's keys and values
+  L.copy(D.h, df_host_->embed, (size_t)W * E * 4);
   const bool peer = C > 1 && card.p2p && W > 1;
-  recorder.record(L, D, W, true, *devents_, dfex_, peer ? card.xp : nullptr,
+  recorder.record(L, D, W, true, df_host_->events, df_host_->staged, peer ? card.xp : nullptr,
                   peer ? group_card(card.g, 1 - c).xp : nullptr);
   const uint32_t *nhead = &pl->nhead;
   auto head = [&](const char *name) { return kernel(card.dev, rows_module("common", Wh), name); };
@@ -137,11 +132,11 @@ void Runtime::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
              {m.p, m.rows, m.bpr, card.xa8, m.K, (uint32_t)a8_bytes(m.K), nhead, card.logits, card.vocab_n,
               card.grids, D.token_ids, card.vocab0, D.vocab.count}, (D.vocab.count + group - 1) / group, 1, 1, 64);
   }
-  const uint32_t k = std::max(opt_.candidates, selector.top_k);
-  uint32_t *ti = dtop_idx_ + (size_t)c * STEP_MAX_ROWS * k;
-  float *tv = dtop_val_ + (size_t)c * STEP_MAX_ROWS * k;
+  const uint32_t k = df_host_->k;
+  uint32_t *ti = df_host_->indices + (size_t)c * STEP_MAX_ROWS * k;
+  float *tv = df_host_->values + (size_t)c * STEP_MAX_ROWS * k;
   L.launch(head("topk_rows"), {card.logits, card.vocab_n, D.vocab.count, k, D.vocab.offset, nhead, ti, tv,
-                               dtop_n_ + (size_t)c * STEP_MAX_ROWS},
+                               df_host_->counts + (size_t)c * STEP_MAX_ROWS},
            Wh, 1, 1, 1024);
   L.close();
   D.block_lists[key] = std::move(list);
@@ -149,14 +144,14 @@ void Runtime::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
 
 DfCandidates Runtime::df_pass(const StepIn *ctx, uint32_t nctx, const DfBlock *blocks, uint32_t nblocks) {
   if (!df_on_) throw std::runtime_error("DFlash 2 is not loaded");
-  shared::df_fill_context_plan(*dfcplan_, ctx, nctx, opt_.slots);
+  shared::df_fill_context_plan(*df_host_->ctx, ctx, nctx, opt_.slots);
   return df_submit(blocks, nblocks);
 }
 
 DfCandidates Runtime::df_pass_rows(TargetRows view, std::span<const ConfirmedRun> runs,
                                  std::span<const DfBlock> blocks) {
-  shared::df_context_plan(*dfcplan_, view, runs, *plan_, pplan_, dfprompt_);
-  if (!dfcplan_->nrows && blocks.empty()) return {};
+  shared::df_context_plan(*df_host_->ctx, view, runs, *plan_, pplan_, dfprompt_);
+  if (!df_host_->ctx->nrows && blocks.empty()) return {};
   return df_submit(blocks.data(), (uint32_t)blocks.size());
 }
 
@@ -166,22 +161,15 @@ DfCandidates Runtime::df_submit(const DfBlock *blocks, uint32_t nblocks) {
   const GgufTensor &te = token_embedding_;
   const auto to_float = nblocks ? row_decoder_for(te.type) : nullptr;
   const shared::DflashPassConfig cfg{C, opt_.slots, dfc_.shape.sliding_window, dfc_.mask_token, dfc_.is_causal, dffirst_};
-  const shared::DflashCandidateView cand{df_vocab_, C, std::max(opt_.candidates, selector.top_k),
-                                         dtop_idx_, dtop_val_, dtop_n_};
   if (nblocks) {
     const auto v = shared::df_validate_blocks(span, opt_.slots);
     const shared::DflashBlockKey key{shared::df_pow2_width(v.total_rows), shared::df_pow2_width(v.head_rows)};
     for (uint32_t c = 0; c < C; c++) group_card(lg, c).df->last = key;
   }
-  return shared::df_submit_pass(
-      cfg, dfcplan_->nrows, *dfbplan_, span, cand,
+  return df_host_->submit(
+      cfg, span, df_vocab_,
       [&](uint32_t r, int32_t tok) {
-        to_float(te.data + (uint64_t)tok * te.row_bytes(), dfembed_ + (size_t)r * dfc_.shape.embd, dfc_.shape.embd);
-      },
-      [&](bool empty_ctx) {
-        for (uint32_t i = 0; i < devents_->size(); i++) ZE_CHECK(zeEventHostReset((*devents_)[i]));
-        if (empty_ctx)
-          for (uint32_t c = 0; c < C; c++) ZE_CHECK(zeEventHostSignal((*devents_)[2 * dfc_.shape.layers * C + c]));
+        to_float(te.data + (uint64_t)tok * te.row_bytes(), df_host_->embed + (size_t)r * dfc_.shape.embd, dfc_.shape.embd);
       },
       [&](uint32_t c, uint32_t ctx_width) -> ze::List & { return *group_card(lg, c).df->ctx_lists.at(ctx_width); },
       [&](uint32_t c, shared::DflashBlockKey key) -> ze::List & { return *group_card(lg, c).df->block_lists.at(key); });

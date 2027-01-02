@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <span>
@@ -27,13 +28,18 @@ class Lookup {
   // and every qualifying match must give the same full cap of drafts.
   std::vector<int32_t> drafts(const std::vector<int32_t> &tokens, int32_t next, uint32_t cap,
                               const std::function<bool(int32_t)> &stop, bool require_agreement = false);
-  // Brings the index up to tokens, as drafts does first: called as a prompt is read, so that the first round after it
-  // does not index the whole prompt.
-  void index(const std::vector<int32_t> &tokens);
+  // Append the next prompt piece, including triples across piece boundaries.
+  void append(std::span<const int32_t> tokens);
+  uint32_t indexed() const { return indexed_; }
 
  private:
-  std::unordered_map<uint64_t, std::vector<uint32_t>> ends_;
-  uint32_t indexed_ = 0;  // the tokens the index covers
+  struct Last4 {
+    uint32_t count = 0;
+    uint32_t end[4]{};
+  };
+  std::unordered_map<uint64_t, Last4> ends_;
+  uint32_t indexed_ = 0;
+  int32_t prev_ = 0, prev2_ = 0;
 };
 
 
@@ -138,20 +144,15 @@ struct DraftOdds {
   // and prob_stop records whether drafting stopped early on probability rather than verification truncation.
   void layer_round(uint32_t accepted, uint32_t drafts, uint32_t asked = 0, uint32_t generated = ~0u,
                    bool prob_stop = true);
-  // The draft layer's drafts accepted in a round of k: its acceptance a draft, accepted over checked, to the powers
-  // 1 to k added (a draft counts only when those before it do).
-  double layer_expected(uint32_t k) const;
   // The draft layer's drafts accepted in a round that asks for k, with each place's own figures: a draft counts when
   // it is made and accepted and those before it are. A place's acceptance is its rounds', which start from the place
   // before it's (the first place's from the acceptance a draft), as if that had been their first; its share made
   // likewise, the first place's from 1. A slot's second and third drafts are accepted less often than its first on
   // most text, which one acceptance for all of them hides.
   double place_expected(uint32_t k) const;
-  // The drafts the draft layer is expected to make in a round that asks for k: a draft is made when those before it
-  // are, at each place's share made.
-  double place_drafts(uint32_t k) const;
-  // The chance that it makes 0, 1, ... k of them.
-  std::vector<double> drafts_made(uint32_t k) const;
+  // Chance of making 0, 1, ... k drafts when asked for k (at most STEP_MAX_ROWS).
+  using Chances = std::array<double, STEP_MAX_ROWS + 1>;
+  Chances drafts_made(uint32_t k) const;
 };
 
 // The drafts for a round of one slot: how many of the lookup's to take, 0 for the draft layer's. Each choice is worth
@@ -198,7 +199,7 @@ std::vector<uint32_t> split_drafts(const std::vector<DraftOdds> &slots, uint32_t
 // them, shared out as split_drafts shares it, worth the slots' expected tokens (each the row sampled last and its
 // drafts accepted, at each place's acceptance and share made: place_expected) over the round's time, the window's
 // (window.ms) and the draft layer's pass after it (drafter, by the window's rows), at the rows the draft layer is
-// expected to make (place_drafts). Where k leaves some slots one draft more than others, split_drafts gives them
+// expected to make (drafts_made). Where k leaves some slots one draft more than others, split_drafts gives them
 // from first, and the core moves first on a choice at a time; so a slot's tokens and the round's time are their
 // means over the turns of split_drafts' close slots.
 // With guard_skip, a plain step must have been timed twice and beat drafting by at least 2%.

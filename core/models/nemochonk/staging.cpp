@@ -22,8 +22,8 @@ void measure_prefetch(MoeTimes &t, std::array<MissStats::Interval, 2> copies, Mi
 }
 
 Staging::Staging(StageBuffers &first, DiskBacking &reader, std::span<const ResidentExpert> layer,
-                 std::span<const MissJob> jobs, MoeTimes &times, StageBuffers *second)
-    : buffers{&first, second}, cards(second ? 2 : 1), backing(reader), t(times) {
+                 std::span<const MissJob> jobs, MoeTimes &times, bool timed, StageBuffers *second)
+    : buffers{&first, second}, cards(second ? 2 : 1), backing(reader), t(times), timed(timed) {
   std::vector<std::vector<MissJob>> groups(layer.size());
   for (auto j : jobs) groups[j.expert].push_back(j);
   const size_t disk_limit = StageBuffers::disk_limit(backing.capacity());
@@ -60,7 +60,6 @@ Staging::Staging(StageBuffers &first, DiskBacking &reader, std::span<const Resid
 void Staging::prefetch(size_t index) {
   std::vector<std::vector<DiskSpan>> requests;
   for (auto *e : batches[index].experts) {
-    if (e->tier != Tier::disk) continue;
     requests.emplace_back(e->reads().begin(), e->reads().end());
   }
   reads = backing.prefetch(std::move(requests));
@@ -73,15 +72,10 @@ void Staging::record(ze::List &list, Experts &gpu, uint32_t rows, const uint16_t
   for (uint32_t i = 0; i < t.stage_batches; ++i) {
     ZE_CHECK(zeEventHostReset(b.events[2 * i]));
     ZE_CHECK(zeEventHostReset(b.events[2 * i + 1]));
-    auto *ticks = b.ticks + 3 * i;
-    list.timestamp(ticks);
-    list.wait({b.events[2 * i]});
-    list.timestamp(ticks + 1);
-    list.barrier();
-    gpu.record(list, slot(index, i), rows, batches[i].jobs, input, output, false, first_job);
+    b.after_copy(list, i, timed, [&] {
+      gpu.record(list, slot(index, i), rows, batches[i].jobs, input, output, false, first_job);
+    });
     first_job += batches[i].jobs.size();
-    list.barrier();
-    list.timestamp(ticks + 2);
     list.signal(b.events[2 * i + 1]);
   }
 }
@@ -130,7 +124,6 @@ void Staging::run(ze::List &list, const ze::Card &card, ze::List *second, const 
         for (uint32_t c = 0; c < cards; ++c)
           ZE_CHECK(zeEventHostSynchronize(buffers[c]->events[2 * (i - 2) + 1], 60'000'000'000ull));
       const auto &experts = batches[i].experts;
-      size_t j = 0;
       auto copy = [&](auto append) {
         const auto start = Clock::now();
         try {
@@ -146,10 +139,9 @@ void Staging::run(ze::List &list, const ze::Card &card, ze::List *second, const 
       };
       if (experts.front()->tier == Tier::host) {
         copy([&] {
-          for (; j < experts.size() && experts[j]->tier == Tier::host; ++j) upload(i, j);
+          for (size_t j = 0; j < experts.size(); ++j) upload(i, j);
         });
-      }
-      if (j < experts.size()) {
+      } else {
         const bool pending = !reads.ready();
         const auto wait = Clock::now();
         auto batch = reads.get();
@@ -160,7 +152,7 @@ void Staging::run(ze::List &list, const ze::Card &card, ze::List *second, const 
         // Five leases remain live through copy completion. The other five can read ahead.
         if (i + 1 < t.stage_batches) prefetch(i + 1);
         copy([&] {
-          for (const auto &lease : batch.leases) upload(i, j++, &lease);
+          for (size_t j = 0; j < batch.leases.size(); ++j) upload(i, j, &batch.leases[j]);
         });
       }
       for (uint32_t c = 0; c < cards; ++c) {
@@ -179,7 +171,7 @@ void Staging::run(ze::List &list, const ze::Card &card, ze::List *second, const 
   drain_lists(cards, compute);
   const auto join = Clock::now();
   auto elapsed = [&](uint64_t a, uint64_t z) { return 1000. * ((z - a) & card.timestamp_mask) / card.timer_hz; };
-  for (uint32_t k = 0; k < t.stage_batches; ++k) {
+  for (uint32_t k = 0; timed && k < t.stage_batches; ++k) {
     const auto *ticks = buffers[0]->ticks + 3 * k;
     t.stage_wait_ms += elapsed(ticks[0], ticks[1]);
     t.staged_gpu_ms += elapsed(ticks[1], ticks[2]);

@@ -1,5 +1,4 @@
-// Eight adjacent output columns per XMX sub-group. Mode 0 is a plain projection,
-// 1 applies softcapped ReLU² and 2 scatters the projection to the original ranks.
+// Each XMX sub-group owns eight columns. W1 applies softcapped ReLU²; W2 scatters to the original ranks.
 #include "xmx.h"
 
 static inline void product_tile_fused(global const uchar *codes, MoeTile t, uint N, uint K, global const half *x,
@@ -26,14 +25,9 @@ static inline void product_tile_fused(global const uchar *codes, MoeTile t, uint
         const float v = 16.f * tanh(fmax(acc[j], 0.f) * .0625f);
         ((global half *)y)[(ulong)row * N + col] = convert_half(v * v);
       } else {
-        const uint dst = mode == 2 ? asg[row] : row;
+        const uint dst = asg[row];
         ((global float *)y)[(ulong)dst * N + col] = acc[j];
       }
     }
   }
-}
-
-static inline void product_tile(global const uchar *codes, MoeTile t, uint N, uint K, global const half *x,
-                                global float *y, local const half2 *pairs, const uint chunks) {
-  product_tile_fused(codes, t, N, K, x, y, 0, pairs, chunks, 0);
 }

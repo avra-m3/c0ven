@@ -39,18 +39,19 @@ void recover() {
   } pool{};
   int *p = pool.before;
   void *other = p + 1;
-  std::vector<void *> owner{other, p};
+  struct Entry { void *ptr; };
+  std::vector<Entry> owner{{other}, {p}};
   engine::nemochonk::PeerBuffers buffers;
-  buffers.add(1, p, &owner);
+  buffers.add(1, p, owner);
   buffers.add(0, other);
   try {
     buffers.release(pool);
     EXPECT(false, "missed the release failure");
   } catch (const std::runtime_error &) {
-    EXPECT(!p && !owner[1] && other == pool.before + 1, "partially released peer views");
+    EXPECT(!p && !owner[1].ptr && other == pool.before + 1, "partially released peer views");
   }
   buffers.restore(pool);
-  EXPECT(p == pool.after && owner[1] == p && owner[0] == other && other == pool.before + 1, "stale owner on recovery");
+  EXPECT(p == pool.after && owner[1].ptr == p && owner[0].ptr == other && other == pool.before + 1, "stale owner on recovery");
 }
 
 void check(const char *disable, bool accessible, bool peer, unsigned probes) {

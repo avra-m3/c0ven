@@ -2,7 +2,6 @@
 
 import math
 import re
-import statistics
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -13,7 +12,7 @@ from tools.check_cases import PROFILES
 from tools.check_coverage import Coverage, Status
 from tools.check_devices import Device, Devices, Snapshot
 from tools.check_evidence import Diagnostic, Evidence, EvidenceProblem, OutcomeFailure, Record
-from tools.check_metrics import Arm, Group, Metrics, Population, Range
+from tools.check_metrics import Arm, Group, Metrics, Population, Range, measurements
 from tools.model_fetch import MODELS
 
 _REASONS = (
@@ -239,10 +238,6 @@ def _work(pair: list[Snapshot]) -> tuple[int, float, float] | None:
     return (count, accepted / count, delta["round_ns"] / count / 1e6) if count else None
 
 
-def _range(values: list[float]) -> Range:
-    return Range(len(values), statistics.median(values), min(values), max(values)) if values else _EMPTY
-
-
 def _lengths(rows: list[Record], key: str) -> tuple[int, ...]:
     return tuple(sorted({n for row in rows if type(n := row.get(key)) is int and 0 <= n < 10**9}))
 
@@ -297,7 +292,7 @@ def _workload(group: Group, metrics: Metrics, snapshots: dict[Path, list[Snapsho
             work.append(samples)
         if any(work):
             for i, key in enumerate(("windows", "accepted", "ms")):
-                left, right = (_range([sample[i] for sample in side]) for side in work)
+                left, right = (measurements(sample[i] for sample in side) for side in work)
                 change = None
                 if comparable and left.median and right.median is not None:
                     change = 100 * (right.median / left.median - 1)

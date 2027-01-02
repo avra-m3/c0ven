@@ -17,6 +17,7 @@
 #include "api/model.h"
 #include "models/shared/banks.h"
 #include "models/shared/expert_residency.h"
+#include "models/shared/transfer.h"
 
 namespace engine::shared {
 
@@ -49,30 +50,11 @@ class ExpertMovement {
     if (move_.valid()) critical([&] { std::exchange(move_, {}).get(); });
   }
 
-  // A submission may fail after an earlier rank started reading its source. Keep that source
-  // alive through every wait. The wait hook owns the driver's stuck-queue policy.
-  static void transfer(size_t ranks, auto submit, auto wait) {
-    std::exception_ptr error;
-    try {
-      submit();
-    } catch (...) {
-      error = std::current_exception();
-    }
-    for (size_t i = 0; i < ranks; ++i) {
-      try {
-        wait(i);
-      } catch (...) {
-        if (!error) error = std::current_exception();
-      }
-    }
-    if (error) std::rethrow_exception(error);
-  }
-
   // Only between steps. A failed write can leave a live slot half overwritten: keep the
   // previous map for teardown but never let a new step address it.
   void publish(size_t ranks, auto submit, auto wait, auto commit) {
     critical([&] {
-      transfer(ranks, std::move(submit), std::move(wait));
+      transfer_all(ranks, std::move(submit), std::move(wait));
       commit();
     });
   }
@@ -156,7 +138,7 @@ struct SlotMove {
 
 // Per-bank residency view. The layer in a choice is its index in execution order, never a checkpoint ID.
 // Invariants: `slot_of.size() == experts`; entries are -1 (uncached) or unique slot indices in [0, capacity);
-// `group < ngroups`; `uncached` lists expert IDs with `slot_of[e] < 0` (used by plan_cache_refills).
+// `group < ngroups`; `uncached` lists expert IDs with `slot_of[e] < 0` (used by CacheBudget::refills).
 struct LayerSlots {
   uint32_t group = 0;
   size_t blocks = 0;
@@ -187,12 +169,33 @@ std::vector<EvictChoice> plan_cache_eviction(BankRows banks, std::span<const siz
                                              std::span<const float> use, std::span<const LayerSlots> state,
                                              const std::function<uint32_t(uint32_t, size_t)> &slots_for);
 
-// Choose up to `max_refills` hottest uncached experts to move back into empty cache slots or newly mapped
-// spare blocks (finding the minimum multi-block jump in `spare_blocks[g]` when one block yields no new slot).
-std::vector<RefillChoice> plan_cache_refills(BankRows banks, std::span<const size_t> spare_blocks,
-                                             std::span<const float> use, std::span<const LayerSlots> state,
-                                             const std::function<uint32_t(uint32_t, size_t)> &slots_for,
-                                             uint32_t max_refills);
+struct LayerEvict {
+  uint32_t layer, keep_slots;
+  std::vector<uint32_t> victims;
+  std::vector<SlotMove> moves;
+};
+
+// A planning copy of each rank's mapped and spare blocks. Fixed prefixes round independently.
+struct CacheBudget {
+  struct Rank {
+    size_t card;
+    uint64_t fixed, slot_bytes;
+    size_t blocks;
+  };
+  uint64_t blk;
+  std::vector<size_t> spare;
+  std::vector<std::vector<Rank>> layers;
+
+  CacheBudget(uint64_t block_bytes, size_t cards, size_t count) : blk(block_bytes), spare(cards), layers(count) {}
+  uint32_t slots(uint32_t layer, uint32_t cap) const;
+  bool reserve(uint32_t layer, uint32_t count);
+
+  // need[g] includes the blocks already spare on the cards of group g.
+  std::vector<LayerEvict> evictions(BankRows banks, std::span<const size_t> need, std::span<const float> use,
+                                    std::span<const LayerSlots> state) const;
+  std::vector<RefillChoice> refills(BankRows banks, std::span<const float> use, std::span<const LayerSlots> state,
+                                    uint32_t max_refills);
+};
 
 // Uniform adapters for callers that have only a layer count and expert width.
 inline auto choose_swaps(uint32_t layers, uint32_t experts, std::span<const float> use,
@@ -205,12 +208,6 @@ inline auto plan_cache_eviction(uint32_t experts, std::span<const size_t> want_b
                                 std::span<const float> use, std::span<const LayerSlots> state,
                                 const std::function<uint32_t(uint32_t, size_t)> &slots_for) {
   return plan_cache_eviction({state.size(), experts}, want_blocks, use, state, slots_for);
-}
-
-inline auto plan_cache_refills(uint32_t experts, std::span<const size_t> spare_blocks,
-                               std::span<const float> use, std::span<const LayerSlots> state,
-                               const std::function<uint32_t(uint32_t, size_t)> &slots_for, uint32_t max_refills) {
-  return plan_cache_refills({state.size(), experts}, spare_blocks, use, state, slots_for, max_refills);
 }
 
 // Compute device-to-device cache slot copies that compact surviving cached experts into [0, new_slots) before

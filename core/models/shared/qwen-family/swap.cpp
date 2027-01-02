@@ -240,8 +240,10 @@ void Runtime::start_round(std::vector<float> use, uint32_t max_swaps) {
   const size_t most = std::max<size_t>(swap_next_.size(), max_swaps);
   if (swap_buf_bytes_ < most * max_w * slot_max) {
     const uint64_t bytes = std::max<size_t>(64, most) * max_w * slot_max;
-    swap_buf_ = static_cast<uint8_t *>(rt_->alloc_host(bytes));
+    auto *next = static_cast<uint8_t *>(rt_->alloc_host(bytes));
+    auto *old = std::exchange(swap_buf_, next);
     swap_buf_bytes_ = bytes;
+    if (old) rt_->free(old);
   }
   const auto kind = max_swaps ? shared::SwapKind::exchange
                               : evict_next_.empty() ? shared::SwapKind::refill : shared::SwapKind::eviction;

@@ -15,15 +15,23 @@ from typing import Any, cast
 
 import protocol
 from frontend import tool_calls
-from frontend.body import array, boolean, number, obj, settings
+from frontend.body import (
+    JSONObject,
+    array,
+    content_blocks,
+    mixed_content,
+    obj,
+    requested_effort,
+    settings,
+    stop_strings,
+    streaming,
+    template_conversation,
+    text_content,
+)
 from frontend.generate import BadRequest, End, Finish, Request, Result
-from frontend.images import ImageError, from_base64
-from frontend.openai_api import EFFORTS as OPENAI_EFFORTS
-from frontend.openai_api import THINKING_OFF
+from frontend.images import from_base64
 from frontend.output import Content, Piece, Reasoning, ToolCall, ToolCallStart
 from frontend.template import Conversation, Efforts, TextParts
-
-type JSONObject = dict[str, Any]
 
 _OUTPUT_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
@@ -37,31 +45,30 @@ _STOP_REASON = {
 }
 
 
-def _blocks(content: object, what: str) -> list[JSONObject]:
-    if isinstance(content, str):
-        return [{"type": "text", "text": content}]
-    return [obj(b, what) for b in array(content, what)]
-
-
-def _block_text(content: object, what: str) -> str:
-    parts: list[str] = []
-    for b in _blocks(content, what):
-        if b.get("type") != "text":
-            raise BadRequest(f"{what}: only text blocks are supported here, not {b.get('type')!r}")
-        parts.append(str(b.get("text", "")))
-    return TextParts(parts)
-
-
 def _media(block: JSONObject, what: str, kind: str = "image") -> bytes:
     """An image or video block's bytes: a base64 source of that kind. URL sources are refused: this engine does not
     fetch. A `video` block is this engine's own, shaped as an image block."""
     source = obj(block.get("source"), f"{what}.source")
     if source.get("type") != "base64" or not str(source.get("media_type", "")).startswith(f"{kind}/"):
         raise BadRequest(f"{what}: a {kind}'s source must be base64 {kind} data")
-    try:
-        return from_base64(str(source.get("data", "")))
-    except ImageError as exc:
-        raise BadRequest(f"{what}: {exc}") from None
+    return from_base64(str(source.get("data", "")))
+
+
+def _prompt_content(
+    blocks: list[JSONObject], what: str, images: list[bytes], videos: list[bytes] | None = None
+) -> str | list[JSONObject]:
+    def media(block: JSONObject) -> str:
+        match block.get("type"):
+            case "image":
+                images.append(_media(block, what))
+                return "image"
+            case "video" if videos is not None:
+                videos.append(_media(block, what, "video"))
+                return "video"
+            case kind:
+                raise BadRequest(f"{what}: unsupported block {kind!r}")
+
+    return mixed_content(blocks, what, media)
 
 
 def _tool_id(block: JSONObject, key: str, what: str) -> str:
@@ -132,19 +139,10 @@ def _tool_result(block: JSONObject, what: str, images: list[bytes], tools: _Clie
     prefix = "Error: " if block.get("is_error") else ""
     if isinstance(content, str):
         return prefix + content
-    items: list[JSONObject] = [{"type": "text", "text": prefix}] if prefix else []
-    has_image = False
-    for part in _blocks(content, what):
-        match part.get("type"):
-            case "text":
-                items.append({"type": "text", "text": str(part.get("text", ""))})
-            case "image":
-                images.append(_media(part, what))
-                items.append({"type": "image"})
-                has_image = True
-            case kind:
-                raise BadRequest(f"{what}: unsupported tool result block {kind!r}")
-    return items if has_image else TextParts(item["text"] for item in items)
+    parts = content_blocks(content, what)
+    if prefix:
+        parts.insert(0, {"type": "text", "text": prefix})
+    return _prompt_content(parts, what, images)
 
 
 def _messages(
@@ -153,41 +151,28 @@ def _messages(
     out: list[JSONObject] = []
     pending: dict[str, JSONObject] = {}
     if system:
-        out.append({"role": "system", "content": _block_text(system, "system")})
+        out.append({"role": "system", "content": text_content(system, "system")})
     for i, m in enumerate(raw):
         m = obj(m, f"messages[{i}]")
         what = f"messages[{i}]"
         role = m.get("role")
-        blocks = _blocks(m.get("content"), what)
+        blocks = content_blocks(m.get("content"), what)
         if role == "user":
-            text: list[str] = []
-            items: list[JSONObject] = []
+            user: list[JSONObject] = []
             for b in _ordered_user_blocks(blocks, pending, what):
-                match b.get("type"):
-                    case "text":
-                        text.append(str(b.get("text", "")))
-                        items.append({"type": "text", "text": text[-1]})
-                    case "image":
-                        images.append(_media(b, what))
-                        items.append({"type": "image"})
-                    case "video":
-                        videos.append(_media(b, what, "video"))
-                        items.append({"type": "video"})
-                    case "tool_result":
-                        body = _tool_result(b, f"{what}.tool_result", images, tools)
-                        out.append({"role": "tool", "tool_call_id": b["tool_use_id"], "content": body})
-                    case kind:
-                        raise BadRequest(f"{what}: unsupported block {kind!r}")
+                if b.get("type") == "tool_result":
+                    body = _tool_result(b, f"{what}.tool_result", images, tools)
+                    out.append({"role": "tool", "tool_call_id": b["tool_use_id"], "content": body})
+                else:
+                    user.append(b)
             pending.clear()
-            if len(items) > len(text):
-                out.append({"role": "user", "content": items})
-            elif text:
-                out.append({"role": "user", "content": TextParts(text)})
+            if user:
+                out.append({"role": "user", "content": _prompt_content(user, what, images, videos)})
         elif role == "assistant":
             if pending:
                 raise BadRequest(f"{what}: expected a user message with tool results")
             msg: JSONObject = {"role": "assistant", "content": ""}
-            text = []
+            text: list[str] = []
             for b in blocks:
                 match b.get("type"):
                     case "text":
@@ -219,14 +204,6 @@ def _messages(
     return out
 
 
-def settings_from(body: JSONObject, defaults: protocol.Settings) -> protocol.Settings:
-    values: dict[str, int | float] = {}
-    for key, kind in (("temperature", float), ("top_p", float), ("top_k", int)):
-        if (value := number(body, key, kind)) is not None:
-            values[key] = value
-    return settings(defaults, values)
-
-
 def conversation(
     body: JSONObject, efforts: Efforts, images: list[bytes] | None = None, videos: list[bytes] | None = None
 ) -> tuple[Conversation, dict[str, Any] | None]:
@@ -251,34 +228,13 @@ def conversation(
     if isinstance(thinking, dict):
         kind = cast(JSONObject, thinking).get("type")
         enable = False if kind == "disabled" else True if kind in ("enabled", "adaptive") else None
-    effort = body.get("reasoning_effort")
-    if effort is not None and str(effort) not in OPENAI_EFFORTS:
-        raise BadRequest(f"reasoning_effort {effort!r} is not one of {sorted(OPENAI_EFFORTS)}")
+    effort = requested_effort(body.get("reasoning_effort"), efforts)
     output_effort = obj(body.get("output_config", {}), "output_config").get("effort")
     if output_effort is not None:
         if output_effort not in _OUTPUT_EFFORTS:
             raise BadRequest(f"output_config.effort {output_effort!r} is not one of {list(_OUTPUT_EFFORTS)}")
         effort = output_effort
-    kwargs = obj(body.get("chat_template_kwargs") or {}, "chat_template_kwargs")
-    level = efforts.nearest(effort) if isinstance(effort, str) and effort not in THINKING_OFF else None
-    if "reasoning_effort" in kwargs:
-        level = kwargs["reasoning_effort"]
-        if isinstance(level, str) and level in THINKING_OFF:
-            level = None
-            if enable is None:
-                enable = False
-    elif enable is None and level is None and effort in THINKING_OFF:
-        enable = False
-    return (
-        Conversation(
-            messages,
-            tools or None,
-            enable_thinking=boolean(kwargs.get("enable_thinking", enable)),
-            reasoning_effort=efforts.given(level),
-            preserve_thinking=boolean(kwargs.get("preserve_thinking")),
-        ),
-        schemas or None,
-    )
+    return template_conversation(body, messages, tools, efforts, effort, enable=enable), schemas or None
 
 
 def parse(body: JSONObject, defaults: protocol.Settings, efforts: Efforts) -> tuple[Request, bool]:
@@ -288,9 +244,11 @@ def parse(body: JSONObject, defaults: protocol.Settings, efforts: Efforts) -> tu
     max_tokens = body.get("max_tokens")
     if not isinstance(max_tokens, int) or isinstance(max_tokens, bool):
         raise BadRequest("max_tokens is required, and must be an integer")
-    stops = tuple(str(s) for s in array(body.get("stop_sequences") or [], "stop_sequences"))
-    request = Request(conv, settings_from(body, defaults), max_tokens, stops, schemas, tuple(images), tuple(videos))
-    return request, bool(body.get("stream"))
+    stops = stop_strings(body, "stop_sequences")
+    request = Request(
+        conv, settings(body, defaults, messages=True), max_tokens, stops, schemas, tuple(images), tuple(videos)
+    )
+    return request, streaming(body)
 
 
 def _content(result: Result) -> list[JSONObject]:

@@ -474,39 +474,3 @@ def layout() -> list[LayoutRow]:
             descriptor = getattr(struct, field_name)
             rows.append(LayoutRow(f"{name}.{field_name}", descriptor.offset, descriptor.size))
     return sorted(rows)
-
-
-# DESIGN.md's shared timing region (section 7), which tools/attach.py reads. The header has no such region: the
-# core hands out timing records through `engine_read_timing` instead (ADR-0027, item 10).
-
-TIMING_REGION_VERSION = 1
-TIMING_MAGIC = int.from_bytes(b"ENGTIME1", "little")
-
-
-class CTimingRegion(ctypes.Structure):
-    """The head of the timing region, a memfd the attach tool maps (DESIGN.md, section 7). `n_rings` rings
-    follow it, each a CTimingRing and then `ring_records` records of TIMING_DTYPE."""
-
-    _fields_ = (
-        ("magic", ctypes.c_uint64),
-        ("abi_version", ctypes.c_uint32),
-        ("n_rings", ctypes.c_uint32),
-        ("ring_records", ctypes.c_uint32),
-        # Written by the attach tool, read by the engine once per step: 0 always on, 1 traced lists and misses.
-        ("detail", ctypes.c_uint32),
-        ("clock_ns_per_tick", ctypes.c_double),
-    )
-
-
-class CTimingRing(ctypes.Structure):
-    """One thread's ring. The thread is its only writer: it writes a record, then stores `head` with release
-    ordering. A full ring overwrites its oldest records; a reader that finds `head - tail` above the ring's size has
-    lost the difference."""
-
-    _fields_ = (
-        ("head", ctypes.c_uint64),
-        ("dropped", ctypes.c_uint64),
-        ("thread", ctypes.c_uint32),
-        ("kind", ctypes.c_uint32),
-        ("reserved", ctypes.c_uint64),
-    )

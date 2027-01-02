@@ -7,6 +7,7 @@
 namespace {
 using namespace engine;
 unsigned frees, launches, submissions;
+unsigned wait_count;
 bool lose_device, drop_store;
 bool deny_map, mapped;
 uint32_t *destination, bias;
@@ -233,6 +234,12 @@ ze_result_t ZE_APICALL zeCommandListAppendLaunchKernel(ze_command_list_handle_t,
   if (!drop_store) std::iota(destination, destination + groups->groupCountX * 64, bias);
   return ZE_RESULT_SUCCESS;
 }
+ze_result_t ZE_APICALL zeCommandListAppendWaitOnEvents(ze_command_list_handle_t, uint32_t n, ze_event_handle_t *events) {
+  EXPECT(n == ++wait_count, "wrong wait count: %u", n);
+  for (uint32_t i = 0; i < n; ++i)
+    EXPECT(events[i] == reinterpret_cast<ze_event_handle_t>(uintptr_t(i + 1)), "wrong wait order");
+  return ZE_RESULT_SUCCESS;
+}
 ze_result_t ZE_APICALL zeCommandListClose(ze_command_list_handle_t) { return ZE_RESULT_SUCCESS; }
 ze_result_t ZE_APICALL zeCommandQueueExecuteCommandLists(ze_command_queue_handle_t, uint32_t, ze_command_list_handle_t *,
                                                         ze_fence_handle_t) {
@@ -246,6 +253,14 @@ int main(int argc, char **) {
   unsetenv("ENGINE_NO_P2P");
   ze::Runtime rt(2);
   partial_creation(rt);
+  {
+    ze::List list(rt, 0, ze::List::regular);
+    auto event = [](uintptr_t i) { return reinterpret_cast<ze_event_handle_t>(i); };
+    list.wait({event(1)});
+    list.wait({event(1), event(2)});
+    list.wait({event(1), event(2), event(3)});
+    EXPECT(wait_count == 3, "missing wait");
+  }
   map_retry(rt);
   ze::Library lib(rt);
   std::string why;

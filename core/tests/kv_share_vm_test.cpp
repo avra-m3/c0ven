@@ -31,7 +31,9 @@ void refill_across_blocks() {
   std::vector<std::span<const uint32_t>> uncached = {ua, ub};
   const std::vector<float> use = {9, 8, 0, 7, 6};
 
-  check(vm.cache_slots(0, 7) == 3 && vm.cache_slots(1, 7) == 2, "capacity stops at each bank's width");
+  auto budget = vm.cache_budget();
+  budget.layers[0][0].blocks = budget.layers[1][0].blocks = 7;
+  check(budget.slots(0, 3) == 3 && budget.slots(1, 2) == 2, "capacity stops at each bank's width");
   try {
     vm.map_cache_for_slot(1, 2);
     check(false, "accepted a slot outside the bank");
@@ -62,6 +64,44 @@ void refill_across_blocks() {
   check(next.size() == 1 && next[0].layer == 1 && next[0].expert == 1 && next[0].slot == 1,
         "a vacant mapped slot needs no spare blocks");
   check(!vm.map_cache_for_slot(next[0].layer, next[0].slot), "reusing a mapped slot moves no blocks");
+}
+
+void rounded_floors() {
+  for (size_t narrow : {0, 1}) {
+    engine::shared::KvShareVm<uint64_t> vm;
+    vm.blk = 10;
+    vm.banks = {1, 4};
+    vm.slot_bytes = {narrow ? 6u : 5u};
+    vm.second_slot = narrow ? 5 : 6;
+    vm.kv_specs = {{10, 1, 1}};
+    vm.cards.resize(2);
+    uint8_t kv[2][10]{}, cache[2][30]{};
+    for (size_t c = 0; c < 2; ++c) {
+      vm.cards[c].kv.push_back({kv[c], 0, {}});
+      vm.cards[c].cache.push_back({cache[c], c == narrow ? 10u : 20u, {}});
+      vm.cards[c].spare.push_back(1 + c);
+    }
+    std::vector<int32_t> ids = {0, 1, -1, -1};
+    std::vector<uint32_t> missing = {2, 3};
+    std::vector<std::span<const int32_t>> slots = {ids};
+    std::vector<std::span<const uint32_t>> uncached = {missing};
+    const std::vector<float> use = {1, 2, 3, 0};
+    vm.cards[narrow].spare.clear();
+    check(vm.plan_refills(use, slots, uncached, 1).empty(), "narrow rank lacks its third slot");
+    vm.cards[narrow].spare.push_back(1 + narrow);
+    const auto fill = vm.plan_refills(use, slots, uncached, 1);
+    check(fill.size() == 1 && fill[0].slot == 2, "third slot is feasible");
+    vm.map_cache_for_slot(0, 2);
+    ids[2] = 2;
+    check(vm.cache_slots_now(0) == 3 && vm.cards[narrow].spare.empty(), "only the narrow rank needs a block");
+    const auto cut = vm.plan_evict_for_kv(1, use, slots);
+    check(cut.size() == 1 && cut[0].keep_slots == 2 && cut[0].victims == std::vector<uint32_t>{0} &&
+          cut[0].moves.size() == 1 && cut[0].moves[0].from == 2 && cut[0].moves[0].to == 0,
+          "compact the surviving expert before giving up the narrow block");
+    vm.commit_evict_unmap(cut, 1);
+    check(vm.own_pages() == 1 && vm.cache_slots_now(0) == 2 && vm.total_blocks(0) == 1 && vm.total_blocks(1) == 1,
+          "both ranks retain the fixed prefix and back KV");
+  }
 }
 
 void unequal_ranks_map_only_needed_blocks() {
@@ -102,6 +142,7 @@ void unequal_ranks_map_only_needed_blocks() {
 }  // namespace
 
 int main() {
+  rounded_floors();
   refill_across_blocks();
   unequal_ranks_map_only_needed_blocks();
   using engine::shared::KvShareVm;

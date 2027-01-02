@@ -1,24 +1,26 @@
-// Packed prompt runs for Qwen4-35B-A3B.
+// Qwen prompt kernels. A run covers consecutive tokens of one sequence starting at row0.
+// Grids cover the recorded chunk width; groups past n return. Products use 16-bit activations
+// and group assignments by expert. Recurrence and attention have separate modules.
 #include "builtins.h"
 #include "attention_cells.h"
 #include "layout.h"
+#include "math.h"
+#define HC_STREAMS Q_HC
+#define HC_MEAN Q_HC_MEAN
+#include "hc.h"
 #define INDEX_HEADS Q_IDX_H
 #define INDEX_DIM Q_IDX_D
 #include "indexer.h"
-#include "moe_tile.h"
 #include "moe_prompt.h"
+#include "moe_tile.h"
+#include "plan.h"
+#include "ring_commit.h"
 #include "step.h"
-#include "topk.h"
+#include "qwen-family/selection.h"
 
 #define RT_USED Q_USED
 #define RT_SG 32
 #include "qwen-family/router.h"
-
-// Row arithmetic and positions for packed prompt runs.
-#define HC_STREAMS Q_HC
-#define HC_MEAN Q_HC_MEAN
-#include "hc.h"
-#include "math.h"
 
 #include "qwen-family/kv16.h"
 
@@ -29,6 +31,7 @@
 // split the rows, prompt.cpp): group y is row r0 + y.
 #define OWN_ROW_OR_RETURN(t) \
   if ((t) >= min(r1, pp->n)) return;
+
 // Hyper-connections
 
 // R[t] = four copies of the token's embedding e[t]. Groups (Q_HC_DIM / 64, T), 64.
@@ -40,6 +43,7 @@ __kernel void p_hc_init(__global const float *e, __global const PromptPlan *pp, 
 
 // The four streams' RMS norms of R[t], as bf16 for the bf16 products: outb[t][s] = R[t][s] * rr[t][s] * gamma[s],
 // with rr[t][s] = 1 / rms kept for p_hc_mix. Groups (Q_HC, r1 - r0), 256.
+__attribute__((intel_reqd_sub_group_size(32)))
 __kernel void p_hc_norm(__global const float *in, __global const float *gamma, __global const PromptPlan *pp,
                         __global float *rr, __global ushort *outb, uint r0, uint r1) {
   __local float red[64];
@@ -115,18 +119,22 @@ __kernel void p_hc_combine(__global const half *p0, __global const half *p1, __g
     R[(ulong)t * Q_HC_DIM + s * Q_EMBD + i] += hc_gain(inj[t * Q_HC + s]) * y;
 }
 
-// p_hc_combine, then p_hc_norm of the block that follows (gamma), across all four streams in one pass over p0/p1:
-// each thread holds 8 values per stream in registers between the update and the norm. Groups (1, r1 - r0), 256.
-#if Q_EMBD != 2048 || Q_HC != 4
-#error "p_hc_combine_norm expects Q_EMBD == 2048 and Q_HC == 4"
+// One group per row reads both partials once. The scalar layout sums like p_hc_norm.
+// The 2048-column layout groups four adjacent squares per lane before its SIMD16 reduction.
+#if Q_HC != 4 || Q_EMBD % 256
+#error "Prompt hyper-connections need four streams and complete 256-value tiles"
 #endif
-REQD_SG __kernel void p_hc_combine_norm(__global const half *p0, __global const half *p1, __global const float *inj,
-                                        __global const float *gamma, __global const PromptPlan *pp, __global float *R,
-                                        __global float *rr, __global ushort *outb, uint r0, uint r1) {
-  __local float red[Q_HC * 16 + Q_HC];
+enum { HC_LANES = Q_EMBD == 2048 ? 16 : 32, HC_POSTS = 256 / HC_LANES };
+__attribute__((intel_reqd_sub_group_size(HC_LANES)))
+__kernel void p_hc_combine_norm(__global const half *p0, __global const half *p1, __global const float *inj,
+                                __global const float *gamma, __global const PromptPlan *pp, __global float *R,
+                                __global float *rr, __global ushort *outb, uint r0, uint r1) {
+  __local float red[Q_HC * HC_POSTS + Q_HC];
   const uint lid = get_local_id(0), sg = sg_id(), lane = sg_lane(), t = r0 + get_group_id(1);
   OWN_ROW_OR_RETURN(t)
   const ulong row_embd = (ulong)t * Q_EMBD, base = (ulong)t * Q_HC_DIM;
+  float ss[Q_HC];
+#if Q_EMBD == 2048
   const ulong vidx0 = row_embd / 4 + lid, vidx1 = vidx0 + 256;
   float4 y0 = convert_float4(as_half4(((__global const ushort4 *)p0)[vidx0]));
   float4 y1 = convert_float4(as_half4(((__global const ushort4 *)p0)[vidx1]));
@@ -135,7 +143,6 @@ REQD_SG __kernel void p_hc_combine_norm(__global const half *p0, __global const 
     y1 += convert_float4(as_half4(((__global const ushort4 *)p1)[vidx1]));
   }
   float4 v0[Q_HC], v1[Q_HC];
-  float ss[Q_HC];
   __attribute__((opencl_unroll_hint)) for (uint s = 0; s < Q_HC; s++) {
     const float g = hc_gain(inj[t * Q_HC + s]);
     const ulong s_off = (base + (ulong)s * Q_EMBD) / 4 + lid;
@@ -148,21 +155,40 @@ REQD_SG __kernel void p_hc_combine_norm(__global const half *p0, __global const 
     const float4 sq = rv0 * rv0 + rv1 * rv1;
     ss[s] = sq.s0 + sq.s1 + sq.s2 + sq.s3;
   }
+#else
+  float y[Q_EMBD / 256], v[Q_HC][Q_EMBD / 256];
+  __attribute__((opencl_unroll_hint)) for (uint k = 0; k < Q_EMBD / 256; k++) {
+    const ulong at = row_embd + lid + 256 * k;
+    y[k] = vload_half(at, p0);
+    if (p1) y[k] += vload_half(at, p1);
+  }
+  __attribute__((opencl_unroll_hint)) for (uint s = 0; s < Q_HC; s++) {
+    const float g = hc_gain(inj[t * Q_HC + s]);
+    ss[s] = 0.0f;
+    __attribute__((opencl_unroll_hint)) for (uint k = 0; k < Q_EMBD / 256; k++) {
+      const ulong at = base + s * Q_EMBD + lid + 256 * k;
+      v[s][k] = hc_update(R[at], y[k], g);
+      R[at] = v[s][k];
+      ss[s] += v[s][k] * v[s][k];
+    }
+  }
+#endif
   __attribute__((opencl_unroll_hint)) for (uint s = 0; s < Q_HC; s++) {
     const float ps = sg_sum(ss[s]);
-    if (lane == 0) red[s * 16 + sg] = ps;
+    if (lane == 0) red[s * HC_POSTS + sg] = ps;
   }
   barrier(CLK_LOCAL_MEM_FENCE);
   if (sg == 0 && lane < Q_HC) {
     float sum = 0.0f;
-    __attribute__((opencl_unroll_hint)) for (uint k = 0; k < 16; k++) sum += red[lane * 16 + k];
+    __attribute__((opencl_unroll_hint)) for (uint k = 0; k < HC_POSTS; k++) sum += red[lane * HC_POSTS + k];
     const float inv_rms = rsqrt(sum / (float)Q_EMBD + Q_EPS);
-    red[Q_HC * 16 + lane] = inv_rms;
+    red[Q_HC * HC_POSTS + lane] = inv_rms;
     rr[t * Q_HC + lane] = inv_rms;
   }
   barrier(CLK_LOCAL_MEM_FENCE);
   __attribute__((opencl_unroll_hint)) for (uint s = 0; s < Q_HC; s++) {
-    const float r = red[Q_HC * 16 + s];
+    const float r = red[Q_HC * HC_POSTS + s];
+#if Q_EMBD == 2048
     const ulong g_off = ((ulong)s * Q_EMBD) / 4 + lid;
     const float4 g0 = ((__global const float4 *)gamma)[g_off];
     const float4 g1 = ((__global const float4 *)gamma)[g_off + 256];
@@ -172,6 +198,12 @@ REQD_SG __kernel void p_hc_combine_norm(__global const half *p0, __global const 
         (ushort4)(f32_to_bf16(o0.s0), f32_to_bf16(o0.s1), f32_to_bf16(o0.s2), f32_to_bf16(o0.s3));
     ((__global ushort4 *)outb)[o_off + 256] =
         (ushort4)(f32_to_bf16(o1.s0), f32_to_bf16(o1.s1), f32_to_bf16(o1.s2), f32_to_bf16(o1.s3));
+#else
+    __attribute__((opencl_unroll_hint)) for (uint k = 0; k < Q_EMBD / 256; k++) {
+      const uint i = s * Q_EMBD + lid + 256 * k;
+      outb[base + i] = f32_to_bf16(v[s][k] * r * gamma[i]);
+    }
+#endif
   }
 }
 
@@ -193,6 +225,7 @@ __kernel void p_take_last(__global const float *R, __global const PromptPlan *ru
   if (pp->n == 0) return;
   r[(ulong)ri * Q_HC_DIM + i] = R[(ulong)(pp->row0 + pp->n - 1) * Q_HC_DIM + i];
 }
+
 // Gated DeltaNet: the convolution, norms and gates. Channels of m and u as in layer.cl.
 
 #include "qwen-family/convolution.h"
@@ -210,11 +243,7 @@ __kernel void p_gdn_conv_save(__global const float *m, __global float *state, ul
   RUN_OF_GROUP()
   uint ch = get_global_id(0);
   if (ch >= nch) return;
-  uint n = pp->n;
-  __global float *st = state + pp->slot * slot_stride;
-  m += (ulong)pp->row0 * nch;
-  for (uint t = n > Q_GDN_HIST ? n - Q_GDN_HIST : 0; t < n; t++)
-    st[((pp->pos0 + t) % Q_GDN_HIST) * nch + ch] = m[(ulong)t * nch + ch];
+  ring_save_prompt_channel(m, nch, state, slot_stride, nch, 0u, ch, Q_GDN_HIST, pp);
 }
 
 // L2 norm of the q and k heads of each row, in place, in sub-groups of 32 as gdn_conv uses. Groups (2 nkh, T), 128.
@@ -253,6 +282,7 @@ __kernel void p_gdn_out(__global const float *raw, __global const float *z, __gl
   float ss = wg_sum(out * out, red);
   o16[at] = convert_half(out * rsqrt(ss / (float)Q_GDN_D + Q_EPS) * norm[j] * sigmoid(z[at]));
 }
+
 // Sparse attention
 
 #include "qwen-family/prompt_keys.h"
@@ -263,10 +293,10 @@ __kernel void p_attn_prep(__global float *Q, __global const float *K, __global c
                           __global const uint *ppos_all, uint pstride, __global half *qt, uint hp,
                           __global uchar *kh, __global uchar *vh, __global const uint *where, float fs, uint yl,
                           uint yh) {
-  __local float x[Q_ATT_D], y[Q_ATT_D], red[64];
+  __local float x[Q_ATT_D], red[64];
   __local uint4 blk[KV_HEAD_BYTES / 16];
   prepare_prompt_heads(Q, K, V, qn, kn, nq, nkv, kc, vc, pt, npp, runs, ppos_all, pstride, qt, hp, kh, vh, where,
-                       fs, yl, yh, x, y, red, blk);
+                       fs, yl, yh, x, red, blk);
 }
 
 __kernel void p_kv_flush(__global const uint4 *sk, __global const uint4 *sv, __global uchar *hk, __global uchar *hv,
@@ -321,8 +351,8 @@ __kernel void p_idx_qsplit(__global const float *iq, __global half *qh, __global
   }
 }
 
-// Row t's candidates on this card: its best Q_IDX_BLOCKS blocks in block order as (block, score) pairs, after their
-// count; rows Q_IDX_CAND words apart. Groups (T), TOPK_WG.
+// Row t's candidates on this card: its best IDX_CAPACITY blocks in block order as (block, score) pairs, after their
+// count; rows IDX_CAND words apart. Groups (T), TOPK_WG.
 // Xe-HPG needs a fixed width for these 1,024-item groups. On Xe2 the histogram uses the native subgroup width.
 #ifdef ENGINE_HPG
 #define IDX_SG REQD_SG
@@ -338,15 +368,15 @@ IDX_SG __kernel void p_idx_cand(__global const float *scores, uint nb_max, __glo
   RUN_OF_ROW(t)
   t += pp->row0;  // the chunk's row; the run's is t - row0
   uint nkv = pp->pos0 + t - pp->row0 + 1;
-  __global uint *cand = cand_all + (ulong)t * Q_IDX_CAND;
+  __global uint *cand = cand_all + (ulong)t * IDX_CAND;
   if (nkv <= Q_IDX_CELLS) {
     if (lid == 0) cand[0] = 0;
     return;
   }
   uint own = idx_own(nkv / Q_IDX_BLOCK, c, C);
-  __global uint *blocks = blocks_all + (ulong)t * Q_IDX_BLOCKS;
-  __global float *bscores = bscores_all + (ulong)t * Q_IDX_BLOCKS;
-  uint got = topk_select(scores + (ulong)t * nb_max, own, Q_IDX_BLOCKS, blocks, bscores, hist, scan);
+  __global uint *blocks = blocks_all + (ulong)t * IDX_CAPACITY;
+  __global float *bscores = bscores_all + (ulong)t * IDX_CAPACITY;
+  uint got = topk_select(scores + (ulong)t * nb_max, own, IDX_CAPACITY, blocks, bscores, hist, scan);
   barrier(CLK_GLOBAL_MEM_FENCE);
   for (uint i = lid; i < got; i += TOPK_WG) {
     cand[2 + 2 * i] = blocks[i] * C + c;
@@ -355,14 +385,16 @@ IDX_SG __kernel void p_idx_cand(__global const float *scores, uint nb_max, __glo
   if (lid == 0) cand[0] = got;
 }
 
-// Merge the cards' candidates in block order so lower block IDs win ties across cards.
-// Emit the selected whole blocks in order, followed by every cell of the unfinished block.
+// The cells row t attends to, merged from the two cards' candidates (c0: card 0's, c1: card 1's or null) as
+// layer.cl's idx_merge does, into cells[t] (Q_IDX_CELLS apart) and ncells[t]. The whole blocks come first, in block
+// order, each at a multiple of 4 (p_attn_xmx reads them as runs of 4); then the partial block's cells, then the tail.
+// merged, blocks and bscores are per-row scratch. Groups (T), TOPK_WG.
 IDX_SG __kernel void p_idx_merge(__global const uint *c0, __global const uint *c1, __global const PromptPlan *runs,
-                                  __global float *merged_all, __global uint *blocks_all,
-                                  __global uint *cells_all, __global uint *ncells) {
+                                 __global float *merged_all, __global uint *blocks_all, __global float *bscores_all,
+                                 __global uint *cells_all, __global uint *ncells) {
   __local uint hist[TOPK_HIST];
   __local uint scan[TOPK_WG];
-  __local uint mb[2 * Q_IDX_BLOCKS];
+  __local uint mb[2 * IDX_CAPACITY];
   uint t = get_group_id(0), lid = get_local_id(0);
   RUN_OF_ROW(t)
   t += pp->row0;  // the chunk's row; the run's is t - row0
@@ -372,9 +404,9 @@ IDX_SG __kernel void p_idx_merge(__global const uint *c0, __global const uint *c
     causal_cells(nkv, lid, TOPK_WG, cells, ncells + t);
     return;
   }
-  __global const uint *lists[2] = {c0 + (ulong)t * Q_IDX_CAND, c1 ? c1 + (ulong)t * Q_IDX_CAND : 0};
+  __global const uint *lists[2] = {c0 + (ulong)t * IDX_CAND, c1 ? c1 + (ulong)t * IDX_CAND : 0};
   const uint C = c1 ? 2 : 1;
-  __global float *merged = merged_all + (ulong)t * 2 * Q_IDX_BLOCKS;
+  __global float *merged = merged_all + (ulong)t * 2 * IDX_CAPACITY;
   uint total = 0;
   for (uint k = 0; k < C; k++) total += lists[k][0];
   for (uint k = 0; k < C; k++) {
@@ -396,16 +428,8 @@ IDX_SG __kernel void p_idx_merge(__global const uint *c0, __global const uint *c
     }
   }
   barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
-  __global uint *blocks = blocks_all + (ulong)t * Q_IDX_BLOCKS;
-  topk_select(merged, total, Q_IDX_BLOCKS, blocks, 0, hist, scan);
-  barrier(CLK_GLOBAL_MEM_FENCE);
-  if (lid < Q_IDX_BLOCKS) {
-    uint first = mb[blocks[lid]] * Q_IDX_BLOCK;
-    for (uint k = 0; k < Q_IDX_BLOCK; k++) cells[lid * Q_IDX_BLOCK + k] = first + k;
-  }
-  const uint tail = nkv % Q_IDX_BLOCK;
-  if (lid < tail) cells[Q_IDX_TOPK + lid] = nkv - tail + lid;
-  if (lid == 0) ncells[t] = Q_IDX_TOPK + tail;
+  selected_cells(nkv, true, merged, total, mb, blocks_all + (ulong)t * IDX_CAPACITY,
+                 bscores_all + (ulong)t * IDX_CAPACITY, cells, ncells + t, hist, scan);
 }
 
 // Long runs attend to the whole prefix in fp16, kh and vh indexed by [position][nkv][256].
@@ -492,11 +516,12 @@ __kernel void p_short_pack(__global const uint *cells_all, __global const uint *
   __global uint *dst = out_cells + (ulong)y * Q_IDX_CELLS;
   for (uint i = d; i < n; i += get_local_size(0)) dst[i] = src[i];
 }
+
 // The MoE block
 
 // The router per row, as layer.cl's, by one sub-group of 32 per row: rl[t] holds the router logits then the
 // shared expert's gate. Writes ids[t] and w[t] (Q_USED each). The softmax's sum adds the sub-group's sums of each 32
-// logits in order. Ties go to the lower expert, -0 and +0 being equal. Groups (ceil(T / 4)), 128.
+// logits in order. Ties in the top Q_USED go to the lower expert, -0 and +0 being equal. Groups (ceil(T / 4)), 128.
 __attribute__((intel_reqd_sub_group_size(32)))
 __kernel void p_router(__global const float *rl, __global const PromptPlan *pp, __global int *ids_all,
                        __global float *w_all, uint experts) {
@@ -521,36 +546,28 @@ __kernel void p_moe_count(__global const int *ids, __global const PromptPlan *pp
   moe_prompt_count(ids, pp->n * Q_USED, cnt);
 }
 
-__kernel void p_moe_scan(__global uint *cnt, __global const int *slot_map, __global const int *stage_map,
+// One work-group of MOE_SCAN_WG: scans counts into expert bases and cached/staged tiles (kernels/shared/moe_prompt.h).
+REQD_SG __kernel void p_moe_scan(__global uint *cnt, __global const int *slot_map, __global const int *stage_map,
                          __global uint *base, __global uint *cursor, __global MoeTile *tiles_c,
                          __global uint *ntiles_c, __global MoeTile *tiles_s, __global uint *ntiles_s,
                          __global uint *prof, uint cpu_rows, uint experts) {
-  __local uint sc[MOE_SCAN_WG], tc[MOE_SCAN_WG], ts[MOE_SCAN_WG];
+  __local uint3 posts[MOE_SCAN_WG / SG_SIZE];
   moe_prompt_scan(cnt, slot_map, stage_map, base, cursor, tiles_c, ntiles_c, tiles_s, ntiles_s, prof, cpu_rows,
-                  experts, sc, tc, ts);
+                  experts, posts);
 }
 
-// Each assignment a = t * Q_USED + k takes a row of its expert's run: inv[a] = row. The order within an expert's run
-// depends on scheduling, which changes no result: every row is computed alone. Groups ceil(T * Q_USED / 64), 64.
+// Each assignment a = t * Q_USED + k takes a row of its expert's run: inv[a] = row. Groups ceil(T * Q_USED / 64), 64.
 __kernel void p_moe_fill(__global const int *ids, __global const PromptPlan *pp, __global const uint *base,
                          __global uint *cursor, __global uint *inv) {
   moe_prompt_fill(ids, pp->n * Q_USED, base, cursor, inv);
 }
 
-// xg[inv[t * Q_USED + k]] = x16[t]: the activations in expert order; with sigma, each 4 values permuted as the expert
-// kernels' weight pairs are (shared/quant.h, quant_pairs_sigma). Scattering a token's row beats gathering rows of xg
-// (docs/measurements/MEASUREMENTS.md#2026-10-15-prompt-moe-scatter), and 256-byte block moves beat 16 bytes a work-item
-// (docs/measurements/MEASUREMENTS.md#2026-10-15-prompt-moe-scatter-blocks). Groups (1, T), Q_EMBD / 8: 128 values a sub-group.
+// xg[inv[t * Q_USED + k]] = x16[t]: activations in expert order (kernels/shared/moe_prompt.h). Groups (1, T), Q_EMBD / 8.
 REQD_SG __kernel void p_moe_scatter(__global const half *x16, __global const uint *inv, __global const PromptPlan *pp,
                                     uint sigma, __global half *xg) {
-  uint t = get_group_id(1), lane = sg_lane(), at = 128 * sg_id();
+  uint t = get_group_id(1);
   ROW_OR_RETURN(t)
-  ushort8 v = sg_read_us8((__global const ushort *)(x16 + (ulong)t * Q_EMBD) + at);
-  // Lane i holds values 16 j + i: sigma swaps the middle two of every 4 lanes.
-  if (sigma) v = sg_shuffle_us8(v, (lane & ~3u) | ((lane & 1u) << 1) | ((lane >> 1) & 1u));
-  uint rows[Q_USED];
-  for (uint k = 0; k < Q_USED; k++) rows[k] = inv[t * Q_USED + k];
-  for (uint k = 0; k < Q_USED; k++) sg_write_us8((__global ushort *)(xg + (ulong)rows[k] * Q_EMBD) + at, v);
+  moe_prompt_scatter_row(x16, inv, t, Q_EMBD, Q_USED, sigma, xg);
 }
 
 // h16[t] = silu(g[t]) * u[t] for the shared expert, ff values per row. Groups (ceil(ff / 64), T), 64.

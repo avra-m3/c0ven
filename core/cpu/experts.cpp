@@ -19,8 +19,6 @@
 namespace engine {
 
 namespace {
-constexpr uint32_t kRowsPerTask = 64;
-
 bool legacy_mxfp4(const ExpertShape &s) {
   if (s.gate_type != QT_MXFP4 && s.down_type != QT_MXFP4) return false;
   if (s.gate_type != QT_MXFP4 || s.down_type != QT_MXFP4 || !s.n_embd || !s.n_ff ||
@@ -180,54 +178,6 @@ uint32_t CpuExperts::h_rows(const ExpertShape &s) {
   return legacy_mxfp4(s) ? kRowsH : CpuProduct(ExpertProduct::swiglu(s)).h_rows_;
 }
 
-void CpuExperts::compute(const ExpertShape &s, const std::vector<ExpertWeights> &experts, const std::vector<float> &w,
-                         const float *x, float *y) {
-  const uint32_t E = s.n_embd, F = s.n_ff, n = (uint32_t)experts.size();
-  if (experts.size() != w.size() || !y || (n && !x)) throw std::invalid_argument("invalid expert inputs");
-  if (legacy_mxfp4(s)) {
-    std::vector<Job> jobs;
-    for (uint32_t i = 0; i < n; ++i) jobs.push_back({experts[i], 0, w.at(i)});
-    compute_many(s, jobs, 1, x, E, y, E);
-    return;
-  }
-  for (uint32_t i = 0; i < E; i++) y[i] = 0.0f;
-  if (n == 0) return;
-  const CpuProduct product(ExpertProduct::swiglu(s));
-  for (const auto &ew : experts) product.validate(ew);
-  const auto *gt = product.gate_, *dt = product.down_, *gq = product.xq_, *dq = product.hq_;
-  const size_t grow = product.gate_row_, xq_bytes = product.x_bytes_, hq_bytes = product.h_bytes_;
-
-  xq_.resize(xq_bytes);
-  gq->from_float(x, xq_.data(), E);
-  g_.resize((size_t)n * F);
-  u_.resize((size_t)n * F);
-  // Gate and up: tasks of kRowsPerTask rows of one matrix of one expert.
-  const uint32_t ft = (F + kRowsPerTask - 1) / kRowsPerTask;
-  pool_.run((uint64_t)n * 2 * ft, [&](uint64_t task) {
-    uint32_t e = (uint32_t)(task / (2 * ft)), which = (uint32_t)(task / ft % 2), t = (uint32_t)(task % ft);
-    const uint8_t *m = which ? experts[e].up : experts[e].gate;
-    float *out = (which ? u_.data() : g_.data()) + (size_t)e * F;
-    for (uint32_t r = t * kRowsPerTask; r < std::min(F, (t + 1) * kRowsPerTask); r++)
-      gt->vec_dot((int)E, out + r, 0, m + r * grow, 0, xq_.data(), 0, 1);
-  });
-  hq_.resize((size_t)n * hq_bytes);
-  std::vector<float> h(F);
-  for (uint32_t e = 0; e < n; e++) {
-    for (uint32_t r = 0; r < F; r++) h[r] = swiglu_one(g_[(size_t)e * F + r], u_[(size_t)e * F + r], s.swiglu_limit);
-    dq->from_float(h.data(), hq_.data() + e * hq_bytes, F);
-  }
-  out_.resize((size_t)n * E);
-  const uint32_t et = (E + kRowsPerTask - 1) / kRowsPerTask;
-  pool_.run((uint64_t)n * et, [&](uint64_t task) {
-    uint32_t e = (uint32_t)(task / et), t = (uint32_t)(task % et);
-    const uint32_t r0 = t * kRowsPerTask;
-    down_tile({dt, nullptr}, experts[e], r0, std::min(E, r0 + kRowsPerTask), E, F, product.down_row_,
-              product.down_block_, hq_.data(), hq_bytes, {&e, 1}, out_.data() + r0, E);
-  });
-  for (uint32_t e = 0; e < n; e++)
-    for (uint32_t i = 0; i < E; i++) y[i] += w[e] * out_[(size_t)e * E + i];
-}
-
 uint32_t CpuExperts::compute_many(const ExpertShape &s, const std::vector<Job> &jobs, uint32_t ntok, const float *x,
                                   uint64_t x_stride, float *y, uint64_t y_stride, std::span<const size_t> scatter) {
   const auto output = scatter.empty() ? ExpertOutput::weighted_sum : ExpertOutput::rank_scatter;
@@ -252,17 +202,9 @@ uint32_t CpuExperts::compute_many(const CpuProduct &product, const std::vector<J
   const bool mx = s.planes == ExpertPlanes::codes_and_scales;
   const auto *gq = product.xq_, *dq = product.hq_;
   const size_t grow = product.gate_row_, xq_bytes = product.x_bytes_, hq_bytes = product.h_bytes_;
-  if (!reuse_x || xqm_.size() != (size_t)ntok * xq_bytes) {
-    xqm_.resize((size_t)ntok * xq_bytes);
-    for (uint32_t t = 0; t < ntok; t++) {
-      auto *dst = xqm_.data() + t * xq_bytes;
-      if (mx) mxfp4_quantize(x + t * x_stride, dst, E);
-      else gq->from_float(x + t * x_stride, dst, E);
-    }
-  }
-  // The distinct experts, each with its jobs.
-  std::vector<const uint8_t *> distinct;
-  std::vector<std::vector<uint32_t>> of;
+  auto &distinct = distinct_;
+  auto &of = groups_;
+  distinct.clear();
   for (uint32_t j = 0; j < n; j++) {
     const auto &ew = jobs[j].expert;
     if (jobs[j].tok >= ntok) throw std::invalid_argument("invalid expert input token");
@@ -271,13 +213,25 @@ uint32_t CpuExperts::compute_many(const CpuProduct &product, const std::vector<J
     if (d == distinct.size()) {
       product.validate(ew);
       distinct.push_back(ew.gate);
-      of.emplace_back();
+      if (d == of.size()) of.emplace_back();
+      of[d].clear();
     } else if (ew != jobs[of[d].front()].expert) {
       throw std::invalid_argument("inconsistent planes for a repeated expert");
     }
     of[d].push_back(j);
   }
   const uint32_t nd = (uint32_t)distinct.size();
+  if (!reuse_x || xqm_.size() != (size_t)ntok * xq_bytes) {
+    xqm_.resize((size_t)ntok * xq_bytes);
+    auto quantize = [&](size_t t) {
+      auto *dst = xqm_.data() + t * xq_bytes;
+      if (mx) mxfp4_quantize(x + t * x_stride, dst, E);
+      else gq->from_float(x + t * x_stride, dst, E);
+    };
+    // As in decode_rows, avoid waking the pool for a small batch.
+    if (size_t(ntok) * E * sizeof(float) >= (128 << 10)) pool_.run(ntok, quantize);
+    else for (uint32_t t = 0; t < ntok; t++) quantize(t);
+  }
   hq_.resize((size_t)n * hq_bytes);
   // The types' dots of one weight row against several activations, where the type allows.
   const RowProduct gate_dot{product.gate_, product.gate_rows_};
@@ -330,7 +284,9 @@ uint32_t CpuExperts::compute_many(const CpuProduct &product, const std::vector<J
   const bool in_place = hr == kRowsH;
   if (!in_place) hf_.resize((size_t)n * F);
   const uint32_t ht = hr > kRowsH ? F / hr : 0, per_h = hr / kRowsH;
-  std::vector<std::atomic<uint32_t>> pending((size_t)nd * (ht + 1));
+  pending_.resize((size_t)nd * (ht + 1));
+  for (auto &c : pending_) c.value = 0;
+  std::atomic<bool> failed{false};
   // One task: kRowsH rows of expert d's gate and up, for all its jobs, and their h. The last of the tasks over a block
   // to finish quantises it.
   auto gate_up = [&](uint64_t task) {
@@ -361,7 +317,7 @@ uint32_t CpuExperts::compute_many(const CpuProduct &product, const std::vector<J
     }
     if (ht == 0) return;
     const uint32_t b = r0 / hr;
-    if (pending[(size_t)d * ht + b].fetch_add(1, std::memory_order_acq_rel) != per_h - 1) return;
+    if (pending_[(size_t)d * ht + b].ref().fetch_add(1, std::memory_order_acq_rel) != per_h - 1) return;
     for (uint32_t j : js)
       dq->from_float(hf_.data() + (size_t)j * F + (size_t)b * hr, hq_.data() + j * hq_bytes + (size_t)(b * hr / hblk) * hblk_bytes, hr);
   };
@@ -369,7 +325,7 @@ uint32_t CpuExperts::compute_many(const CpuProduct &product, const std::vector<J
   const uint32_t et = (E + kRowsDown - 1) / kRowsDown;
   const uint32_t per_tile = ranked ? 1 : nd;
   const uint64_t ndown = (uint64_t)(nd / per_tile) * et;
-  auto *ready = pending.data() + (size_t)nd * ht;
+  auto *ready = pending_.data() + (size_t)nd * ht;
   auto down = [&](uint64_t t) {
     const uint32_t r0 = uint32_t(t % et) * kRowsDown, r1 = std::min(E, r0 + kRowsDown);
     const uint32_t first = uint32_t(t / et) * per_tile;
@@ -377,7 +333,10 @@ uint32_t CpuExperts::compute_many(const CpuProduct &product, const std::vector<J
     if (!ranked && outv.size() < (size_t)n * kRowsDown) outv.resize((size_t)n * kRowsDown);
     float *out = outv.data();
     for (uint32_t d = first; d < first + per_tile; d++) {
-      while (hr && ready[d].load(std::memory_order_acquire) < ft) _mm_pause();
+      while (hr && ready[d].ref().load(std::memory_order_acquire) < ft) {
+        if (failed.load(std::memory_order_relaxed)) return;
+        _mm_pause();
+      }
       if (mx)
         packed_rows(d, r0, r1, true, out);
       else
@@ -397,12 +356,18 @@ uint32_t CpuExperts::compute_many(const CpuProduct &product, const std::vector<J
     // The pool hands out tasks in order. By the first down task every gate task has a worker.
     // Each expert can be read once all its tasks have published their quantised blocks.
     pool_.run(ngu + ndown, [&](uint64_t task) {
-      if (task < ngu) {
-        gate_up(task);
-        ready[task / ft].fetch_add(1, std::memory_order_release);
-        return;
+      try {
+        if (task < ngu) {
+          gate_up(task);
+          ready[task / ft].ref().fetch_add(1, std::memory_order_release);
+        } else {
+          down(task - ngu);
+        }
+      } catch (...) {
+        // Release consumers waiting for another expert before the pool drains the failed job.
+        failed.store(true, std::memory_order_relaxed);
+        throw;
       }
-      down(task - ngu);
     });
     return nd;
   }

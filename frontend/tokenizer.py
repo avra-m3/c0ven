@@ -194,31 +194,46 @@ def decode(tk: Tokenizer, ids: Sequence[int]) -> str:
 
 @dataclass(slots=True)
 class Detokenizer:
-    """Turns token ids into text as they arrive, holding back a token that ends inside a UTF-8 character.
-
-    Decodes a short window behind the text already sent and emits only what follows it, the method of HF's
-    `TextStreamer` and vLLM's incremental detokenizer. Special tokens are kept, so the output parser sees
-    `<think>` and `<tool_call>`."""
+    """Decode a stream of token ids, keeping special tokens for the output parser.
+    Retain a short window for incomplete UTF-8 and decoders that join adjacent words."""
 
     tokenizer: Tokenizer
-    ids: list[int] = field(default_factory=lambda: [])
-    _prefix: int = 0
-    _read: int = 0
+    ids: list[int] = field(default_factory=lambda: [], init=False)
+    _sent: int = field(default=0, init=False)
+    """Characters already sent from the start of the retained window."""
+    _byte_level: bool = field(init=False)
+
+    def __post_init__(self) -> None:
+        self._byte_level = isinstance(self.tokenizer.decoder, decoders.ByteLevel)
 
     def push(self, token_ids: Sequence[int]) -> str:
-        self.ids.extend(token_ids)
-        prefix_text = decode(self.tokenizer, self.ids[self._prefix : self._read])
-        text = decode(self.tokenizer, self.ids[self._prefix :])
-        if text.endswith("�") or len(text) <= len(prefix_text):
+        """Return new text, deferring a possible incomplete character until more ids or flush."""
+        if not token_ids:
             return ""
-        new = text[len(prefix_text) :]
-        self._prefix = self._read
-        self._read = len(self.ids)
+        self.ids.extend(token_ids)
+        text = self.tokenizer.decode(self.ids, skip_special_tokens=False)
+        pending = text.endswith("�")
+        if pending and len(self.ids) <= 8:
+            return ""
+        new = text[self._sent : len(text) - pending]
+        if self._byte_level and not pending:
+            # A complete byte-level chunk needs no preceding word for the next decode.
+            self.ids.clear()
+            self._sent = 0
+        else:
+            if len(self.ids) > 8:
+                # At most three trailing bytes can join the next UTF-8 character. Only the
+                # final replacement can change, even in a long run of malformed bytes.
+                self.ids = self.ids[-3:]
+                text = self.tokenizer.decode(self.ids, skip_special_tokens=False)
+            self._sent = len(text) - pending
         return new
 
     def flush(self) -> str:
-        """Whatever is held back, replacement characters and all: the end of the output."""
-        prefix_text = decode(self.tokenizer, self.ids[self._prefix : self._read])
-        text = decode(self.tokenizer, self.ids[self._prefix :])
-        self._prefix = self._read = len(self.ids)
-        return text[len(prefix_text) :]
+        """End a stream or control boundary, returning even an incomplete character as a replacement."""
+        if not self.ids:
+            return ""
+        text = self.tokenizer.decode(self.ids, skip_special_tokens=False)[self._sent :]
+        self.ids.clear()
+        self._sent = 0
+        return text

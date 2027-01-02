@@ -16,8 +16,7 @@ static inline void p_attn_xmx_hpg_impl(__global const half *qt, __global const f
                                        __global const half *vh, uint nq, uint hp, uint nkv,
                                        __global const uint *cells_all, __global const uint *ncells,
                                        __global const PromptPlan *pp, __global half *o16,
-                                       __local float pair_ml[16][2][2][8], __local float pair_o[16][4][8][8]) {
-  (void)pair_ml;
+                                       __local float pair_o[16][4][8][8]) {
   if (pp->n <= PROMPT_SHORT_RUN) return;
 
   const uint hg = hp / 8, sg = get_sub_group_id(), pair = sg >> 1, half_id = sg & 1u;

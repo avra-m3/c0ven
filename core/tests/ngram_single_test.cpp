@@ -95,11 +95,17 @@ void check(const std::string &path, bool bad_offset = false) {
     EXPECT(false, "head offset beyond the table accepted");
   }
   Ngram ngram(model, 16, 2);
+  Ngram ram(model, 16, 2, true, 2);
+  EXPECT(ram.in_ram() && ram.cache_rows() == 0 && ngram.cache_rows() == 16, "only file rows need a cache");
   bool crossed = false;
   auto token = [&](int32_t p1, int32_t p2, const RowIds &want) {
     EXPECT(ngram.rows(5, p1, p2) == want, "wrong hash rows at width %u, predecessors %d %d", width, p1, p2);
     std::array<float, width * kNgramHeads> values;
-    ngram.gather(5, p1, p2, values.data());
+    const int32_t t0 = 5;
+    ngram.gather_rows(&t0, &p1, &p2, 1, values.data());
+    decltype(values) resident;
+    ram.gather_rows(&t0, &p1, &p2, 1, resident.data());
+    EXPECT(resident == values, "RAM decode differs from file");
     for (uint32_t h = 0; h < kNgramHeads; h++) {
       const uint64_t start = t.offset + want[h] * t.row_bytes();
       crossed |= start / 4096 != (start + t.row_bytes() - 1) / 4096;
@@ -116,6 +122,13 @@ void check(const std::string &path, bool bad_offset = false) {
   token(2, eos, reset_older);
   token(2, engine::kNoToken, reset_older);
   EXPECT(crossed, "the gathered rows at width %u must include a row across a page boundary", width);
+  const int32_t seq[] = {5, 2, 5, 2, 5};
+  std::array<float, 5 * width * kNgramHeads> a, b;
+  ram.gather_many(seq, 5, 2, 7, a.data());
+  ngram.gather_many(seq, 5, 2, 7, b.data());
+  EXPECT(a == b, "RAM prompt differs from file");
+  EXPECT(ram.stats().hits == 10 * kNgramHeads && ram.stats().rows == ram.stats().hits && ram.stats().reads == 0,
+         "a RAM table serves all rows without reads");
   if constexpr (width == 128) test_failed_load(model, path);
 }
 

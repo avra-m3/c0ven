@@ -220,8 +220,6 @@ inline MoeDecodeLayout select_moe_decode(const ze::ArchProfile &arch, uint32_t t
 struct QgemmLayout {
   std::string module;
   uint32_t wg = 64;
-  bool wide = false;
-  bool banded = false;
 };
 
 inline const char *wide_gate_suffix(uint32_t ff) {
@@ -238,7 +236,6 @@ inline QgemmLayout select_qgemm_gate_up(const ze::ArchProfile &arch, uint32_t ty
   if (arch.prefer_qgemm_wide && !is_spirv && wide_ff && embd == 2560 && has_wide_module && wide_type) {
     out.module += wide_gate_suffix(ff);
     out.wg = ff % 160 == 0 ? 160 : 128;
-    out.wide = true;
   }
   return out;
 }
@@ -250,13 +247,11 @@ inline QgemmLayout select_qgemm_down(const ze::ArchProfile &arch, uint32_t type,
   const bool band_type = (type == QT_Q5_K || type == QT_Q6_K);
   if (!file_layout && allow_bands && arch.prefer_qgemm_down_bands && has_banded_module && band_type) {
     out.module += "_banded";
-    out.banded = true;
   }
   return out;
 }
 
 struct PromptAttnLayout {
-  uint32_t sub_groups = 16;
   uint32_t local_x = 256;
   uint32_t rows_per_wg = 1;
 };
@@ -264,7 +259,16 @@ struct PromptAttnLayout {
 inline PromptAttnLayout select_prompt_attn(const ze::ArchProfile &arch, uint32_t nq_heads, uint32_t hp,
                                            uint32_t default_xmx_sg) {
   const uint32_t sg = (nq_heads == 16u) ? 16u : default_xmx_sg;
-  return {sg, arch.vector_sg * sg, sg / (hp / 8u)};
+  return {arch.vector_sg * sg, sg / (hp / 8u)};
+}
+
+struct NanoPromptLayout {
+  uint32_t groups, local_x;
+};
+
+inline NanoPromptLayout select_nano_prompt(const ze::ArchProfile &arch, uint32_t heads, uint32_t rows) {
+  const uint32_t groups = arch.is_hpg() ? rows * (heads / 4) : (rows * (heads / 8) + 7) / 8;
+  return {groups, 16 * arch.xmx_sg};
 }
 
 struct VisionAttnLayout {

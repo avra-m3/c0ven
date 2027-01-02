@@ -132,18 +132,15 @@ std::string read_shape(const Json &params, bool draft, ModelShape &shape) {
       std::floor(length->number) != length->number)
     return "max_position_embeddings";
   shape.max_position_embeddings = uint32_t(length->number);
-  auto flags = [](const Json &dsa, bool &index, bool &kv) -> std::string {
-    for (auto [name, out] : {std::pair{"fp8_indexer", &index}, std::pair{"fp8_kv_cache", &kv}}) {
-      if (const auto *value = dsa.find(name)) {
-        if (value->kind != Json::Kind::Bool) return std::string("dsa.") + name;
-        *out = value->boolean;
-      }
-    }
+  auto flags = [](const Json &dsa) -> std::string {
+    for (const char *name : {"fp8_indexer", "fp8_kv_cache"})
+      if (const auto *value = dsa.find(name); value && value->kind != Json::Kind::Bool)
+        return std::string("dsa.") + name;
     return {};
   };
-  key = flags(params.at("dsa"), shape.fp8_indexer, shape.fp8_kv_cache);
+  key = flags(params.at("dsa"));
   if (!key.empty() || !draft) return key;
-  key = flags(params.at("mtp").at("dsa"), shape.mtp_fp8_indexer, shape.mtp_fp8_kv_cache);
+  key = flags(params.at("mtp").at("dsa"));
   return key.empty() ? key : "mtp." + key;
 }
 

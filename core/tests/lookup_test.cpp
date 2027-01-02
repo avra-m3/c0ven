@@ -20,6 +20,13 @@ using engine::WindowTimes;
 
 namespace {
 
+double place_drafts(const DraftOdds &o, uint32_t k) {
+  const auto chances = o.drafts_made(k);
+  double total = 0;
+  for (uint32_t j = 1; j <= k; ++j) total += j * chances[j];
+  return total;
+}
+
 bool never(int32_t) { return false; }
 bool is_99(int32_t t) { return t == 99; }
 
@@ -69,8 +76,8 @@ int main() {
     EXPECT(lk.drafts(t, 7, 7, never).empty(), "no match for another next");
     // Indexed ahead a piece at a time, as a prompt is read: the same drafts.
     Lookup ahead;
-    ahead.index(std::vector<int32_t>(t.begin(), t.begin() + 25));
-    ahead.index(t);
+    ahead.append(std::span(t).first(25));
+    ahead.append(std::span(t).subspan(25));
     EXPECT(ahead.drafts(t, 119, 7, never) == run(120, 7), "indexed ahead");
   }
 
@@ -88,6 +95,11 @@ int main() {
     Lookup lk;
     EXPECT(lk.drafts(conflict, 92, 7, never, true).empty(), "third match differs at the last token");
     EXPECT(lk.drafts(conflict, 92, 7, never) == run(93, 7), "ordinary lookup still breaks ties by recency");
+    const auto five = cat(other, cat(cat(twice, twice), prefix));
+    Lookup many;
+    for (auto &token : five) many.append({&token, 1});
+    EXPECT(many.drafts(five, 92, 7, never, true) == run(93, 7), "ignore the fifth-newest end");
+    EXPECT(many.drafts(conflict, 92, 7, never, true).empty(), "a shorter history rebuilds the index");
   }
 
   // A match shorter than kLookupMin proposes nothing; one of kLookupMin does.
@@ -335,12 +347,11 @@ int main() {
   {
     DraftOdds o;
     for (int i = 0; i < 200; i++) o.layer_round(1, 4);  // 0.5 a draft
-    EXPECT(o.layer_expected(0) == 0, "k 0");
-    EXPECT(std::fabs(o.layer_expected(1) - 0.5) < 1e-6 && std::fabs(o.layer_expected(3) - 0.875) < 1e-6, "k 1, 3: %g %g",
-           o.layer_expected(1), o.layer_expected(3));
+    EXPECT(std::fabs(o.layer_accepted / o.layer_offered - 0.5) < 1e-6, "one accepted out of two checked");
+    EXPECT(o.place_expected(0) == 0, "no drafts requested");
     DraftOdds none;
     for (int i = 0; i < 200; i++) none.layer_round(0, 3);
-    EXPECT(none.layer_expected(3) < 1e-6, "never accepted: %g", none.layer_expected(3));
+    EXPECT(none.place_expected(3) < 1e-6, "never accepted: %g", none.place_expected(3));
     // Each place's own: the first always accepted, the second never; places no round reaches start from the place
     // before.
     EXPECT(std::fabs(o.place_expected(3) - 1) < 1e-6, "places: %g", o.place_expected(3));
@@ -351,25 +362,25 @@ int main() {
     // accepts it; the acceptance a draft does not see the drafts not made.
     DraftOdds short_made;
     for (int i = 0; i < 200; i++) short_made.layer_round(1, 1, 3);
-    EXPECT(std::fabs(short_made.place_expected(3) - 1) < 1e-6 && std::fabs(short_made.place_drafts(3) - 1) < 1e-6 &&
-               std::fabs(short_made.layer_expected(3) - 3) < 1e-6,
-           "asked, not made: %g %g %g", short_made.place_expected(3), short_made.place_drafts(3),
-           short_made.layer_expected(3));
+    EXPECT(std::fabs(short_made.place_expected(3) - 1) < 1e-6 && std::fabs(place_drafts(short_made, 3) - 1) < 1e-6 &&
+               std::fabs(short_made.layer_accepted / short_made.layer_offered - 1) < 1e-6,
+           "asked, not made: %g %g %g", short_made.place_expected(3), place_drafts(short_made, 3),
+           short_made.layer_accepted / short_made.layer_offered);
     // Asked for 2, every draft made and accepted in half the rounds and only the first in the others: 1.5 drafts
     // made and accepted.
     DraftOdds half_made;
     for (int i = 0; i < 200; i++) half_made.layer_round(1 + i % 2, 1 + i % 2, 2);
-    EXPECT(std::fabs(half_made.place_expected(2) - 1.5) < 0.05 && std::fabs(half_made.place_drafts(2) - 1.5) < 0.05,
-           "half made: %g %g", half_made.place_expected(2), half_made.place_drafts(2));
+    EXPECT(std::fabs(half_made.place_expected(2) - 1.5) < 0.05 && std::fabs(place_drafts(half_made, 2) - 1.5) < 0.05,
+           "half made: %g %g", half_made.place_expected(2), place_drafts(half_made, 2));
     // Asked for 2 and made none: nothing made or accepted, the acceptance a draft as it was, the first place tried.
     DraftOdds none_made;
     for (int i = 0; i < 200; i++) none_made.layer_round(0, 0, 2);
-    EXPECT(none_made.place_expected(2) < 1e-6 && none_made.place_drafts(2) < 1e-6 &&
-               std::fabs(none_made.layer_expected(1) - 2.0 / 3) < 1e-6 && none_made.first_checks == 200,
-           "none made: %g %g %g %u", none_made.place_expected(2), none_made.place_drafts(2),
-           none_made.layer_expected(1), none_made.first_checks);
+    EXPECT(none_made.place_expected(2) < 1e-6 && place_drafts(none_made, 2) < 1e-6 &&
+               std::fabs(none_made.layer_accepted / none_made.layer_offered - 2.0 / 3) < 1e-6 && none_made.first_checks == 200,
+           "none made: %g %g %g %u", none_made.place_expected(2), place_drafts(none_made, 2),
+           none_made.layer_accepted / none_made.layer_offered, none_made.first_checks);
     // No round says what it asked for: every draft asked for is made.
-    EXPECT(std::fabs(sure.place_drafts(5) - 5) < 1e-6, "made, not asked: %g", sure.place_drafts(5));
+    EXPECT(std::fabs(place_drafts(sure, 5) - 5) < 1e-6, "made, not asked: %g", place_drafts(sure, 5));
     // A place few rounds reach keeps what they gave: the second place rejected in 50 rounds, then 200 of one draft.
     DraftOdds kept;
     for (int i = 0; i < 50; i++) kept.layer_round(1, 2);
@@ -862,8 +873,8 @@ int main() {
       alt.layer_round(0, 0, 7, 0, true);
       alt.layer_round(1, 1, 7, 7, false);
     }
-    EXPECT(alt.place_drafts(1) > 0.45 && alt.place_drafts(1) < 0.55, "biased 1st-draft availability: %g",
-           alt.place_drafts(1));
+    EXPECT(place_drafts(alt, 1) > 0.45 && place_drafts(alt, 1) < 0.55, "biased 1st-draft availability: %g",
+           place_drafts(alt, 1));
     DraftOdds alt2;
     for (int i = 0; i < 64; i++) {
       alt2.layer_round(0, 1, 7, 1, true);   // probability stop after 1st draft

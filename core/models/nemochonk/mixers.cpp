@@ -18,6 +18,8 @@
 #include "models/shared/checkpoints.h"
 #include "models/shared/kv_stream.h"
 #include "models/shared/scratch_layout.h"
+#include "models/shared/transfer.h"
+#include "ze/allocation.h"
 
 namespace engine::nemochonk {
 namespace {
@@ -50,7 +52,7 @@ struct GdpScratch {
   uint32_t wy_chunks = 0;
 
   GDP::Scratch scratch() const {
-    return {channels, z, a, b, channels, gb, raw, channels, projected, gated,
+    return {z, a, b, channels, gb, raw, channels, projected, gated,
             wy_u16, wy_w16, wy_u, wy_raw16, wy_kt16, wy_gb, wy_gam, wy_chunks};
   }
 };
@@ -132,18 +134,7 @@ struct Plans {
   uint32_t counts[gdp_tile / 8];
 };
 
-struct Allocation {
-  ze::Runtime &rt;
-  void *ptr;
-  ~Allocation() {
-    if (!ptr || ze::queue_stuck()) return;
-    try {
-      rt.free(ptr);
-    } catch (...) {
-      // A failed release must not mask the original device error during unwinding.
-    }
-  }
-};
+using ze::Allocation;
 
 struct Card {
   GDP gdp;
@@ -410,13 +401,14 @@ void Mixers::Impl::publish() {
   if (!ring) return;
   const auto changes = ring->changes();
   if (changes.empty()) return;
-  for (auto &c : cards) {
-    for (auto [slot, first, count] : changes) {
-      auto *dest = static_cast<uint32_t *>(c->table.ptr) + size_t(slot) * npp + first;
-      c->list.copy(dest, ring->table(slot) + first, count * sizeof(uint32_t));
+  shared::transfer_all(cards.size(), [&] {
+    for (auto &c : cards) {
+      for (auto [slot, first, count] : changes) {
+        auto *dest = static_cast<uint32_t *>(c->table.ptr) + size_t(slot) * npp + first;
+        c->list.copy(dest, ring->table(slot) + first, count * sizeof(uint32_t));
+      }
     }
-    c->list.synchronize();
-  }
+  }, [&](size_t c) { cards[c]->list.synchronize(); });
 }
 
 void Mixers::Impl::invalidate(std::span<const uint32_t> ids) {
@@ -975,7 +967,7 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
           target.window_state = row->state;
         }
         auto sc = s->scratch();
-        if (p2p && (!prompt || rows > 8)) {
+        if (p2p) {
           sc.peer_out = peer->remote[sum % 2];
           used_y2 = true;
         }
@@ -999,11 +991,9 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
             card.mqa.store_index(list, schedule_index, rows, plan->counts, pos + r, 0, input, kv, layer.index,
                                  index, multi, prompt ? &plan->prompt.n : nullptr);
           card.mqa.causal(list, pos + r, rows, selected, multi);
-        } else if (uses_index()) {
+        } else {
           card.mqa.select(list, schedule_index, rows, plan->counts, pos + r, 0, input, kv, layer.index,
                           selected, index, multi, prompt ? &plan->prompt.n : nullptr);
-        } else {
-          card.mqa.causal(list, pos + r, rows, selected);
         }
         if (raw) {
           // Merge reuses the score matrix. Read the compact columns with this tile's pitch first.
@@ -1029,7 +1019,7 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
         // The local candidate buffer dies at merge, before Wo writes its partial.
         if (pair) {
           scratch.out = static_cast<float *>(card.local.ptr);
-          if (p2p && (!prompt || rows > 8)) {
+          if (p2p) {
             scratch.peer_out = peer->remote[sum % 2];
             used_y2 = true;
           }

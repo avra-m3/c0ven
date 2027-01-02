@@ -26,7 +26,7 @@ void *stage;
 bool reject_recording, fail_upload;
 int fail_copy_rank = -1;
 const ResidentExpert *check_before_wait;
-unsigned gates;
+unsigned gates, stamps, peer_products, vector_sums, stage_events;
 struct Recording {
   std::vector<uint32_t *> requests;
   std::vector<ze_event_handle_t> waits;
@@ -248,6 +248,8 @@ void single_shortcut(ze::Runtime &rt, Router router, Residency &w) {
   Moe moe(rt, router, w, 1, 1);
   const auto *pre = moe.shortcut_norm_buf(0), *post = moe.norm_buf(0);
   EXPECT(pre != post, "post-mixer norm aliases its shortcut");
+  EXPECT(regions.at(uintptr_t(moe.ffn_hidden(0))) == size_t(FFN::tile) * w.dense_width * sizeof(uint16_t),
+         "wrong single-rank FFN scratch size");
   const int32_t ids[Router::used]{};
   const float scores[Router::used]{};
   const Routes forced{ids, scores};
@@ -263,9 +265,10 @@ void single_shortcut(ze::Runtime &rt, Router router, Residency &w) {
     for (bool ready : {false, true}) {
       norm_writes[0].clear();
       projection_inputs[0].clear();
+      const auto before = drained[0];
       auto pending = moe.route(0, 1, nullptr, nullptr, false, ready);
       const auto &in = projection_inputs[0];
-      EXPECT(in.size() == (resident ? 1 : 2) && in.front() == pre, "wrong pre-mixer projections");
+      EXPECT(in.size() == 2 && in.front() == pre && drained[0] == before + 1, "gate and down must share a submission");
       const auto t = moe.complete(std::move(pending), nullptr, nullptr, nullptr, ready);
       EXPECT(t.gpu == (resident ? Router::used : 0) && t.gpu + t.disk == Router::used, "incorrect route counts");
       const auto expected = ready ? std::vector<const uint16_t *>{} : std::vector{pre, post};
@@ -307,8 +310,13 @@ void prefetch_cards(ze::Runtime &rt, Router router, Residency &w) {
     e.slot = e.tier == Tier::gpu ? e.id : UINT32_MAX;
     e.data = e.data1 = w.trunk.at("norm");
   }
+  stage_events = 2 * StageBuffers::batches(w.backing().capacity());
   Moe moe(rt, router, w, 1, 1);
+  stage_events = 0;
   EXPECT(moe.can_prefetch(), "expected whole-layer prefetch");
+  for (uint32_t c : {0, 1})
+    EXPECT(regions.at(uintptr_t(moe.ffn_hidden(c))) == size_t(FFN::tile) * w.dense_width,
+           "wrong split FFN scratch size");
   std::vector<float> counts(Moe::layers * Router::experts);
   std::vector<uint32_t> profile(counts.size() - 1);
   invalid([&] { moe.enable_routing(nullptr, &counts, &profile); }, "truncated routing profile");
@@ -323,10 +331,34 @@ void prefetch_cards(ze::Runtime &rt, Router router, Residency &w) {
   reject_recording = true;
   invalid([&] { moe.run(0, 1, nullptr, nullptr, nullptr, nullptr, nullptr, true); }, "single-card prefetched run");
   reject_recording = false;
+  stamps = peer_products = vector_sums = 0;
   moe.run_pair(0, 1, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, true);
+  EXPECT(!stamps && peer_products == 2 && vector_sums == 4, "prefetched reduction or timing");
   EXPECT(gates == recorded, "invalid call consumed the prefetched gate");
   // The recording driver leaves the router output at zero.
   EXPECT(counts[0] == Router::used && profile[0] == Router::used, "prefetched prompt did not count each route once");
+  for (bool timed : {false, true}) {
+    stamps = peer_products = vector_sums = 0;
+    for (unsigned c : {0, 1}) norm_writes[c].clear();
+    moe.time_products(timed);
+    moe.run_pair(0, 1, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, true, true, true);
+    EXPECT(stamps == (timed ? 4u : 0u) && peer_products == 2 && vector_sums == 4, "compact reduction or timing");
+    EXPECT(norm_writes[0].empty() && norm_writes[1].empty(), "repeated a fused prompt norm");
+  }
+  std::vector<uint8_t> packed(Experts::slot_bytes);
+  w.experts.front().tier = Tier::host;
+  w.experts.front().slot = UINT32_MAX;
+  w.experts.front().data = packed.data();
+  for (bool timed : {false, true}) {
+    stamps = 0;
+    moe.time_products(timed);
+    pair.begin();
+    for (unsigned c : {0, 1}) moe.prefetch_gate(pair.list(c), c, 0, 1, nullptr);
+    pair.run();
+    moe.prefetch_stage(0, 1);
+    const auto t = moe.run_pair(0, 1, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, true);
+    EXPECT(t.staged_host == 1 && t.stage_batches == 1 && stamps == (timed ? 10u : 0u), "prefetch wait or timing");
+  }
   for (auto &e : w.experts) {
     e.tier = Tier::disk;
     e.slot = UINT32_MAX;
@@ -475,13 +507,18 @@ bool Library::peer_access() {
 }
 bool Library::has_module(uint32_t, const std::string &) const { return true; }
 Module::~Module() = default;
-ze_kernel_handle_t Library::get(uint32_t, const std::string &, const std::string &name) {
+ze_kernel_handle_t Library::get(uint32_t, const std::string &module, const std::string &name) {
+  if (name == "moe_w1_act_a8")
+    EXPECT(module.starts_with(rt_.ncards() == 1 ? "moe_mxfp4_w1_g" : "moe_mxfp4_g"),
+           "wrong activation module: %s", module.c_str());
+  if (name == "moe_down_g") EXPECT(module.starts_with("moe_mxfp4_g"), "wrong W2 module: %s", module.c_str());
   kernel = name;
   return nullptr;
 }
 EventPool::EventPool(Runtime &, uint32_t n, bool) : events_(n) {
   for (uint32_t i = 0; i < n; ++i) {
     events_[i] = reinterpret_cast<ze_event_handle_t>(&events_[i]);
+    if (n == stage_events && !(i & 1u)) answers[events_[i]] = true;
     if (n == 2 * Moe::layers) {
       if (i & 1u) answers[events_[i]] = true;
       else ready_events.insert(events_[i]);
@@ -518,7 +555,8 @@ void List::execute() {
 void List::synchronize() {
   if (check_before_wait)
     EXPECT(check_before_wait->tier == Tier::gpu && check_before_wait->slot == 0, "published before rank %u", card_);
-  for (auto e : recordings[this].waits) EXPECT(answers.at(e), "unreleased answer at drain");
+  if (kind_ == regular)
+    for (auto e : recordings[this].waits) EXPECT(answers.at(e), "unreleased answer at drain");
   ++drained[card_];
 }
 void List::split() { parts_.push_back({}); }
@@ -533,7 +571,7 @@ void List::synchronize_part(uint32_t part) {
   drained[card_] = part;
 }
 void List::barrier() {}
-void List::timestamp(uint64_t *) {}
+void List::timestamp(uint64_t *dst) { *dst = ++stamps; }
 void List::signal(ze_event_handle_t e) {
   if (!ready_events.contains(e)) return;
   EXPECT(card_ == 0, "non-zero rank signaled host-event");
@@ -561,6 +599,8 @@ void List::launch(ze_kernel_handle_t, std::initializer_list<Arg> args, uint32_t,
     norm_writes[card_].push_back(*static_cast<uint16_t *const *>(args.begin()[7].value));
   if (kernel == "mv_xmx_bf16_ks" || kernel == "mv_xmx_bf16")
     projection_inputs[card_].push_back(*static_cast<const uint16_t *const *>(args.begin()[4].value));
+  if (kernel == "mv_xmx_bf16_ks" && *static_cast<float *const *>(args.begin()[13].value)) ++peer_products;
+  if (kernel == "sum_pair_bf16_v4") ++vector_sums;
   if (kernel == "route_sigmoid") ++gates;
   if (kernel == "moe_w1_act_a8") decode_cache[card_] = *static_cast<const uint8_t *const *>(args.begin()[0].value);
   if (kernel == "moe_decode_join") ++joins;
@@ -579,14 +619,12 @@ void List::launch(ze_kernel_handle_t, std::initializer_list<Arg> args, uint32_t,
 
 void ffn_tiles() {
   uint32_t counts[FFN::tile / 8 + 2], tiles[2];
-  FFN::Scratch scratch{nullptr, tiles};
   for (uint32_t tail : {0u, 1u, 8u, 9u}) {
     const uint32_t rows = FFN::tile + tail;
     FFN::set_counts(rows, counts, tiles);
     EXPECT(FFN::tile_count(rows) == 1 + unsigned(tail != 0) && tiles[0] == FFN::tile && (!tail || tiles[1] == tail),
            "wrong FFN tile counts: %u rows", rows);
     EXPECT(counts[(rows - 1) / 8] == (rows - 1) % 8 + 1, "wrong final matvec count: %u rows", rows);
-    EXPECT(scratch.peer_prompt(rows) == (!tail || tail > 8), "wrong peer path: %u rows", rows);
   }
 }
 

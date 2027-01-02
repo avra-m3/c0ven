@@ -16,7 +16,7 @@ void measure_prefetch(MoeTimes &t, std::array<MissStats::Interval, 2> copies, Mi
 
 template <class Upload, class Sync>
 void copy_pair(Pool &pool, Upload upload, Sync sync) {
-  // Pool jobs cannot throw. Join both before the caller releases any GPU waits.
+  // A failed append can leave copies in flight. Join both before releasing any GPU waits.
   std::exception_ptr errors[2];
   pool.run(2, [&](uint64_t c) noexcept {
     try {
@@ -56,6 +56,22 @@ struct StageBuffers {
   ze::EventPool events;
   ze::List copy;
 
+  void after_copy(ze::List &list, uint32_t i, bool timed, auto products) {
+    auto *ts = ticks + 3 * i;
+    if (timed) list.timestamp(ts);
+    list.wait({events[2 * i]});
+    if (timed) {
+      list.timestamp(ts + 1);
+      list.barrier();
+    }
+    products();
+    if (timed) {
+      list.barrier();
+      list.timestamp(ts + 2);
+      list.barrier();
+    }
+  }
+
   StageBuffers(ze::Runtime &rt, uint32_t card, uint8_t *device, uint64_t *host, uint32_t batches, ExpertPartition layout)
       : weights(device), parts(layout), ticks(host), events(rt, 2 * batches), copy(rt, card, ze::List::immediate, true) {}
 };
@@ -64,7 +80,7 @@ class Staging {
  public:
   // Start the first disk batch before the input projection. Keep the layer stable until run returns.
   Staging(StageBuffers &buffers, DiskBacking &backing, std::span<const ResidentExpert> layer,
-          std::span<const MissJob> jobs, MoeTimes &times, StageBuffers *second = nullptr);
+          std::span<const MissJob> jobs, MoeTimes &times, bool timed, StageBuffers *second = nullptr);
   void record(ze::List &list, Experts &gpu, uint32_t rows, const uint16_t *input, float *output,
               size_t first_job, uint32_t index = 0);
   // Execute the closed lists and feed their staged products. Device timings use the first card.
@@ -79,6 +95,7 @@ class Staging {
   uint32_t cards;
   DiskBacking &backing;
   MoeTimes &t;
+  bool timed;
   std::vector<Batch> batches;
   Completion<DiskBacking::Batch> reads;
   void prefetch(size_t index);

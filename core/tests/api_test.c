@@ -681,17 +681,23 @@ int main(int argc, char **argv) {
   printf("adaptive swaps, after a sleep and a wake: the first %d tokens\n", short_reference_prefix);
   engine_close(e);
 
-  /* No checkpoints: a request still runs, and taking one is refused. */
-  cfg.checkpoints = 0;
-  CHECK(engine_open(&cfg, &info, &e) == ENGINE_OK, "open without checkpoints: %s", engine_last_error(NULL));
+  /* A fixed cap takes precedence over sharing, even with swaps and free KV pages. */
+  const uint32_t cap = info.experts_per_layer ? info.experts_per_layer - 1 : 0;
+  engine_config fixed = cfg;
+  fixed.flags |= ENGINE_CONFIG_EXPERTS_SET | ENGINE_CONFIG_SHARE_KV;
+  fixed.experts_per_layer = (int32_t)cap;
+  fixed.checkpoints = 0;
+  CHECK(engine_open(&fixed, &info, &e) == ENGINE_OK, "open without checkpoints: %s", engine_last_error(NULL));
+  CHECK(info.experts_per_layer <= cap, "sharing exceeded the cap at load: %u > %u", info.experts_per_layer, cap);
   CHECK(info.checkpoints == 0, "%u checkpoints", info.checkpoints);
   CHECK(admit(e, 0, &s, prompt, np) == ENGINE_OK, "admit");
   CHECK(run(e, 0, &s, out, 64) == 48, "without checkpoints: the tokens");
   CHECK(engine_checkpoint(e, 0, 0) == ENGINE_BAD_ARGUMENT, "a checkpoint with none in the pool must be refused");
   CHECK(engine_release(e, 0) == ENGINE_OK, "release");
+  CHECK(engine_read_stats(e, &cs) == ENGINE_OK && cs.experts_cached == info.experts_per_layer,
+        "sharing changed the fixed cache");
   engine_close(e);
-  cfg.checkpoints = 2;
-  printf("no checkpoints: the tokens, and a checkpoint refused\n");
+  printf("no checkpoints: the tokens, a checkpoint refused and expert cap %u respected\n", cap);
 
   /* The KV pool and the cache sharing memory, on a pool larger than its fixed part: slot 0's pages, then slot 1's
    * too, take memory from the cache; with slot 1's free again, the rounds give it back. */

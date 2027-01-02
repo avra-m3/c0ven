@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 
@@ -13,6 +14,7 @@ from engine.models.qwen4 import setup as qwen4_setup
 from engine.models.qwen4exp import setup as qwen4exp_setup
 from engine.models.qwen4exp.setup import memory_plan
 from engine.models.qwen4exp.setup import open_config as qwen4exp_open_config
+from engine.models.qwen4exp.split import split_of
 from engine.models.qwen4exp.tensors import from_tsv
 from engine.models.shared.open_config import build_open_config
 from tests.helpers import plan_options
@@ -21,6 +23,22 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from engine.models import ModelSetup
+
+
+def test_served_tensor_descriptors_are_built_only_for_inspection(tmp_path: Path):
+    model = tmp_path / "m.gguf"
+    table = replace(from_tsv(), shard_paths=(model,))
+    with (
+        patch.object(qwen4exp_setup, "table_of", return_value=table),
+        patch.object(qwen4exp_setup, "split_of", wraps=split_of) as inspect,
+    ):
+        config, plan = qwen4exp_open_config(model, plan_options(slots=1, context=4096))
+        assert config.replan
+        assert config.replan(plan.options).pages == plan.pages
+        inspect.assert_not_called()
+        assert config.tensors[0].name == table.tensors[0].name
+        assert config.tensors[:1] == (config.tensors[0],)
+        assert len(config.tensors) == inspect.call_count == len(table.tensors)
 
 
 def test_build_open_config_derives_plan_and_gates_ngram(monkeypatch: pytest.MonkeyPatch) -> None:

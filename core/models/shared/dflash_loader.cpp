@@ -224,7 +224,7 @@ DflashFile::DflashFile(const std::string &dir, const DflashShape &expected)
 
 void DflashFile::fail(const std::string &what) const { throw std::runtime_error(path_ + ": " + what); }
 
-std::vector<uint16_t> DflashFile::tensor(const std::string &name, size_t elements) const {
+std::vector<uint16_t> DflashFile::tensor(const std::string &name, size_t elements, bool last) const {
   auto it = ranges_.find(name);
   if (it == ranges_.end()) fail("no tensor " + name);
   const auto &[begin, end, dtype] = it->second;
@@ -238,7 +238,9 @@ std::vector<uint16_t> DflashFile::tensor(const std::string &name, size_t element
     got += (size_t)r;
   }
 #ifdef POSIX_FADV_DONTNEED
-  ::posix_fadvise(fd_.get(), (off_t)begin, (off_t)(end - begin), POSIX_FADV_DONTNEED);
+  if (last) ::posix_fadvise(fd_.get(), (off_t)begin, (off_t)(end - begin), POSIX_FADV_DONTNEED);
+#else
+  (void)last;
 #endif
   return v;
 }

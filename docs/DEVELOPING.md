@@ -22,6 +22,9 @@ docker run -d --name engine-dev --label project=c0ven --device /dev/dri --group-
 docker exec engine-dev bash -c 'cmake -S /src -B /src/build -G Ninja -DENGINE_WERROR=ON && ninja -C /src/build'
 ```
 
+The development build includes tests. The serving image sets `-DBUILD_TESTING=OFF` to omit test executables
+and reference kernels. Use the same setting when reusing prebuilt kernels.
+
 The build makes:
 
 | Output | What it is |
@@ -67,10 +70,13 @@ docker exec engine-dev bash -c 'cd /src/build && ENGINE_EXPECT_GPUS=2 ctest -L g
 | Test | Level ([TESTING.md](TESTING.md)) | What it checks |
 | --- | --- | --- |
 | `gguf_test` | 1 | the GGUF reader against the census of the IQ3_S file |
+| `open_model_test` | 1 | model selection, invalid alignment and tensor ranges that overflow |
 | `direct_test` | 1 | the loader's thread probe reads the largest shard, and gives 8 threads without reading a file under 1 GiB; no card, no model |
 | `expert_banks_test` | 1 | the [same schedule](../core/tests/expert_banks.tsv) as the Python planner, including two banks in a block and a separate draft |
 | `reshard_test` | 1 | quantised block and expert round trips, page intersections and recovery of overwritten host slots |
-| `engine_thread_test` | 1 | the engine thread, queued events and live positions across a failed change and a retry |
+| `parallel_test` | 1 | the caller receives a failed task's exception after every helper stops using the job; the pool accepts the next job |
+| `engine_thread_test` | 1 | plan and slot bounds, queued events, failed wake and retry, page copies and private prefix tails |
+| `kv_share_vm_test` | 1 | KV growth, eviction and refill with different slot sizes on each rank, including deficits in different layers |
 | `expert_movement_test` | 1 | routing, placement, compaction and publication after every rank finishes |
 | `expert_misses_test` | 1 | duplicate reads, cancellation and errors with single and overlapping batches |
 | `nemochonk_misses_test`, `nemochonk_moe_test` | 1 | whole and split CPU products, output ranks, shortcut submission and tier changes with simulated cards |
@@ -80,28 +86,35 @@ docker exec engine-dev bash -c 'cd /src/build && ENGINE_EXPECT_GPUS=2 ctest -L g
 | `yarn_kernel_test` | 3 | the rotation at position 1,000,000 in `idx_prep` and `p_idx_prep`, with and without YaRN, against a scalar reference |
 | `experts_test` | 1 | the CPU's expert products with and without the SwiGLU limit, on both of `compute_many`'s paths, against the formula on ggml's dot products, 1e-5; no card |
 | `quant_test` | 1 | every quantised type's block size and fields against ggml's, the runs layout on random blocks, those blocks' values within the size of the files' weights, and ggml's CPU dot product against its dequantisation; no card |
-| `cpu_experts_test` | 1 | the CPU's expert path keeps its one pool job for every down type of the deepseek41 and Flash-Next files, and its results for several tokens at once equal one token's bit for bit, on random blocks. On ggml's own blocks of the types in its second list, against ggml's dots row by row, bit for bit: the one-job path, seen in the pool jobs a run starts, the three-job path at a K that is no whole number of h's tasks, down read through unequal parts against the whole row, equal parts against one dot per part, a run repeated; no card, no model |
+| `multirow_test` | 1 | unpacked rows and multi-row products against ggml bit for bit, including odd counts of IQ4_NL blocks |
+| `cpu_experts_test` | 1 | single tokens, batches and split down weights against ggml dots bit for bit; the number of pool jobs for whole and partial tiles, strided tails and scatter destinations |
+| `ngram_test` | 1 | the resident and file-backed IQ3_S tables return identical rows for random tokens and predecessors; `NGRAM_TEST_HUGE=1` requires reserved pages |
 | `row_cache_test` | 1 | the n-gram table's row cache: a row put is found byte for byte, a row in the same slot replaces it, ids past 2^32, and the rows 17 GiB holds at 90 B a row and an 8-byte tag; no card, no model |
 | `ze_smoke_test` | 2 | a kernel runs on every card, and one card waits on another's event |
 | `matvec_test` | 3 | the weight products of every quantised type on random blocks, and of every type the file holds on its rows, against ggml's dequantisation, 1e-5 |
 | `moe_test` | 3 | the decode step's grouped expert products of `moe.cl` equal `matvec.cl`'s bit for bit, for every type `moe.cl` takes on random blocks and every one the file holds on its experts, and every group size |
-| `qwen_router_test` | 3 | both Qwen routers against host ranks and weights at full and partial widths; the prompt scan across tile boundaries; no model |
+| `qwen4_hc_test` | 3 | split prompt activations, single and paired mirrors, router decisions and rank-ordered expert sums. Qwen4Exp's fused RMS scales and BF16 rows match the separate normalisation bit for bit |
+| `gdn_chunk_test` | 3 | Qwen4Exp's chunked DeltaNet against the scalar delta rule and sequential recurrence. Packed runs match single runs exactly. Two rows near an FP16 midpoint check which square rounds first in the output norm |
+| `qwen4_gdn_chunk_test` | 3 | Qwen4's prompt DeltaNet against the scalar delta rule across chunk boundaries |
+| `qwen4_qsa_selection_test` | 3 | both Qwen index policies against a global block sort for one or two ranks, prompt and decode |
+| `qwen_router_test` | 3 | both Qwen routers against host ranks and weights at full and partial widths, prompt scans across tile boundaries and route sums |
+| `nemochonk_kernels_test` | 3 | Nano attention, packing, connections, projections, GDP state and padding, routing and MXFP4 products against scalar references; on Xe-HPG, at most 32 KiB of local memory and no spills for prompt attention |
 | `mxfp4_test` | 3 | MXFP4 expert products against a scalar reference, with mixed scales and with only scales too small for FP16; no model |
-| `step_rows_test` | 3 | the decode kernels that take more than 8 of a step's rows, and their builds for steps of up to 8 (`_r8`): `moe_group`'s groups at 1 and 8 rows in both builds and 9, 12 and 16 in the wide one against the host's, an expert more than 8 rows route to split in order; `mv_xmx_bf16` at 8 rows in both builds and 12 and 16 in the wide one within 2e-3 of the reference, rows 0 to 7 the same bits in every run; no model |
+| `step_rows_test` | 3 | grouped slots and BF16 products across narrow and wide steps, batched NextN projections and tails, Q8 bytes and scales, streamed KV epoch wrap and recovery after miss overflow or a full ring |
 | `topk_test` | 2 | `topk_rows` against the host: the k largest of rows of up to 248,320 values, ties to the lower indices, both of its paths |
 | `gemm_test` | 2, 3 | the prompt path's fp16 and bf16 products on the XMX units, including the bf16 4-token, 1- and 2-row-tile and 9- and 11-sub-group variants, and the DPAS register layout, 2e-3. On Xe-HPG, packed products match the plain products bit for bit across prompt replays |
 | `swiglu_limit_test` | 3 | the experts' gate and up kernels built with and without `-DSWIGLU_LIMIT`, against double precision on random IQ4_XS weights: 1e-5 for the decode kernels, which also agree bit for bit, 2e-3 for the prompt path's; no model needed |
 | `qgemm_test` | 3 | the prompt path's quantised products, on random blocks of every type and on the file's weights: dense weights dequantised to fp16 (also in packed order on Xe-HPG), the experts decoded on the fly in both layouts, 2e-3 |
 | `kl_test` | 5 | the engine's distribution against the BF16 checkpoint's on the KL set, teacher-forced one token a step: mean KL at most 0.170, top-1 agreement at least 83.5%. Reads `reference/kl-base-bf16.bin` by default |
 | `qwen4_features_test` | 3 | BF16 features from the Qwen4 attention input, including packed prompt suffixes; no model file |
-| `dflash_attn_test` | 3 | DFlash 2 attention for all models against a direct softmax, plus Nano embedding and feature placement; no model file |
+| `dflash_attn_test` | 3 | DFlash 2 attention for all models against a direct softmax, plus Nano embedding, feature placement and context KV without exchange buffers; no model file |
 | `ngram_single_test` | 1 | 128-value BF16 n-gram rows from a single GGUF, including a row across a page boundary; no model download |
 | `attn_test` | 3 | the prompt path's attention kernel, on both Xe2 and Xe-HPG, against double precision: dense and sparse rows, rows past 12,288 positions, keys that grow along the positions, both cards' head layouts, and cells past each row's count that must go unread; 2e-3 |
 | `vision_test` | 3 | the `qwen4exp` and `qwen4` image encoder kernels (Xe2 and Xe-HPG attention) against double precision: 1e-5 for f32 outputs, 2e-3 for fp16, 1e-2 for bf16 |
 | `encoder_test` | 4 | the image encoder against llama.cpp's rows for the same images and video frame pairs ([images](measurements/MEASUREMENTS.md#2026-10-17-encoder-reference), [pairs](measurements/MEASUREMENTS.md#2026-10-17-video-pair-reference)): mean cosine at least 0.999, least at least 0.95. Needs `reference/vision` and the `mmproj` file |
 | `batch_test` | 6 | a decode step of several rows (several sequences, a window of one, or windows of several in one step, each committed alone) gives each row exactly its single-row result |
 | `pack_test` | 6 | a prompt chunk of several sequences' runs, one of them from the middle of its prompt, gives each sequence exactly the candidates and the greedy tokens of its prompt read alone, with the CPU's part in a short chunk off; so do runs after a chunk's first that hold an image's block or start past the indexer's 2,051 cells and past 12,288 positions |
-| `api_test` | 5 | the C ABI from C: 32 greedy tokens, the first 19 equal to llama.cpp's (token 19 is a near tie), release and admit again, a stop token, short prompt pieces read as decode windows, a 108-token prompt by the prompt path, two requests in one step, a checkpoint restored into another slot that shares the first slot's pages and copies the page the checkpoint ends inside, one token read after a restore, the timing records; with the draft layer's tensors (`FLASH_MTP_DIR`, by default `/models/mtp`), drafting gives the same tokens alone and with two slots drafting in one window; with adaptive swaps, three requests keep their first 16 tokens |
+| `api_test` | 5 | the C ABI from C: 32 greedy tokens, the first 19 equal to llama.cpp's (token 19 is a near tie), release and admit again, a stop token, short prompt pieces read as decode windows, a 108-token prompt by the prompt path, two requests in one step, a checkpoint restored into another slot that shares the first slot's pages and copies the page the checkpoint ends inside, one token read after a restore, the timing records; with the draft layer's tensors (`FLASH_MTP_DIR`, by default `/models/mtp`), drafting gives the same tokens alone and with two slots drafting in one window; with adaptive swaps, three requests keep their first 16 tokens, and an explicit expert cap holds even with KV sharing enabled |
 
 A test whose model is missing skips (exit code 77), except `matvec_test`, `qgemm_test` and `moe_test`, which then
 check random blocks only. Tests find the model at `FLASH_MODEL_DIR`, by default `/models`; ctest gives `api_test` the
@@ -410,14 +423,6 @@ Put `nemochonk-routing_profile.tsv` in `ENGINE_CACHE_DIR` to override the shippe
 file has counts for every routed layer, placement breaks ties by expert ID.
 Set `ENGINE_TRACE=1` for per-kernel prompt timings. Native callers set `Options::trace` and read
 `prompt_trace`, `step_trace` or `df_trace` with the card ordinal.
-
-### The timeline
-
-`tools/attach.py` reads a running engine's timing rings into a Perfetto timeline. It runs in the engine's
-container. The engine's `INFO` line gives its pid and the timing region's fd, and the tool's docstring has the
-command. The tool expects a shared timing region that no backend provides: both report `timing_fd=-1`, and the core
-hands out timing records through `engine_read_timing` instead
-([DESIGN.md, section 7](DESIGN.md#7-timing-and-debugging)).
 
 ## Releases
 

@@ -66,10 +66,7 @@ void Runtime::record_prompt_attention(const PromptGemm &gemm, const Layer &Ly, P
     c0 = c == 0 ? P.cand : other;
     c1 = c == 0 ? other : P.cand;
   }
-  if (attn.merge_scores)
-    L.launch(q4("p_idx_merge"), {c0, c1, runs_p, P.merged, P.blocks, P.bscores, P.cells, P.ncells}, T, 1, 1, 1024);
-  else
-    L.launch(q4("p_idx_merge"), {c0, c1, runs_p, P.merged, P.blocks, P.cells, P.ncells}, T, 1, 1, 1024);
+  L.launch(q4("p_idx_merge"), {c0, c1, runs_p, P.merged, P.blocks, P.bscores, P.cells, P.ncells}, T, 1, 1, 1024);
 
   if (kv_staged_) {
     L.launch(q4("p_short_pack"),
@@ -95,7 +92,7 @@ void Runtime::record_prompt_attention(const PromptGemm &gemm, const Layer &Ly, P
   for (uint32_t r = 0; r < runs; r++) {
     if (kv_staged_) {
       L.launch(q4("p_kv16_new"), {P.kvst, P.kvst + plane, card.nkv, runs_p + r, P.kh, P.vh},
-               attn.new_kv_groups, std::min<uint32_t>(T, kKv16Groups), 1, 64);
+               1, std::min<uint32_t>(T, kKv16Groups), 1, 64);
       for (uint32_t ti = 0; ti < kv_tiles_; ti++) {
         const uint32_t tile_start = ti * kKvTileTokens, tile_cap = kKvTileTokens;
         L.wait({(*pevents_)[pev_kv_tile(false, Ly.idx, r, ti, c)]});

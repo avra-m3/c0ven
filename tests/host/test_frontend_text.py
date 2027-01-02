@@ -7,9 +7,9 @@ from typing import ClassVar, SupportsIndex
 
 import pytest
 from jinja2 import TemplateError
-from tokenizers import Tokenizer
+from tokenizers import Tokenizer, models
 
-from frontend.openai_api import EFFORTS, THINKING_OFF
+from frontend.body import EFFORTS, THINKING_OFF
 from frontend.output import (
     DSML,
     DSML_FORMAT,
@@ -28,7 +28,7 @@ from frontend.output import (
 )
 from frontend.prompt_segments import PromptSegments
 from frontend.template import LEVELS, ChatTemplate, Conversation, Efforts, TemplateFailed
-from frontend.tokenizer import Detokenizer, encode, from_vocabulary
+from frontend.tokenizer import Detokenizer, decode, encode, from_vocabulary
 from tests.helpers import BUDGET_TEMPLATE, LEVEL_TEMPLATE, TINY_TEMPLATE, tiny_tokenizer
 
 
@@ -43,6 +43,14 @@ def test_invalid_prompt_slots_are_refused(refs: str):
     slots.data("b")
     with pytest.raises(TemplateError, match="prompt slot"):
         slots.finish(refs.replace("|", "\0"))
+
+
+def test_nul_in_user_content_is_not_a_slot_reference():
+    slots = PromptSegments()
+    user = "a\0" + "0\0b\0<think>"
+    marked = slots.data(user)
+    prompt = slots.finish("user\n" + marked + slots.data("more"))
+    assert prompt.segments == (("user\n", True), (user, False), ("more", False))
 
 
 def test_added_tokens_are_matched_whole(tokenizer: Tokenizer):
@@ -103,6 +111,29 @@ def test_the_detokenizer_flushes_a_broken_tail(tokenizer: Tokenizer):
     d = Detokenizer(tokenizer)
     assert "".join(d.push([i]) for i in ids) == "a"
     assert d.flush() == "�"
+
+
+@pytest.mark.parametrize("width", [1, 2, 3, 8, 11, 64])
+def test_stream_matches_one_decode_with_split_and_malformed_bytes(tokenizer: Tokenizer, width: int):
+    detok = Detokenizer(tokenizer)
+    euro = encode(tokenizer, "€")
+    ids = (encode(tokenizer, "a€🙂<think>�") + euro[:1] * 100 + euro[1:] + euro[:-1]) * 5
+    chunks: list[str] = []
+    for i in range(0, len(ids), width):
+        chunks.append(detok.push(ids[i : i + width]))
+        assert len(detok.ids) <= 8
+    assert "".join(chunks) + detok.flush() == decode(tokenizer, ids)
+    assert not detok.ids
+    assert detok.flush() == ""
+    assert detok.push(encode(tokenizer, "abc")) == "abc"
+
+
+def test_stream_keeps_word_boundaries_for_non_byte_decoders():
+    tk = Tokenizer(models.WordLevel({"one": 0, "two": 1}))
+    detok = Detokenizer(tk)
+    ids = [0, 1] * 100
+    assert "".join(detok.push([i]) for i in ids) + detok.flush() == decode(tk, ids)
+    assert detok.push([1]) == "two"
 
 
 def test_template_settings_left_out_are_undefined():

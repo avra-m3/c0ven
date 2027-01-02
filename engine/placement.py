@@ -203,6 +203,7 @@ def overlap(
         - plan.kv_reserved_bytes
         + plan.checkpoint_bytes
         - plan.checkpoint_reserved_bytes
+        + plan.checkpoint_staging_bytes
         + plan.kv_staging_bytes
         + plan.prompt_host_ring_bytes
     )
@@ -386,6 +387,7 @@ class Controller:
                         {
                             "current": self.current(scheduler.facts),
                             "experts_cached": scheduler.facts.experts_cached,
+                            "experts_planned": plan.experts_per_layer,
                             "pages": scheduler.facts.pages,
                             "drain_ms": 0.0,
                         },
@@ -425,6 +427,7 @@ class Controller:
                 {
                     "current": self.current(facts),
                     "experts_cached": facts.experts_cached,
+                    "experts_planned": plan.experts_per_layer,
                     "pages": facts.pages,
                     "arena_bytes": facts.host_pinned,
                     "arena_huge_bytes": facts.arena_huge_bytes,

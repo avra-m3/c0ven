@@ -114,18 +114,24 @@ def _area(rgb: np.ndarray, h: int, w: int) -> np.ndarray:
     """Average pixel coverage before rounding to the wire's byte precision."""
 
     def axis(src: np.ndarray, size: int) -> np.ndarray:
-        old, width, channels = src.shape
+        old, width, channels = map(int, src.shape)
         if old == size:
             return src
+        # A dense projection would need old * size weights, even for a one-pixel panorama.
+        # Each output covers only a short run. Batch those runs without copying the whole image.
+        taps = min(old, -(-old // size) + int(old % size != 0))
+        batch = max(1, (4 << 20) // (taps * (width * channels * src.itemsize + 32)))
         dst = np.empty((size, width, channels), dtype=np.float32)
-        for i in range(size):
-            # Edges in units of 1/size source pixels, so the entire interval has length old.
-            a, b = i * old, (i + 1) * old
-            lo, hi = a // size, (b + size - 1) // size
-            weights = np.full(hi - lo, size, dtype=np.float32)
-            weights[0] -= a - lo * size
-            weights[-1] -= hi * size - b
-            dst[i] = np.einsum("i,ijk->jk", weights / old, src[lo:hi])
+        offsets = np.arange(taps, dtype=np.int64)
+        for start in range(0, size, batch):
+            stop = min(size, start + batch)
+            # Edges in units of 1/size source pixels. Each output interval has length old.
+            left = np.arange(start, stop, dtype=np.int64)[:, None] * old
+            indices = left // size + offsets
+            overlap = np.minimum(left + old, (indices + 1) * size) - np.maximum(left, indices * size)
+            weights = np.maximum(overlap, 0).astype(np.float32) / old
+            np.minimum(indices, old - 1, out=indices)  # zero-weight padding at the far edge
+            np.einsum("ij,ijwc->iwc", weights, src[indices], out=dst[start:stop])
         return dst
 
     # Shrink the longer side first to bound the intermediate even for narrow panoramas.

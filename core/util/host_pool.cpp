@@ -66,7 +66,8 @@ HostPool::~HostPool() {
 
 size_t HostPool::round_up_page(size_t n) const {
   if (n == 0) return 0;
-  return (n + huge_page_size_ - 1) / huge_page_size_ * huge_page_size_;
+  if (n > SIZE_MAX - (huge_page_size_ - 1)) throw std::overflow_error("host slab size overflow");
+  return ((n - 1) / huge_page_size_ + 1) * huge_page_size_;
 }
 
 void *HostPool::do_map(void *addr, size_t len, int prot, int flags) {
@@ -91,6 +92,8 @@ void HostPool::remove_tag_mappings(HostPoolTag tag) {
 }
 
 std::function<void()> HostPool::borrow_piece(HostPool &from, uint8_t *base) {
+  if (&from == this) throw std::logic_error("cannot borrow from the same pool");
+  std::scoped_lock lock(mappings_mu_, from.mappings_mu_);
   auto lookup = [base](HostPool &pool) {
     return std::find_if(pool.mappings_.begin(), pool.mappings_.end(),
                         [base](const auto &m) { return m.tag == HostPoolTag::arena && m.base == base; });
@@ -98,19 +101,21 @@ std::function<void()> HostPool::borrow_piece(HostPool &from, uint8_t *base) {
   const auto it = lookup(from);
   if (it == from.mappings_.end() || !it->owned || lookup(*this) != mappings_.end())
     throw std::logic_error("invalid borrowed arena mapping");
-  auto &m = mappings_.emplace_back(*it);
-  m.owned = false;
-  return [this, &from, lookup] {
+  std::function<void()> commit = [this, &from, lookup] {
+    std::scoped_lock both(mappings_mu_, from.mappings_mu_);
     lookup(from)->owned = false;
     lookup(*this)->owned = true;
   };
+  mappings_.emplace_back(*it).owned = false;
+  return commit;
 }
 
 void *HostPool::alloc_arena_piece(size_t bytes, size_t piece_index) {
   if (bytes == 0) return nullptr;
+  std::lock_guard lock(mappings_mu_);
+  if (mappings_.size() == mappings_.capacity()) mappings_.reserve(2 * mappings_.size() + 1);
   void *m = do_map(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB);
   if (m != MAP_FAILED) {
-    std::lock_guard lock(mappings_mu_);
     mappings_.push_back({static_cast<uint8_t *>(m), bytes, bytes, HostPoolTag::arena, true});
     return m;
   }
@@ -127,6 +132,7 @@ void *HostPool::alloc_arena_piece(size_t bytes, size_t piece_index) {
 
 uint8_t *HostPool::map_ngram_ram(size_t ram_bytes, size_t huge_bytes, size_t *out_ordinary_bytes) {
   if (out_ordinary_bytes) *out_ordinary_bytes = 0;
+  std::lock_guard lock(mappings_mu_);
   const int anon = MAP_PRIVATE | MAP_ANONYMOUS;
   if (huge_bytes == 0) {
     mappings_.reserve(mappings_.size() + 1);
@@ -139,6 +145,7 @@ uint8_t *HostPool::map_ngram_ram(size_t ram_bytes, size_t huge_bytes, size_t *ou
   }
   // A range aligned to 1 GiB, the largest huge page, then the two parts mapped over it.
   constexpr size_t kAlignHuge = 1ull << 30;
+  if (std::max(huge_bytes, ram_bytes) > SIZE_MAX - kAlignHuge) throw std::overflow_error("n-gram span overflow");
   const size_t huge = huge_bytes, rest = huge >= ram_bytes ? 0 : ram_bytes - huge, span = huge + rest;
   mappings_.reserve(mappings_.size() + (rest ? 2 : 1));
   void *r = do_map(nullptr, span + kAlignHuge, PROT_NONE, anon | MAP_NORESERVE);
@@ -173,6 +180,7 @@ uint8_t *HostPool::map_ngram_ram(size_t ram_bytes, size_t huge_bytes, size_t *ou
 
 uint8_t *HostPool::map_ngram_cache(size_t huge_bytes) {
   if (huge_bytes == 0) return nullptr;
+  std::lock_guard lock(mappings_mu_);
   mappings_.reserve(mappings_.size() + 1);
   void *m = do_map(nullptr, huge_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_POPULATE);
   if (m == MAP_FAILED) {
@@ -201,12 +209,16 @@ uint8_t *HostPool::claim_padding(HostPoolTag tag, size_t bytes) {
   return nullptr;
 }
 
-void HostPool::release_ngram() { remove_tag_mappings(HostPoolTag::ngram); }
+void HostPool::release_ngram() {
+  std::lock_guard lock(mappings_mu_);
+  remove_tag_mappings(HostPoolTag::ngram);
+}
 
 HostSlab *HostPool::alloc_slab(HostPoolTag tag, size_t payload_bytes, size_t budget_bytes) {
   if (tag == HostPoolTag::arena || tag == HostPoolTag::ngram)
     throw std::logic_error("alloc_slab serves KV, checkpoint and vision slabs");
   const size_t idx = tag_index(tag);
+  std::lock_guard lock(mappings_mu_);
   if (slabs_[idx]) throw std::logic_error(std::string("duplicate HostPool slab for ") + host_pool_tag_name(tag));
   if (payload_bytes == 0 || budget_bytes == 0) return nullptr;
   const size_t need = round_up_page(payload_bytes);
@@ -216,6 +228,7 @@ HostSlab *HostPool::alloc_slab(HostPoolTag tag, size_t payload_bytes, size_t bud
                  host_pool_tag_name(tag), need / double(1ull << 30), budget_bytes / double(1ull << 30));
     return nullptr;
   }
+  mappings_.reserve(mappings_.size() + 1);
   void *m = do_map(nullptr, need, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_POPULATE);
   if (m == MAP_FAILED) {
     const int e = errno;
@@ -224,8 +237,13 @@ HostSlab *HostPool::alloc_slab(HostPoolTag tag, size_t payload_bytes, size_t bud
                  host_pool_tag_name(tag), need / double(1ull << 30), std::strerror(e));
     return nullptr;
   }
+  try {
+    slabs_[idx] = std::make_unique<HostSlab>(static_cast<uint8_t *>(m), need, payload_bytes, tag);
+  } catch (...) {
+    do_unmap(m, need);
+    throw;
+  }
   mappings_.push_back({static_cast<uint8_t *>(m), need, payload_bytes, tag, true});
-  slabs_[idx] = std::make_unique<HostSlab>(static_cast<uint8_t *>(m), need, payload_bytes, tag);
   return slabs_[idx].get();
 }
 
@@ -243,6 +261,7 @@ const HostSlab *HostPool::slab(HostPoolTag tag) const { return slabs_[tag_index(
 
 void HostPool::release_slab(HostPoolTag tag) {
   const size_t idx = tag_index(tag);
+  std::lock_guard lock(mappings_mu_);
   slabs_[idx].reset();
   remove_tag_mappings(tag);
 }

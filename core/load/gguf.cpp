@@ -67,6 +67,7 @@ struct Cursor {
     if (t != T_ARRAY) return integer(t);
     uint32_t et = get<uint32_t>();
     uint64_t n = get<uint64_t>();
+    need(n);  // Even the shortest element takes a byte.
     if (et == T_STRING) {
       std::vector<std::string> v;
       v.reserve(n);
@@ -112,14 +113,18 @@ Cursor read_header(const std::string &path, const void *map, uint64_t size, uint
 
 uint64_t GgufTensor::elements() const {
   uint64_t n = 1;
-  for (auto d : shape) n *= d;
+  for (auto d : shape) {
+    if (d && n > UINT64_MAX / d) throw std::runtime_error("GGUF tensor element count overflow");
+    n *= d;
+  }
   return n;
 }
 
 void unpack_gguf_mxfp4(std::span<uint8_t> matrix) {
   if (matrix.empty()) return;
   if (matrix.size() % 17) throw std::invalid_argument("incomplete ggml MXFP4 block");
-  std::vector<uint8_t> scales(matrix.size() / 17);
+  thread_local std::vector<uint8_t> scales;
+  scales.resize(matrix.size() / 17);
   // Each 16-bit lane holds two bytes. Join their low nibbles; shifting first gives the high pair.
   auto pairs = [](__m128i v) {
     return _mm_or_si128(_mm_and_si128(v, _mm_set1_epi16(15)),
@@ -141,6 +146,7 @@ uint64_t ggml_type_bytes(uint32_t type, uint64_t elements) {
   if (bb == 0 || type == QT_MXFP4)
     throw std::runtime_error("ggml type " + std::to_string(type) + " is not read by the engine");
   if (elements % bv) throw std::runtime_error("element count is not a whole number of blocks");
+  if (elements / bv > UINT64_MAX / bb) throw std::runtime_error("GGUF tensor byte count overflow");
   return elements / bv * bb;
 }
 
@@ -245,10 +251,13 @@ void GgufModel::open_shard(const std::string &path, uint32_t shard, Mxfp4 mxfp4)
     GgufValue v = c.value(t);
     if (shard == 0 || key.rfind("split.", 0) != 0) meta_.emplace(key, std::move(v));
   }
+  // A tensor record needs at least a string length, dimension count, type and offset.
+  if (n_tensors > uint64_t(c.end - c.p) / 24) throw std::runtime_error(path + ": incomplete tensor table");
   std::vector<GgufTensor> infos(n_tensors);
   for (auto &ti : infos) {
     ti.name = c.str();
     uint32_t nd = c.get<uint32_t>();
+    c.need(uint64_t(nd) * sizeof(uint64_t));
     ti.shape.resize(nd);
     for (auto &d : ti.shape) d = c.get<uint64_t>();
     ti.type = c.get<uint32_t>();
@@ -258,12 +267,17 @@ void GgufModel::open_shard(const std::string &path, uint32_t shard, Mxfp4 mxfp4)
     ti.shard = shard;
   }
   uint64_t align = 32;
-  if (auto it = meta_.find("general.alignment"); it != meta_.end()) align = std::get<int64_t>(it->second);
-  uint64_t data_start = ((uint64_t)(c.p - base) + align - 1) / align * align;
+  if (auto it = meta_.find("general.alignment"); it != meta_.end()) {
+    const auto *a = std::get_if<int64_t>(&it->second);
+    if (!a || *a <= 0 || *a > UINT32_MAX) throw std::runtime_error(path + ": invalid general.alignment");
+    align = *a;
+  }
+  const uint64_t data_start = (uint64_t(c.p - base) + align - 1) / align * align;
   for (auto &ti : infos) {
-    ti.offset += data_start;
     ti.bytes = ggml_type_bytes(ti.type, ti.elements());
-    if (ti.offset + ti.bytes > map.size) throw std::runtime_error(path + ": tensor " + ti.name + " runs past the end");
+    if (data_start > map.size || ti.offset > map.size - data_start || ti.bytes > map.size - data_start - ti.offset)
+      throw std::runtime_error(path + ": tensor " + ti.name + " runs past the end");
+    ti.offset += data_start;
     ti.data = base + ti.offset;
     std::string name = ti.name;
     if (!tensors_.emplace(name, std::move(ti)).second) throw std::runtime_error("tensor " + name + " appears twice");

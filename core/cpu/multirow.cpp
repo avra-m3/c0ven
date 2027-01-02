@@ -32,9 +32,12 @@ struct EvenSigns {
 };
 constexpr EvenSigns kEvenSigns;
 
-inline float fp16_to_fp32(ggml_half h) { return _cvtsh_ss(h); }
+// The dispatchers below also run on baseline x86-64.
+#define PACKED [[gnu::target("avx2,fma,f16c")]]
 
-inline float hsum_float_8(const __m256 x) {
+PACKED inline float fp16_to_fp32(ggml_half h) { return _cvtsh_ss(h); }
+
+PACKED inline float hsum_float_8(const __m256 x) {
   __m128 res = _mm256_extractf128_ps(x, 1);
   res = _mm_add_ps(res, _mm256_castps256_ps128(x));
   res = _mm_add_ps(res, _mm_movehl_ps(res, res));
@@ -49,7 +52,7 @@ struct Iq32 {
   __m256i scale;
 };
 
-inline __m256i signs32(const uint8_t *p) {
+PACKED inline __m256i signs32(const uint8_t *p) {
   uint32_t word;
   std::memcpy(&word, p, sizeof(word));
   const auto lanes = _mm256_set_epi64x(0x0303030303030303, 0x0202020202020202, 0x0101010101010101, 0);
@@ -59,7 +62,7 @@ inline __m256i signs32(const uint8_t *p) {
   return _mm256_avg_epu8(_mm256_and_si256(bytes, mask), _mm256_xor_si256(mask, _mm256_set1_epi8(-1)));
 }
 
-inline Iq32 decode32(const block_iq2_s &x, int j) {
+PACKED inline Iq32 decode32(const block_iq2_s &x, int j) {
   const uint8_t *q = x.qs + 4 * j;
   const uint32_t h = x.qh[j];
   auto at = [&](int k) { return iq2s_grid[q[k] | ((h << (8 - 2 * k)) & 0x300)]; };
@@ -72,7 +75,7 @@ inline Iq32 decode32(const block_iq2_s &x, int j) {
   return {v, signs32(x.qs + QK_K / 8 + 4 * j), _mm256_shuffle_epi8(scales, _mm256_set1_epi16(0x0100 + 0x0202 * j))};
 }
 
-inline Iq32 decode32(const block_iq3_xxs &x, int j) {
+PACKED inline Iq32 decode32(const block_iq3_xxs &x, int j) {
   const uint8_t *q = x.qs + 8 * j;
   const auto v = _mm256_set_epi32(iq3xxs_grid[q[7]], iq3xxs_grid[q[6]], iq3xxs_grid[q[5]], iq3xxs_grid[q[4]],
                                   iq3xxs_grid[q[3]], iq3xxs_grid[q[2]], iq3xxs_grid[q[1]], iq3xxs_grid[q[0]]);
@@ -82,7 +85,7 @@ inline Iq32 decode32(const block_iq3_xxs &x, int j) {
   return {v, _mm256_set_epi64x(signs(3), signs(2), signs(1), signs(0)), _mm256_set1_epi16(2 * (bits >> 28) + 1)};
 }
 
-inline Iq32 decode32(const block_iq3_s &x, int j) {
+PACKED inline Iq32 decode32(const block_iq3_s &x, int j) {
   const uint8_t *q = x.qs + 8 * j;
   const uint32_t h = x.qh[j];
   auto at = [&](int k) { return iq3s_grid[q[k] | ((h << (8 - k)) & 0x100)]; };
@@ -91,7 +94,7 @@ inline Iq32 decode32(const block_iq3_s &x, int j) {
   return {v, signs32(x.signs + 4 * j), _mm256_set1_epi16(2 * (scale & 15) + 1)};
 }
 
-inline __m256i iq4_values(const uint8_t *p) {
+PACKED inline __m256i iq4_values(const uint8_t *p) {
   // The two lanes of the shuffle take the low and high nibbles of the same 16 bytes.
   const auto grid = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)kvalues_iq4nl));
   const auto bytes = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)p));
@@ -105,12 +108,12 @@ inline int iq4_scale(const block_iq4_xs &x, int j) {
   return lo + 16 * hi - 32;
 }
 
-inline Iq32 decode32(const block_iq4_xs &x, int j) {
+PACKED inline Iq32 decode32(const block_iq4_xs &x, int j) {
   const auto v = iq4_values(x.qs + 16 * j);
   return {_mm256_abs_epi8(v), v, _mm256_set1_epi16(iq4_scale(x, j))};
 }
 
-inline void expand16(__m128i codes, __m256 scale, float *out) {
+PACKED inline void expand16(__m128i codes, __m256 scale, float *out) {
   const auto lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(codes));
   const auto hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(codes, 8)));
   _mm256_storeu_ps(out, _mm256_mul_ps(scale, lo));
@@ -118,7 +121,7 @@ inline void expand16(__m128i codes, __m256 scale, float *out) {
 }
 
 template <class Block>
-void expand_row(const void *src, float *out, int64_t n) {
+PACKED void expand_row(const void *src, float *out, int64_t n) {
   constexpr int groups = std::is_same_v<Block, block_iq4_xs> ? QK_K / 32 : 1;
   const auto *x = static_cast<const Block *>(src);
   for (int64_t i = 0; i < n; i += 32 * groups, ++x) {
@@ -139,7 +142,7 @@ void expand_row(const void *src, float *out, int64_t n) {
 }
 
 template <class Block, int R, int Divisor>
-void iq_dot(int n, const void *vx, const void *const *vy, float *s) {
+PACKED void iq_dot(int n, const void *vx, const void *const *vy, float *s) {
   const auto *x = static_cast<const Block *>(vx);
   const block_q8_K *y[R];
   for (int r = 0; r < R; ++r) y[r] = static_cast<const block_q8_K *>(vy[r]);
@@ -165,7 +168,7 @@ void iq_dot(int n, const void *vx, const void *const *vy, float *s) {
   for (int r = 0; r < R; ++r) s[r] = hsum_float_8(acc[r]) / Divisor;
 }
 
-inline __m256 add_iq4(__m256 sum, __m256i w, float d, const block_q8_0 &x) {
+PACKED inline __m256 add_iq4(__m256 sum, __m256i w, float d, const block_q8_0 &x) {
   const auto a = _mm256_loadu_si256((const __m256i *)x.qs);
   const auto pairs = _mm256_maddubs_epi16(_mm256_abs_epi8(w), _mm256_sign_epi8(a, w));
   const auto dot = _mm256_madd_epi16(pairs, _mm256_set1_epi16(1));
@@ -174,10 +177,16 @@ inline __m256 add_iq4(__m256 sum, __m256i w, float d, const block_q8_0 &x) {
 }
 
 template <int R>
-void iq4_nl(int n, const void *vx, const void *const *vy, float *s) {
+PACKED void iq4_nl(int n, const void *vx, const void *const *vy, float *s) {
   const auto *x = static_cast<const block_iq4_nl *>(vx);
   const block_q8_0 *y[R];
   for (int r = 0; r < R; ++r) y[r] = static_cast<const block_q8_0 *>(vy[r]);
+  // ggml adds a final unpaired block after reducing both vectors, with scalar rounding.
+  if ((n / QK4_NL) % 2) {
+    const auto dot = ggml_get_type_traits_cpu(GGML_TYPE_IQ4_NL)->vec_dot;
+    for (int r = 0; r < R; ++r) dot(n, s + r, 0, vx, 0, vy[r], 0, 1);
+    return;
+  }
   // The reference keeps even and odd blocks in separate sums until the end.
   __m256 even[R] = {}, odd[R] = {};
   for (int i = 0; i + 1 < n / QK4_NL; i += 2) {
@@ -193,7 +202,7 @@ void iq4_nl(int n, const void *vx, const void *const *vy, float *s) {
 
 // Two Q8_0 scales per Q2_0 block. Keep the two integer dots in alternate dwords until both are complete.
 template <int R>
-void q2_0(int n, const void *vx, const void *const *vy, float *s) {
+PACKED void q2_0(int n, const void *vx, const void *const *vy, float *s) {
   const auto *x = static_cast<const block_q2_0 *>(vx);
   const block_q8_0 *y[R];
   for (int r = 0; r < R; ++r) y[r] = static_cast<const block_q8_0 *>(vy[r]);
@@ -230,6 +239,8 @@ void q2_0(int n, const void *vx, const void *const *vy, float *s) {
   }
   for (int r = 0; r < R; ++r) s[r] = sum[r];
 }
+
+#undef PACKED
 
 // Rows in groups of up to 4: past 4 the accumulators no longer fit the registers.
 template <void (*F1)(int, const void *, const void *const *, float *), void (*F2)(int, const void *, const void *const *, float *),

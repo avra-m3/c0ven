@@ -8,13 +8,14 @@ foreach(experts 512 256)
   else()
     set(suffix "_e${experts}")
   endif()
-  engine_add_kernel_module(qwen4exp${suffix} SOURCE kernels/models/qwen4exp/layer.cl
-                           OPTIONS -DRT_EXPERTS=${experts} -I${CMAKE_SOURCE_DIR}/core/models/qwen4exp)
+  set(router -DQ_IDX_PARTIAL=1 -DRT_EXPERTS=${experts} -I${CMAKE_SOURCE_DIR}/core/models/qwen4exp)
+  engine_add_kernel_module(qwen4exp${suffix} SOURCE kernels/shared/qwen-family/layer.cl
+                           OPTIONS ${router})
   # The same for the decode steps of up to 8 rows (STEP_NARROW_ROWS, shared/step.h).
-  engine_add_kernel_module(qwen4exp${suffix}_r8 SOURCE kernels/models/qwen4exp/layer.cl
-                           OPTIONS -DRT_EXPERTS=${experts} -DSTEP_ROWS=8 -I${CMAKE_SOURCE_DIR}/core/models/qwen4exp)
-  engine_add_kernel_module(qwen4exp_prompt${suffix} SOURCE kernels/models/qwen4exp/prompt.cl
-                           OPTIONS -DRT_EXPERTS=${experts} -I${CMAKE_SOURCE_DIR}/core/models/qwen4exp)
+  engine_add_kernel_module(qwen4exp${suffix}_r8 SOURCE kernels/shared/qwen-family/layer.cl
+                           OPTIONS ${router} -DSTEP_ROWS=8)
+  engine_add_kernel_module(qwen4exp_prompt${suffix} SOURCE kernels/shared/qwen-family/prompt.cl
+                           OPTIONS ${router})
 endforeach()
 engine_add_kernel_module(qwen4exp_attn SOURCE_XE2 kernels/shared/qwen-family/xe2/prompt_attn.cl
                          SOURCE_XE_HPG kernels/shared/qwen-family/xe_hpg/prompt_attn.cl

@@ -91,7 +91,7 @@ void Runtime::record_list(Card &card, const DecodeLayout &layout, uint32_t W, St
   const size_t stride = (size_t)STEP_MAX_ROWS * shape_.embd;
   float *remote = C > 1 && card.p2p && W > 1 ? group_card(card.g, 1 - c).xp : nullptr;
   auto product = [&](uint32_t l, uint32_t part) {
-    auto ready = (*events_)[ev(l, part * C + c)];
+    auto ready = C > 1 ? (*events_)[ev(l, part * C + c)] : nullptr;
     if (remote) return group.peer(card.xp, remote, part, stride, ready);
     return group.staged(card.yo, part ? ex2_ : ex1_, l * page_classes_ * stride, stride, ready, part == 0 && W > 1);
   };
@@ -203,22 +203,19 @@ void Runtime::record_list(Card &card, const DecodeLayout &layout, uint32_t W, St
                (nbl + 63) / 64, W, 1, 64);
       const size_t pitch = (size_t)STEP_MAX_ROWS * shape_.idx_cand();
       const auto cand = group.staged(card.icand, icand_, Ly.idx * page_classes_ * pitch, pitch,
-                                     (*events_)[idx_ev(Ly.idx, c)], true);
+                                     C > 1 ? (*events_)[idx_ev(Ly.idx, c)] : nullptr, true);
       L.launch(q4("idx_cand"), {card.scores, nbl, plan, card.blocks, card.bscores, cand.output, c, C}, W, 1, 1, 1024);
       cand.publish(L, (size_t)W * shape_.idx_cand());
       if (C > 1) L.wait({(*events_)[idx_ev(Ly.idx, 1 - c)]});
       const uint32_t rows_apart_c = STEP_MAX_ROWS;
-      if (layout.merge_scores)
-        L.launch(q4("idx_merge"), {cand.rows, C, rows_apart_c, plan, card.merged, card.blocks, card.bscores,
-                                   card.cells, card.ncells}, W, 1, 1, 1024);
-      else
-        L.launch(q4("idx_merge"), {cand.rows, C, rows_apart_c, plan, card.merged, card.blocks, card.cells,
-                                   card.ncells}, W, 1, 1, 1024);
+      L.launch(q4("idx_merge"), {cand.rows, C, rows_apart_c, plan, card.merged, card.blocks, card.bscores,
+                                 card.cells, card.ncells}, W, 1, 1, 1024);
       if (kv_res_ && kvs) {  // streamed: every page the rows read gets a resident copy before the attention reads it
         if (kv_staged_) {
           L.launch(q4("kvs_claim_staged"),
                    {card.ptab, npp_, kv_pages_, card.cells, card.ncells, plan, Ly.where, Ly.spage, Ly.ref, Ly.mark,
-                    Ly.kst, kKvsAhead, Ly.miss, kvs_max_miss(shape_), kvs_req_[card.dev] + (size_t)Ly.idx * kvs_req_stride_},
+                    Ly.kst, kKvsAhead, Ly.miss, kvs_max_miss(shape_), kvs_req_[card.dev] + (size_t)Ly.idx * kvs_req_stride_,
+                    stuck_ + 1 + dev},
                    1, 1, 1, 1024);
           if (host_poll_) {
             L.launch(q4("kvs_wait_staged"),
@@ -237,7 +234,7 @@ void Runtime::record_list(Card &card, const DecodeLayout &layout, uint32_t W, St
                    1024, 1, 1, 64);
         } else {
           L.launch(q4("kvs_claim"), {card.ptab, npp_, kv_pages_, card.cells, card.ncells, plan, Ly.where, Ly.spage,
-                                     Ly.ref, Ly.mark, Ly.kst, kKvsAhead, Ly.miss, kvs_max_miss(shape_)}, 1, 1, 1, 1024);
+                                     Ly.ref, Ly.mark, Ly.kst, kKvsAhead, Ly.miss, kvs_max_miss(shape_), stuck_ + 1 + dev}, 1, 1, 1, 1024);
           L.launch(q4("kvs_gather"), {Ly.khost, Ly.vhost, Ly.kc, Ly.vc, card.nkv, Ly.kst, Ly.miss, kvs_max_miss(shape_)},
                    1024, 1, 1, 64);
         }

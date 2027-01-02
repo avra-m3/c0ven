@@ -124,7 +124,7 @@ def open_config(slots: int = 2, context: int = 4096, pages: int | None = None, c
 
 
 def facts_of(config: OpenConfig) -> EngineFacts:
-    return EngineFacts(0, config.slots, config.max_context, config.pages, config.checkpoints, 0, (), (), 0, -1, "t")
+    return EngineFacts(0, config.slots, config.max_context, config.pages, config.checkpoints, 0, (), 0, "t")
 
 
 @dataclass

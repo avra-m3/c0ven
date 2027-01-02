@@ -1,4 +1,4 @@
-"""The two HTTP APIs, with a fake engine behind them."""
+"""The HTTP APIs, with a fake engine behind them."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ from frontend import app as app_module
 from frontend import generate as generate_module
 from frontend.app import KEEPALIVE, _kept_alive, create_app  # pyright: ignore[reportPrivateUsage]
 from frontend.model import Model
-from frontend.template import ChatTemplate, TextParts
+from frontend.template import ChatTemplate, Efforts, TextParts
 from frontend.tokenizer import encode
 from tests.helpers import BUDGET_TEMPLATE, LEVEL_TEMPLATE, TINY_TEMPLATE, FakeEngine, open_config
 
@@ -175,6 +175,29 @@ def test_api_keeps_text_parts_for_segment_encoding(model: Model, api: Any, body:
     assert isinstance(content, TextParts)
     assert content.parts == ("a", "b")
     assert content == "ab"
+
+
+@pytest.mark.parametrize("api", [openai_api, anthropic_api, responses_api])
+def test_template_options_and_model_efforts_are_shared(model: Model, api: Any):
+    efforts = Efforts(("low", "high", "max"), integers=True, openai_extra=("max",))
+    body: dict[str, Any] = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1, "reasoning_effort": "max"}
+    if api is responses_api:
+        body = {"input": "hi", "reasoning": {"effort": "max"}}
+    assert api.parse(body, model.defaults, efforts)[0].conversation.reasoning_effort == "max"
+    with pytest.raises(generate_module.BadRequest, match="effort"):
+        api.parse(body, model.defaults, Efforts(("low",), integers=False))
+    body["chat_template_kwargs"] = {"reasoning_effort": 31, "enable_thinking": True, "preserve_thinking": True}
+    conv = api.parse(body, model.defaults, efforts)[0].conversation
+    assert conv.reasoning_effort == 31
+    assert conv.enable_thinking is True
+    assert conv.preserve_thinking is True
+    body["chat_template_kwargs"] = {"reasoning_effort": "off"}
+    conv = api.parse(body, model.defaults, efforts)[0].conversation
+    assert conv.reasoning_effort is None
+    assert conv.enable_thinking is False
+    for key, value in (("chat_template_kwargs", False), ("stream", "false")):
+        with pytest.raises(generate_module.BadRequest, match=key):
+            api.parse({**body, key: value}, model.defaults, efforts)
 
 
 def test_openai_reasoning_and_content(client: TestClient, engine: FakeEngine):
@@ -635,6 +658,60 @@ def test_a_client_gone_stops_its_request(model: Model, engine: FakeEngine, path:
     assert statuses == [200 if body.get("stream") else 499]
 
 
+def test_final_snapshot_failure_still_closes_engine(model: Model, engine: FakeEngine, monkeypatch: pytest.MonkeyPatch):
+    closed = False
+
+    async def fail() -> dict[str, str]:
+        raise RuntimeError("snapshot failed")
+
+    async def close() -> None:
+        nonlocal closed
+        closed = True
+
+    monkeypatch.setattr(engine, "stats", fail)
+    monkeypatch.setattr(engine, "close", close)
+    with pytest.raises(RuntimeError, match="snapshot failed"), TestClient(create_app(model, engine, metrics_log_s=60)):
+        pass
+    assert closed
+
+
+def test_text_render_runs_off_the_loop(model: Model, engine: FakeEngine, monkeypatch: pytest.MonkeyPatch):
+    render = generate_module.render
+
+    def checked(*args: Any, **kwargs: Any) -> generate_module.Prompt:
+        with pytest.raises(RuntimeError, match="no running event loop"):
+            asyncio.get_running_loop()
+        return render(*args, **kwargs)
+
+    monkeypatch.setattr(generate_module, "render", checked)
+    with TestClient(create_app(model, engine)) as client:
+        assert client.post("/v1/completions", json={"prompt": "go"}).status_code == 200
+
+
+def test_stream_has_one_reader_with_backpressure_and_propagates_errors():
+    readers: set[asyncio.Task[Any] | None] = set()
+    seen: list[int] = []
+
+    async def source() -> AsyncGenerator[bytes]:
+        for i in range(64):
+            readers.add(asyncio.current_task())
+            seen.append(i)
+            yield bytes([i])
+        raise RuntimeError("stream failed")
+
+    async def main() -> None:
+        stream = _kept_alive(source())
+        for i in range(64):
+            assert await anext(stream) == bytes([i])
+            await asyncio.sleep(0)
+            assert len(seen) == i + 1
+        with pytest.raises(RuntimeError, match="stream failed"):
+            await anext(stream)
+
+    asyncio.run(main())
+    assert len(readers) == 1
+
+
 def test_a_quiet_stream_is_kept_alive():
     async def slow() -> AsyncGenerator[bytes]:
         yield b"a"
@@ -671,6 +748,22 @@ def test_closing_a_kept_alive_stream_closes_its_source(waiting: bool):
 
     asyncio.run(main())
     assert closed == [True]
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"max_completion_tokens": 0, "max_tokens": 5},
+        {"max_completion_tokens": 0},
+        {"max_tokens": 10.9},
+        {"seed": 1.1},
+        {"top_k": 2.5},
+    ],
+)
+def test_chat_rejects_invalid_integer_limits(client: TestClient, engine: FakeEngine, fields: dict[str, Any]):
+    body = {"messages": [{"role": "user", "content": "hi"}], **fields}
+    assert client.post("/v1/chat/completions", json=body).status_code == 400
+    assert not engine.prompts
 
 
 def test_openai_cuts_max_tokens_to_the_context(client: TestClient, engine: FakeEngine):

@@ -68,6 +68,8 @@ def sample(total: int, fps: float) -> list[int]:
 def smart_resize(frames: int, height: int, width: int, max_tokens: int, factor: int = FACTOR) -> tuple[int, int]:
     """The size every frame takes: the video processor's rule with its per-frame cap, `factor` pixels per merged side
     (spec/MODEL_VISION.md, section 6), then shrunk until a pair has at most `max_tokens` tokens."""
+    if max_tokens < 1:
+        raise ImageError("a video needs a positive token limit")
     if frames < 2:
         raise ImageError("a video needs at least 2 frames")
     per_frame = max(min(FRAME_TOKENS * factor * factor, MAX_PIXELS // frames), int(MIN_PIXELS * 1.05))

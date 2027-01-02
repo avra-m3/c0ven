@@ -43,9 +43,9 @@ The tests that exist ([DEVELOPING.md](DEVELOPING.md#tests) describes each):
 
 | Level | Tests | Missing |
 | --- | --- | --- |
-| 1 | `tests/host/`, `gguf_test`, `direct_test`, `mrope_test`, `yarn_test`, `experts_test`, `quant_test`, `cpu_experts_test`, `row_cache_test`, `step_fits_test`, `nemochonk_test`, `nemochonk_head_test`, `engine_thread_test`, `reshard_test`, `drain_test` | ring buffers, the free list |
+| 1 | `tests/host/`, `gguf_test`, `open_model_test`, `direct_test`, `mrope_test`, `yarn_test`, `experts_test`, `quant_test`, `parallel_test`, `multirow_test`, `cpu_experts_test`, `kv_share_vm_test`, `ngram_test`, `row_cache_test`, `step_fits_test`, `nemochonk_test`, `nemochonk_head_test`, `engine_thread_test`, `reshard_test`, `drain_test` | ring buffers, the free list |
 | 2 | `ze_smoke_test`, `topk_test`, `gemm_test`'s DPAS layout check | some builtins |
-| 3 | `matvec_test`, `moe_test`, `step_rows_test`, `qwen_router_test`, `mxfp4_test`, `gemm_test`, `qgemm_test`, `swiglu_limit_test`, `attn_test`, `kv16_test`, `vision_test`, `pixtral_gpu_test`, `nemochonk_kernels_test` | |
+| 3 | `matvec_test`, `moe_test`, `step_rows_test`, `qwen4_hc_test`, `gdn_chunk_test`, `qwen4_gdn_chunk_test`, `qwen4_qsa_selection_test`, `qwen_router_test`, `mxfp4_test`, `gemm_test`, `qgemm_test`, `swiglu_limit_test`, `attn_test`, `kv16_test`, `vision_test`, `pixtral_gpu_test`, `nemochonk_kernels_test` | |
 | 4 | `encoder_test` | a text layer |
 | 5 | `kl_test`, `api_test`, the tokenizer check in `tests/end_to_end/`, [Nano checks](#nano-checks) | free-running |
 | 6 | `batch_test`, `pack_test`, `hugetlb_kv_ckpt_test`, `qwen4exp_hugetlb_kv_ckpt_test`, `api_test`'s drafting and swap cases | two runs, worker counts |
@@ -87,8 +87,14 @@ the agent segment. `--prefix N` consumes the first N tokens through the prompt p
 Use the same prefix and placement on both runs.
 
 For indexed checkpoints, `--case slots` checks replay, checkpoints and page reuse. `--case mtp` exercises
-the embedded NextN head. `--case share` fills the KV pool, lends the released blocks to experts and
-checks the cache after sleep and wake. It needs a whole KV pool and enough host experts to lend blocks.
+the embedded NextN head. It checks that an untraced model refuses replay without changing any cells.
+`--case history` uses the first 2,056 tokens from the pinned set to cross the sparse attention boundary.
+It compares committed NextN K/V, index keys and full logits with independent replay from the target's
+final residuals. With a reserved arena, the native checks keep every arena piece in huge pages and
+place excess experts on disk.
+
+`--case share` fills the KV pool, lends the released blocks to experts and checks the cache after
+sleep and wake. It needs a whole KV pool and enough host experts to lend blocks.
 `--case dflash --dflash DIR` accepts zero or three of seven proposals and checks
 the committed recurrent state and KV against serial replay, including after sleep and wake. With a
 [vocabulary map](MODEL_FILES.md#a-smaller-dflash-output-vocabulary) it also checks the draft IDs.
@@ -372,6 +378,11 @@ script. Before importing local packages, the standalone script checks that its s
 initializers, and its reference inputs are regular tracked files in the clean runner checkout. The runner supplies
 the prompts, request definitions, long inputs and dependency lock. All three checkouts must be clean. `--b`
 overrides the current directory.
+
+[`tools/verify_inputs.json`](../tools/verify_inputs.json) lists the comparison tools by module name.
+The runner checks `import` and `shared` modules before importing them and tracks the separate `worker`
+script. The serving comparison ignores `import`, `worker` and other `offline` tools. It counts changes
+to `shared` modules and unlisted tools.
 
 Use the package form only in an already trusted checkout. Python runs `tools/__init__.py` before `-m tools.verify`
 or `import tools.verify` can check it. Creating and loading a plan both reject linked sources, but those checks

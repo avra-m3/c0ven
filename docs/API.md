@@ -176,11 +176,16 @@ To disable thinking, send `reasoning_effort: "off"` or `"none"` in Chat Completi
 Responses uses `reasoning.effort`. Messages also accepts `thinking: {"type": "disabled"}`.
 See [how Nano disables thinking](MODEL_FILES.md#nemochonk-nano).
 
-On both Messages endpoints, `output_config.effort` accepts `low`, `medium`, `high`, `xhigh` and `max`. The
-server uses the nearest level the loaded model's chat template accepts. It picks the higher level on a tie.
-If no effort is set, the template keeps its default. When more than one field sets the effort,
-`chat_template_kwargs.reasoning_effort` takes precedence over `output_config.effort`, which takes precedence over
-the top-level `reasoning_effort` extension.
+Chat Completions, Messages and Responses accept `minimal`, `low`, `medium`, `high` and `xhigh`. Nano also
+accepts `max`. The server picks the nearest level the template accepts, the higher level on a tie.
+Without an effort, the template keeps its default.
+
+On both Messages endpoints, `output_config.effort` accepts `low`, `medium`, `high`, `xhigh` and `max` and
+overrides the top-level `reasoning_effort` extension.
+
+All three APIs also accept `chat_template_kwargs`: `enable_thinking`, `preserve_thinking` and
+`reasoning_effort`. These override the API fields. The effort goes straight to the template, including
+an integer if the template accepts one. The values `off` and `none` switch thinking off.
 
 ## Images and video
 

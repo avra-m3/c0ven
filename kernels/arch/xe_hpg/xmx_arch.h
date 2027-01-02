@@ -39,6 +39,14 @@ static inline float8 xmx_dpas_bf16(xmx_a_t a, int8 b, float8 c) {
 
 static inline float8 xmx_dpas_bf16_first(xmx_a_t a, int8 b, float8 c) { return c + xmx_dpas_bf16(a, b, (float8)0.0f); }
 
+static inline float4 xmx_dpas_bf16_4(int4 a, int8 b, float4 c) {
+  return intel_sub_group_bf16_bf16_matrix_mad_k16(a, b, c);
+}
+
+static inline float4 xmx_dpas_bf16_4_first(int4 a, int8 b, float4 c) {
+  return c + xmx_dpas_bf16_4(a, b, (float4)0.0f);
+}
+
 // Reads an 8-row by 16-column tile of 16-bit values from base[row0..row0+7][k0..k0+15] with 0 padding past height.
 static inline xmx_a_t xmx_load_a8(__global const ushort *base, uint K, uint height, uint k0, uint row0) {
   const uint lane = sg_lane();

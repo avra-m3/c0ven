@@ -6,16 +6,19 @@
 #include "step.h"
 #include "dflash_ops.h"
 
+static inline ushort residual_mean(__global const float *x) {
+  float v = x[0];
+  for (uint s = 1; s < Q_HC; s++) v += x[s * Q_EMBD];
+  return f32_to_bf16(v * Q_HC_MEAN);
+}
+
 // Row r's features from the residual's streams after one of the tapped layers (k): their mean, as bf16, into
 // out[r][k * Q_EMBD ..]. The decode step's rows. Groups (Q_EMBD / 64, width), 64.
 __kernel void df_feat(__global const float *R, uint k, __global const StepPlan *plan, __global ushort *out, uint stride) {
   uint i = get_global_id(0), r = get_group_id(1);
   if (r >= plan->nrows) return;
   __global const float *x = R + (ulong)r * Q_HC_DIM + i;
-  float m = x[0];
-  for (uint s = 1; s < Q_HC; s++) m += x[s * Q_EMBD];
-  m *= Q_HC_MEAN;
-  out[(ulong)r * stride + k * Q_EMBD + i] = f32_to_bf16(m);
+  out[(ulong)r * stride + k * Q_EMBD + i] = residual_mean(x);
 }
 
 // Pack each run's suffix. Split prompt runs mirror their taps on the other drafter rank.
@@ -26,10 +29,8 @@ __kernel void p_df_feat(__global const float *R, __global const PromptPlan *runs
   const uint t = runs[z].row0 + runs[z].n - packed[z].n + j;
   if (t < r0 || t >= r1) return;
   __global const float *x = R + (ulong)t * Q_HC_DIM + i;
-  float v = x[0];
-  for (uint s = 1; s < Q_HC; s++) v += x[s * Q_EMBD];
   const ulong at = ((ulong)packed[z].row0 + j) * stride + k * Q_EMBD + i;
-  const ushort value = f32_to_bf16(v * Q_HC_MEAN);
+  const ushort value = residual_mean(x);
   out[at] = value;
   if (peer) peer[at] = value;
 }

@@ -13,7 +13,13 @@ static inline void a8_store(float2 v, __global uchar *a, uint K, uint u) {
   const float amax = sub_group_reduce_max(fmax(fabs(v.x), fabs(v.y)));
   const float d = amax / 127.0f;
   const float id = d != 0.0f ? 1.0f / d : 0.0f;
+#ifdef A8_MAD_ENABLE
+  // Round the product to FP32 before round() adds its signed half-unit bias.
+  const float2 q = fma(v, (float2)id, (float2)0.f);
+  vstore2((char2)((char)round(q.x), (char)round(q.y)), lane, (__global char *)(a + 32 * u));
+#else
   vstore2((char2)((char)round(v.x * id), (char)round(v.y * id)), lane, (__global char *)(a + 32 * u));
+#endif
   if (lane == 0) ((__global float *)(a + K))[u] = d;
 }
 

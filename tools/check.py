@@ -39,7 +39,8 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools import check_cases, check_child, check_ctest, check_long, fixtures, verify_judge
-from tools.verify_files import draft_cache
+from tools.verify_files import draft_cache, git_output, meminfo, swap_pages
+from tools.verify_files import file_digest as sha256
 from tools.verify_files import files as _files
 from tools.verify_files import files_digest as _files_digest
 
@@ -810,10 +811,7 @@ def utc() -> str:
 
 
 def meminfo_gib(key: str = "MemAvailable") -> float:
-    for line in Path("/proc/meminfo").read_text().splitlines():
-        if line.startswith(key + ":"):
-            return int(line.split()[1]) / (1 << 20)
-    return 0.0
+    return meminfo().get(key, 0) / (1 << 20)
 
 
 def cpu_busy(seconds: float) -> float:
@@ -830,10 +828,7 @@ def cpu_busy(seconds: float) -> float:
 
 
 def swapped_out() -> int:
-    for line in Path("/proc/vmstat").read_text().splitlines():
-        if line.startswith("pswpout "):
-            return int(line.split()[1])
-    return 0
+    return swap_pages() or 0
 
 
 def descendants(pid: int) -> list[int]:
@@ -878,29 +873,12 @@ def stop_tree(proc: subprocess.Popen[bytes]) -> None:
         os.kill(p, signal.SIGKILL)
 
 
-def sha256(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        while block := f.read(1 << 20):
-            h.update(block)
-    return h.hexdigest()
-
-
 def git(checkout: Path, *args: str) -> str:
-    out = subprocess.run(
-        ["git", "-c", "safe.directory=*", "-C", str(checkout), *args], check=False, capture_output=True, text=True
-    )
-    return out.stdout.strip()
+    return git_output(checkout, *args, mounted=True).strip()
 
 
 def head(checkout: Path) -> str:
-    out = subprocess.run(
-        ["git", "-c", "safe.directory=*", "-C", str(checkout), "log", "--oneline", "-1"],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    return out.stdout.strip()
+    return git(checkout, "log", "--oneline", "-1")
 
 
 # The sequence.
@@ -1433,7 +1411,7 @@ class Check:
         self.test_env["ENGINE_ENCODER_REF_DIR"] = str(vision)
 
     def fingerprint(self) -> Rec:
-        info = {x.split(":")[0]: int(x.split()[1]) for x in Path("/proc/meminfo").read_text().splitlines()}
+        info = meminfo()
         gov = Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
         host: Rec = {
             "mem_avail_gib": round(info["MemAvailable"] / (1 << 20), 1),

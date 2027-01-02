@@ -592,6 +592,7 @@ def commit(tree: Path, name: str, content: str | None = None):
         "CMakeLists.txt",
         "tools/check_new.py",
         "tools/verify_new.py",
+        "tools/model_fetch.py",
         "tools/CMakeLists.txt",
         "docs/model/manifest.json",
         "unknown.xyz",
@@ -633,6 +634,9 @@ def test_serving_inputs(tmp_path: Path):
         ".github/workflows/ci.yml",
         "reference/messages.jsonl",
         "tools/check.py",
+        "tools/check_nano.py",
+        "tools/verify_worker.py",
+        "tools/verify_inputs.json",
         "tools/benchmark.py",
     ):
         commit(b, p)

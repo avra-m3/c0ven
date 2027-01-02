@@ -32,11 +32,8 @@ class Ngram {
   // there is none).
   std::array<uint64_t, kNgramHeads> rows(int32_t t, int32_t p1, int32_t p2) const;
 
-  // u: 16 rows of the table's width w, the file's embedding, row h at u[w h], dequantised from the file's type.
-  void gather(int32_t t, int32_t p1, int32_t p2, float *u);
-
-  // The same for n consecutive tokens (p1 and p2 precede tokens[0]): u[i * 16 w ...] for token i. Each distinct row
-  // is read once.
+  // n consecutive tokens (p1 and p2 precede tokens[0]). For row width w, embedding i starts at u[i * 16 w].
+  // Each distinct row is read from disk at most once per batch.
   void gather_many(const int32_t *tokens, uint32_t n, int32_t p1, int32_t p2, float *u);
 
   // The same for n tokens with their own predecessors, as a decode step's rows have: all their reads at once.

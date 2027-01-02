@@ -204,39 +204,44 @@ int main() {
       const bool expect_wide = (p.ip_version == make_ip(20, 1, 0));
       for (uint32_t rows : {320u, 640u}) {
         const auto gu = kl::select_qgemm_gate_up(p, QT_IQ2_S, rows, 2560, false, false, true);
-        EXPECT(gu.wide == expect_wide && gu.wg == (expect_wide ? 160u : 64u), "wide gate/up IP 0x%x", p.ip_version);
-        EXPECT(!expect_wide || gu.module == "qgemm_iq2_s_wide", "wide gate/up module");
+        EXPECT(gu.wg == (expect_wide ? 160u : 64u), "wide gate/up IP 0x%x", p.ip_version);
+        EXPECT(gu.module == (expect_wide ? "qgemm_iq2_s_wide" : "qgemm_iq2_s"), "wide gate/up module");
       }
       for (uint32_t rows : {128u, 256u, 384u, 512u}) {
         const auto part = kl::select_qgemm_gate_up(p, QT_IQ2_S, rows, 2560, true, false, true);
-        EXPECT(part.wide == expect_wide && part.wg == (expect_wide ? 128u : 64u), "split gate/up IP 0x%x", p.ip_version);
-        EXPECT(!expect_wide || part.module == "qgemm_iq2_s_file_wide128", "split gate/up module");
-        EXPECT(!kl::select_qgemm_gate_up(p, QT_IQ2_S, rows, 2560, false, true, true).wide, "split SPIR-V");
-        EXPECT(!kl::select_qgemm_gate_up(p, QT_IQ3_S, rows, 2560, false, false, false).wide, "split fallback");
+        EXPECT(part.wg == (expect_wide ? 128u : 64u), "split gate/up IP 0x%x", p.ip_version);
+        EXPECT(part.module == (expect_wide ? "qgemm_iq2_s_file_wide128" : "qgemm_iq2_s_file"), "split gate/up module");
+        EXPECT(kl::select_qgemm_gate_up(p, QT_IQ2_S, rows, 2560, false, true, true).wg == 64, "split SPIR-V");
+        EXPECT(kl::select_qgemm_gate_up(p, QT_IQ3_S, rows, 2560, false, false, false).wg == 64, "split fallback");
       }
       for (uint32_t rows : {192u, 448u}) {
         const auto narrow = kl::select_qgemm_gate_up(p, QT_IQ2_S, rows, 2560, false, false, true);
-        EXPECT(!narrow.wide && narrow.wg == 64u, "unaligned wide gate/up fallback");
+        EXPECT(narrow.wg == 64u, "unaligned wide gate/up fallback");
       }
       const auto gu_spv = kl::select_qgemm_gate_up(p, QT_IQ2_S, 320, 2560, false, true, true);
-      EXPECT(!gu_spv.wide && gu_spv.wg == 64, "no wide gate/up under SPIR-V");
+      EXPECT(gu_spv.wg == 64, "no wide gate/up under SPIR-V");
       const auto dn = kl::select_qgemm_down(p, QT_Q5_K, false, true, true);
       const bool expect_band = (p.device_id == 0xe211);
-      EXPECT(dn.banded == expect_band, "banded down device 0x%x", p.device_id);
+      EXPECT(dn.module == (expect_band ? "qgemm_q5_k_banded" : "qgemm_q5_k"), "banded down device 0x%x", p.device_id);
       const auto dn_file = kl::select_qgemm_down(p, QT_Q5_K, true, true, true);
-      EXPECT(!dn_file.banded, "no banded down for file layout");
+      EXPECT(dn_file.module == "qgemm_q5_k_file", "no banded down for file layout");
     }
-    EXPECT(!kl::select_qgemm_gate_up(b60, QT_IQ3_XXS, 320, 2560, true, false, true).wide,
+    EXPECT(kl::select_qgemm_gate_up(b60, QT_IQ3_XXS, 320, 2560, true, false, true).wg == 64,
            "file layout wide only for IQ2_S");
-    EXPECT(!kl::select_qgemm_gate_up(b60, QT_IQ2_S, 320, 2560, false, false, false).wide,
+    EXPECT(kl::select_qgemm_gate_up(b60, QT_IQ2_S, 320, 2560, false, false, false).wg == 64,
            "no wide gate/up when module absent");
-    EXPECT(!kl::select_qgemm_down(b60, QT_Q5_K, false, true, false).banded, "no banded down when module absent");
+    EXPECT(kl::select_qgemm_down(b60, QT_Q5_K, false, true, false).module == "qgemm_q5_k", "no banded down when module absent");
   }
 
   // Attention, GDN prompt mode, and HC combine mode.
   {
     const auto pa = kl::select_prompt_attn(b60, 16, 16, 16);
-    EXPECT(pa.sub_groups == 16 && pa.local_x == 256 && pa.rows_per_wg == 8, "prompt attention geometry");
+    EXPECT(pa.local_x == 256 && pa.rows_per_wg == 8, "prompt attention geometry");
+    const auto hp = kl::select_nano_prompt(acm_g12, 16, 9);
+    const auto xe = kl::select_nano_prompt(b60, 16, 9);
+    EXPECT(hp.groups == 36 && hp.local_x == 128 && xe.groups == 3 && xe.local_x == 256, "Nano prompt geometry");
+    EXPECT(kl::select_nano_prompt(acm_g10, 8, 9).groups == 18 && kl::select_nano_prompt(b60, 8, 9).groups == 2,
+           "two-card Nano prompt geometry");
     const auto va = kl::select_vision_attn(acm_g12);
     EXPECT(va.local_x == 16 && va.rows_per_wg == 16, "vision attention geometry");
 

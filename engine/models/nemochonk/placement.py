@@ -7,24 +7,18 @@ from pathlib import Path
 
 from engine.memory_plan import MemoryPlan, PlanError
 from engine.models.nemochonk.split import card_slice
-from engine.models.nemochonk.tensors import LAYER_PATTERN, TensorTable, bank_layout
+from engine.models.nemochonk.tensors import TensorTable, bank_layout
 from engine.models.shared.routing import read_counts
 
 _SHIPPED = Path(__file__).with_name("routing_profile.tsv")
-_LAYERS = tuple(i - 1 for i, kind in enumerate(LAYER_PATTERN) if kind == "E")
-_EXPERTS = 512
 log = logging.getLogger(__name__)
 
 
-def routing_counts(layers: tuple[int, ...] = _LAYERS, experts: int = _EXPERTS) -> dict[int, list[int]]:
-    """Return counts per local ID for each checkpoint layer, or zeros without a usable profile.
-    Raise ValueError for repeated layer keys or an empty bank."""
-    if experts <= 0 or len(set(layers)) != len(layers):
-        raise ValueError("invalid Nano routing keys")
-    return _calibration(dict.fromkeys(layers, experts))
-
-
-def _calibration(widths: dict[int, int]) -> dict[int, list[int]]:
+def routing_counts(widths: dict[int, int]) -> dict[int, list[int]]:
+    """Load counts by checkpoint layer and local expert, or zeros without a usable profile.
+    Each width is the layer's expert count. Raise ValueError for a nonpositive width."""
+    if any(n <= 0 for n in widths.values()):
+        raise ValueError("invalid Nano routing width")
     cache = os.environ.get("ENGINE_CACHE_DIR") or os.environ.get("ENGINE_MTP_CACHE_DIR")
     paths = [Path(cache) / "nemochonk-routing_profile.tsv"] if cache else []
     for path in [*paths, _SHIPPED]:
@@ -81,7 +75,7 @@ def routing_profile(mp: MemoryPlan, table: TensorTable | None = None) -> bytes:
         raise PlanError("Nano placement does not match the target banks")
     layers = banks.legacy_layers()
     capacities = tuple(_capacities(mp))
-    counts = _calibration({key: b.experts for key, b in zip(layers, banks.target, strict=True)})
+    counts = routing_counts({key: b.experts for key, b in zip(layers, banks.target, strict=True)})
     rows = [" ".join(map(str, (layer, gpu, host, disk, *counts[layer]))) for layer, gpu, host, disk in capacities]
     if mp.page_classes == 2:
         if table is None:

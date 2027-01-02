@@ -155,10 +155,12 @@ class Rank:
 
 @dataclass(frozen=True, slots=True)
 class OpenConfig:
-    """What `open` is given: the files, the tensor table and the memory plan, all decided in Python."""
+    """What `open` is given: the files and the memory plan. The core reads its own tensor table."""
 
     shard_paths: tuple[str, ...]
-    tensors: tuple[Tensor, ...]
+    tensors: Sequence[Tensor]
+    """For inspection only. First access can reread the model headers and raise OSError or ValueError.
+    Keep the model files in place and unchanged while using this config."""
     slots: int
     max_context: int
     pages: int
@@ -247,10 +249,7 @@ class EngineFacts:
     checkpoints: int
     experts_cached: int
     vram_used: tuple[int, ...]
-    vram_free: tuple[int, ...]
     host_pinned: int
-    timing_fd: int
-    """The memfd of the timing region, for the attach tool (DESIGN.md, section 7); -1 if none."""
     version: str
     image_tokens_max: int = 0
     """The most tokens an image may have; 0: no images."""
@@ -299,11 +298,8 @@ class EngineFacts:
     """Additional workspace and device peaks in bytes reported by the last live change only."""
 
 
-IMAGE_PATCH_BYTES = protocol.IMAGE_LAYOUT.patch_bytes
-
 CORE_RESERVE = 2**30
 """The device memory per card the core does not count on, by default (engine_config.reserve_bytes)."""
-"""One frame of a patch: 16 x 16 pixels, 8-bit RGB, channel, row, column (spec/MODEL_VISION.md, section 2.2)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -568,15 +564,7 @@ class TimingStage(IntEnum):
     """What a timing record measures: its `stage` field."""
 
     STEP = 0
-    """A whole step on the cards; `aux` its prompt rows."""
-    CARD_WORK = 1
-    EXCHANGE = 2
-    CPU_MISS = 3
-    FLAG_WAIT = 4
-    NGRAM = 5
-    """The host's n-gram rows for the next step (DESIGN.md, section 2)."""
-    SUBMIT = 6
-    POLL = 7
+    """One timed pass. The aux field counts prompt rows."""
 
 
 class Engine(Protocol):
@@ -611,7 +599,10 @@ class Engine(Protocol):
         as one the core has answered. Raises EngineError as `load_pages`."""
         ...
 
-    def read_timing(self, max_records: int = 4096) -> TimingRecords: ...
+    def read_timing(self, max_records: int = 4096) -> TimingRecords:
+        """Remove up to max_records from bounded history, oldest first. A negative limit raises ValueError."""
+        ...
+
     def stats(self) -> EngineStats:
         """The counters since open, awake or asleep."""
         ...

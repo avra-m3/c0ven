@@ -9,12 +9,14 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <thread>
 #include <type_traits>
 #include <vector>
 
 #include "api/model.h"
+#include "cpu/arena.h"
 #include "cpu/experts.h"
 #include "load/direct.h"
 #include "load/gguf.h"
@@ -29,6 +31,7 @@
 #include "models/shared/expert_movement.h"
 #include "models/shared/dflash_drafter.h"
 #include "models/shared/dflash_loader.h"
+#include "models/shared/dflash_record.h"
 #include "models/shared/kv_vm.h"
 #include "models/shared/kv_stream.h"
 #include "models/shared/event_decode.h"
@@ -60,6 +63,9 @@ using shared::MtpScores;
 // fits where its claims come to less than the ring of ring pages a layer (layer.cl's kvs_claim): each slot's rows
 // claim row_claims pages each at most (kvs_row_claims), and none past its last row's page and the kKvsAhead after it.
 bool step_fits_ring(const StepIn *rows, uint32_t n, bool streamed, uint32_t row_claims, uint32_t ring);
+// Invalidate prior coverage and reset the device flags only when this step needs a fresh claim.
+bool begin_kv_claim(std::span<const StepIn> rows, uint32_t idx_cells, std::span<uint32_t> claimed_to,
+                    uint32_t *stuck, uint32_t cards);
 
 struct DfConfig {
   shared::DflashShape shape{};
@@ -237,7 +243,7 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
 
   struct DecodeLayout {
     uint32_t gdn_parts, gdn_tiles, feature_cols;
-    bool split_combine, merge_scores;
+    bool split_combine;
   };
   enum class StepVariant { full, tiled, prompt };
   void record_step(Card &card, const DecodeLayout &layout, uint32_t width, StepVariant variant = StepVariant::full);
@@ -251,7 +257,7 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   struct PromptRecordLayout {
     const char *attn_module, *gdn_module, *gdn_chunk_module;
     uint32_t gdn_prompt_cols, gdn_prompt_gr, df_feat_tile;
-    bool hc_combine_per_stream, merge_scores, allow_down_bands, df_attention_input;
+    bool allow_down_bands, df_attention_input;
   };
   void record_prompt_list(ze::List &list, Card &card, uint32_t width, uint32_t runs, const PromptRecordLayout &layout);
 
@@ -267,8 +273,7 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   struct PromptGemm;
   struct PromptAttention {
     std::string module;
-    uint32_t runs, new_kv_groups;
-    bool merge_scores;
+    uint32_t runs;
     uint32_t flushes = 0, pending[2]{};  // Previous layer using each host copy buffer.
   };
   void record_prompt_attention(const PromptGemm &gemm, const Layer &layer, PromptCard *peer, PromptAttention &attn);
@@ -290,16 +295,17 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   void init_decode_events();
   template <class Job>
   void run_decode(uint32_t key, bool kvs, const StepIn *rows, uint32_t n, StepInput input);
-  template <class Job, class Compute, class Stage>
-  [[gnu::noinline]] void run_decode_events(uint32_t key, bool kvs, const StepIn *rows, uint32_t n, Compute &&compute,
-                                           Stage &&stage);
+  template <class Gather, class Signal, class Compute, class Stage>
+  [[gnu::noinline]] void run_decode_events(uint32_t key, bool kvs, Gather gather_ngram_rows,
+                                           Signal signal_ngram, Compute &&compute, Stage &&stage);
   void record_head(ze::List &L, Card &card, const StepPlan *plan, uint32_t width);
   // Provider reads: from contains original row indices in the producing target pass.
   std::vector<std::vector<Candidate>> mtp_target_rows(RowSource source, const StepIn *rows, uint32_t n,
                                                       const std::vector<uint32_t> &keep, const uint32_t *from) override;
   MtpScores mtp_drafts(const StepIn *rows, uint32_t n, const uint32_t *src_rows) override;
-  void load_mtp_weights(Card &card);
-  void load_mtp(Card &card, Transition *tx);
+  struct MtpFiles;
+  void load_mtp_weights(Card &card, MtpFiles &files);
+  void load_mtp(Transition *tx);
   std::vector<std::vector<Candidate>> run_mtp(const StepIn *rows, uint32_t n, uint32_t nkeep, bool chain,
                                               uint64_t src_rows);
   std::vector<std::vector<Candidate>> catchup(const StepIn *rows, uint32_t n, const std::vector<uint32_t> &keep,
@@ -308,7 +314,7 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
                             std::span<const DfBlock> blocks) override;
   DfCandidates df_submit(const DfBlock *blocks, uint32_t nblocks);
   void init_dflash(shared::DfFeature feature, Transition *tx);  // DFlash 2's host buffers, when Options::draft_dir holds its files
-  void load_dflash(Card &card, Transition *tx);
+  void load_dflash(Transition *tx);
   void record_df(Card &card, uint32_t width, bool block, uint32_t head_width = 0);
   // Upload the encoder's device weights and bind the prompt regions at load and wake.
   void load_vision(Transition *tx);
@@ -358,9 +364,10 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   // Sharing the cards' memory between the KV pool and the expert cache (kv_share.cpp).
   using Region = shared::VmRegion<ze_physical_mem_handle_t>;
   struct Evict {  // a layer's part in giving cache memory to the KV
-    uint32_t l, take;              // the layer, and the blocks of each card it gives up
+    uint32_t l, keep_slots;        // common capacity after every rank gives up its blocks
     uint32_t first;                // the staging position of the first victim
     std::vector<uint32_t> victims; // the experts that leave the cards
+    std::vector<shared::SlotMove> moves;
   };
   uint8_t *kv_region(Card &card, uint32_t x, uint64_t unit, uint32_t div, uint32_t cap = 0, uint32_t min_units = 0);
   uint32_t kv_pages_of(uint32_t x, size_t blocks) const;
@@ -390,13 +397,12 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   void install_copies();
   void log_share(const char *why, std::chrono::steady_clock::time_point t0 = {});
   uint8_t *spare_piece(uint64_t need);
-  uint8_t *arena_piece(uint64_t need, std::optional<bool> reserve = {});
+  uint8_t *arena_piece(uint64_t need);
   void init_kv_host(bool first);
   void flush_dec_kv(uint32_t dev, uint32_t l, const StepIn *rows, uint32_t n);
   double measure_host_read();
   unsigned loader_threads();
   double measure_copy(uint32_t card);
-  void settle_arena();
   uint32_t ngram_ev() const;  // the event the host signals when a decode step's n-gram rows are in
   uint32_t idx_ev(uint32_t attn, uint32_t c) const;  // rank c's indexer candidates of attention layer attn are out
   uint32_t handoff_ev(uint32_t dev) const;           // decode residual handoff event for physical card dev
@@ -405,7 +411,7 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   const Card &group_card(uint32_t g, uint32_t c) const { return *cards_[groups_[g].devs[c]]; }
   Card &home(uint32_t l) { return group_card(layer_group_[l], 0); }
   const Card &home(uint32_t l) const { return group_card(layer_group_[l], 0); }
-  const Card &wider_card(uint32_t l) const;
+  shared::CacheBudget cache_budget() const;
   size_t group_spare(uint32_t g) const;
   const Region &kv_home(uint32_t x) const;
 
@@ -493,12 +499,7 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   bool df_on_ = false;
   shared::DraftVocab df_vocab_;
   DfConfig dfc_{};  // with df_on_
-  DraftPlan *dfcplan_ = nullptr, *dfbplan_ = nullptr;
-  float *dfembed_ = nullptr;
-  float *dfex_ = nullptr;  // the exchanges' partial sums, [2 layers][card][STEP_MAX_ROWS][embd]
-  uint32_t *dtop_idx_ = nullptr, *dtop_n_ = nullptr;
-  float *dtop_val_ = nullptr;
-  std::unique_ptr<ze::EventPool> devents_;
+  std::optional<shared::DflashHostBuffers> df_host_;
   uint16_t *pdf_feat_host_ = nullptr;  // prompt taps from earlier groups, packed by suffix
   PromptPlan *dfprompt_ = nullptr;  // packed row count, then each run's suffix in the context product
   std::vector<uint32_t> dffirst_;  // [slot] the first position its ring holds
@@ -513,7 +514,7 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
     return static_cast<Job *>(jobs_) + size_t(layer) * STEP_MAX_ROWS;
   }
   uint32_t *ans_seq_ = nullptr;  // [layer], 64 bytes apart: the step the CPU answered last
-  uint32_t *stuck_ = nullptr;    // card 0 gave up waiting for an answer
+  uint32_t *stuck_ = nullptr;    // host timeout, then one KV claim failure flag per device
   float *cpu_y_ = nullptr;   // [layer][embd] the CPU's sum for the misses
   uint32_t *top_idx_ = nullptr;  // [card][candidates]
   float *top_val_ = nullptr;
@@ -555,32 +556,12 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   uint8_t *swap_buf_ = nullptr;  // pinned host memory: swap_next_'s halves, card-minor
   uint64_t swap_buf_bytes_ = 0;
 
-  // The prompt path (prompt.cpp): the chunk's plan, embeddings and n-gram rows, its events.
   static constexpr uint64_t kArenaPiece = 1ull << 30;
-  uint8_t *arena_at_ = nullptr;  // the arena's current piece, and what is left of it
-  uint64_t arena_left_ = 0;
-  struct Unmap {
-    size_t bytes;
-    void operator()(void *map) const noexcept;
-  };
-  using Mapping = std::unique_ptr<void, Unmap>;
-  struct AnonPiece {
-    Mapping map;
-    uint8_t *at;       // the piece: 2 MiB aligned, kArenaPiece bytes
-    uint64_t used;     // bytes of it arena_piece has handed out
-    bool in_huge;      // it may take huge pages (kKeepFreeHuge)
-    bool reserved;     // from the host's reserved huge pages (hugetlb_piece), never moved, swapped or locked
-  };
-  std::vector<AnonPiece> anon_pieces_;  // Options::anon_arena
-  // The host's free 2 MiB blocks the arena leaves alone. A host with too few of them in its free memory compacts and
-  // reclaims without end, and each small arena page that moves stops the card while its binding is made again. So
-  // the pieces past this limit stay in small pages: those come from the host's broken-up free memory first, and
-  // nothing moves them while the host has blocks to spare.
-  static constexpr uint64_t kKeepFreeHuge = 5ull << 30;
-  uint64_t huge_pieces_ = 0;
-  uint64_t thp_pieces_ = 0;    // the pieces not from reserved huge pages, which huge_pieces_ counts
-  bool thp_settled_ = false;   // huge_pieces_ is set
-  int arena_lock_errno_ = 0;            // why mlock2 failed for a piece; 0: every piece is locked
+  std::optional<cpu::Arena> arena_;
+  uint8_t *pinned_at_ = nullptr;  // Level Zero owns the pieces when anon_arena is off.
+  uint64_t pinned_left_ = 0;
+
+  // The prompt path (prompt.cpp): the chunk's plan, embeddings and n-gram rows, its events.
   uint32_t tmax_ = 0;
   uint32_t last_width_ = 1;  // the width of the last decode step
   PromptPlan *pplan_ = nullptr;  // the chunk's plan, then its runs' (PROMPT_MAX_RUNS, n 0 when unused)

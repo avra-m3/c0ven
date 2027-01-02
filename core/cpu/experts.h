@@ -3,6 +3,7 @@
 // first converted to each weight type's dot-product type (docs/spec/MODEL_LAYER.md, section 6).
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -89,14 +90,7 @@ class CpuExperts {
  public:
   explicit CpuExperts(Pool &pool);
 
-  // y = sum over k of w[k] * down_k(silu(gate_k x) * (up_k x)), the experts taken in order, gate_k x and up_k x
-  // clamped first when shape.swiglu_limit is above 0.
-  // For two QT_MXFP4 matrices W1 takes softcapped squared ReLU. All planes are borrowed until return.
-  void compute(const ExpertShape &shape, const std::vector<ExpertWeights> &experts, const std::vector<float> &w,
-               const float *x, float *y);
-
-  // The same for several tokens at once: token t's experts are the jobs with tok == t, summed in the order given.
-  // An expert several tokens need is one job per token, but its weights are read once for all of them.
+  // The jobs for token t are summed in order. Each expert's weights are read once for all its jobs.
   struct Job {
     ExpertWeights expert;
     uint32_t tok = 0;
@@ -119,9 +113,16 @@ class CpuExperts {
 
  private:
   Pool &pool_;
-  std::vector<uint8_t> xq_, hq_;
-  std::vector<float> g_, u_, out_, hf_;
-  std::vector<uint8_t> xqm_;
+  std::vector<uint8_t> hq_, xqm_;
+  std::vector<float> hf_;
+  std::vector<const uint8_t *> distinct_;
+  std::vector<std::vector<uint32_t>> groups_;
+  // Workers publish different experts concurrently. Keep their counters on separate cache lines.
+  struct alignas(64) Counter {
+    uint32_t value;
+    std::atomic_ref<uint32_t> ref() { return std::atomic_ref(value); }
+  };
+  std::vector<Counter> pending_;
 };
 
 }  // namespace engine

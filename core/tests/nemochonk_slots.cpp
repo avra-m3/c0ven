@@ -134,7 +134,7 @@ struct Checkpoints {
   }
 };
 
-size_t draft_cell_bytes(Model &m) {
+size_t cell_bytes(Model &m) {
   const auto width = shared::configured_group_widths(m.info().cards).back();
   const bool indexed = width == 2 || m.pages_per_slot() * KV_PAGE_CELLS > 2048;
   return sizeof(uint16_t) * (width * 2 * 256 + (indexed ? 128 : 0));
@@ -156,7 +156,7 @@ void prompt_windows(Model &m, Trace &trace) {
     if (last) trace.record({batch.back()});
     m.commit(0, pos, n);
     pos += n;
-    if (m.drafter()) require(nemochonk::draft_cells(m, 0).size() == (pos - 1) * draft_cell_bytes(m), "missing prompt pairs");
+    if (m.drafter()) require(nemochonk::draft_cells(m, 0).size() == (pos - 1) * cell_bytes(m), "missing prompt pairs");
   }
   Checkpoints cp{m};
   const auto expected = cp.save(0, pos);
@@ -393,7 +393,7 @@ struct ReplayRun {
 
 // Tracing records each step afresh and uses separate connection reads and writes.
 // Read back the serving path after the fences so it can actually reuse its lists.
-ReplayRun replay_case(Model &m, Trace *trace) {
+ReplayRun replay_case(Model &m, Trace *trace, bool streamed) {
   ReplayRun out;
   const auto npp = m.pages_per_slot();
   if (!trace) require(npp == 514 && m.kv_pages() == 2 * npp, "wrong two-card page stride at context 2052");
@@ -413,7 +413,9 @@ ReplayRun replay_case(Model &m, Trace *trace) {
     try {
       m.step(&row, 1);
     } catch (const std::invalid_argument &e) {
-      require(std::string(e.what()) == "unmapped Nano decode row", e.what());
+      // The host ring claims the write before the decode list checks its rows.
+      const auto expected = streamed ? "unmapped streamed Nano KV write" : "unmapped Nano decode row";
+      require(std::string_view(e.what()) == expected, e.what());
       return;
     }
     throw std::runtime_error("accepted unmapped Nano decode");
@@ -435,7 +437,7 @@ ReplayRun replay_case(Model &m, Trace *trace) {
   };
   if (!trace) {
     m.unmap_pages(1, 0);
-    reject_unmapped();  // Fail while recording the first list, then retry the same width.
+    reject_unmapped();  // Retry the same width before any list has been cached.
     m.set_pages(1, 0, pages.data(), npp);
   }
   step({1}, false);
@@ -533,7 +535,7 @@ void slots(const SafetensorsSource &source, Options opt) {
       writers.push_back(packed_writer(*model, trace));
     }
     if (dual && widths.size() == 1) {
-      const auto ref = replay_case(*model, &trace);
+      const auto ref = replay_case(*model, &trace, opt.kv_resident != 0);
       model.reset();
       require(!unsetenv("NANO_TRACE_DIR") && !unsetenv("NANO_AUDIT_STATE"), "disable tracing");
       if (fallback) {
@@ -544,7 +546,7 @@ void slots(const SafetensorsSource &source, Options opt) {
       live.max_ctx = 2052;
       model = nemochonk::open(source, live);
       check_model(*model, live);
-      compare_replay(ref, replay_case(*model, nullptr));
+      compare_replay(ref, replay_case(*model, nullptr, live.kv_resident != 0));
     }
     model.reset();
     trace.verify(info.vocab, opt.candidates, dual ? &writers.back() : nullptr);
@@ -715,8 +717,21 @@ ReplayRun serving_drafts(Model &m, Trace *trace) {
     ConfirmedRun run{seq[s], 0, 4, anchor[s]};
     DraftRequest request{seq[s], 4, anchor[s], 3};
     auto stalled = draft->advance({RowSource::prompt, 0, rows}, {&run, 1}, {&request, 1}, sampler);
-    require(stalled.at(0).tokens.empty() && nemochonk::draft_cells(m, s).size() == 4 * draft_cell_bytes(m),
+    require(stalled.at(0).tokens.empty() && nemochonk::draft_cells(m, s).size() == 4 * cell_bytes(m),
             "unmapped draft or missing confirmed pair");
+    if (!trace && !s) {
+      // A valid two-row replay would fit the mapped page, but the serving model has no trace buffers.
+      const auto before = nemochonk::draft_cells(m, s);
+      std::array<uint16_t, 2 * 3 * 3072> residual{};
+      State cells{1};
+      try {
+        nemochonk::replay_draft(m, residual.data(), tokens, 2, cells);
+        throw std::logic_error("accepted untraced Nano replay");
+      } catch (const std::runtime_error &error) {
+        require(std::string_view(error.what()).find("NANO_TRACE_DIR") != std::string_view::npos, error.what());
+      }
+      require(cells == State{1} && nemochonk::draft_cells(m, s) == before, "untraced replay altered cells");
+    }
     m.set_pages(s, 1, pages.data() + 1, 5);
   }
   std::vector<Proposal> proposals;
@@ -865,7 +880,7 @@ void windows(Model &m, Trace &trace, const char *path, uint32_t slots) {
       if (i == accept) {
         r.accepted = cp.save(r.slot, row.pos + 1);
         r.cells = target_cells(m, r.slot);
-        require(r.cells.size() == size_t(row.pos + 1) * 8 * (4 * 256 + 128) * 2, "valid cell bytes");
+        require(r.cells.size() == size_t(row.pos + 1) * 8 * cell_bytes(m), "valid cell bytes");
       }
       row = row_after(row, trace.rows[id].front().token);
     }
@@ -993,7 +1008,7 @@ struct Replay {
   void check(Model &m, Trace &trace) const {
     State fresh;
     const auto n = uint32_t(tokens.size() - 1);
-    require(residual.size() == n * width && cells.size() == n * (4 * 256 + 128) * 2, "draft replay size");
+    require(residual.size() == n * width && cells.size() == n * cell_bytes(m), "draft replay size");
     const auto start = trace.record(nemochonk::replay_draft(m, residual.data(), tokens.data(), n, fresh), 3);
     require(cells.size() == fresh.size(), "draft replay byte count");
     const auto diff = std::mismatch(cells.begin(), cells.end(), fresh.begin());
@@ -1002,7 +1017,7 @@ struct Replay {
                                " rows, byte " + std::to_string(diff.first - cells.begin()) +
                                ": live " + std::to_string(*diff.first) + ", replay " + std::to_string(*diff.second));
     for (size_t j = 0; j < 3; ++j) trace.comparisons.emplace_back(predictions[j], start + j);
-    std::printf("full replay rows=%u live_bytes=%zu both K/V replicas and striped index exact\n", n, cells.size());
+    std::printf("full replay rows=%u live_bytes=%zu K/V and index exact\n", n, cells.size());
   }
 };
 
@@ -1026,11 +1041,11 @@ void histories(Model &m, Trace &trace, const char *path) {
   Model::PromptRun first{0, 0, tokens.data(), 2020, -1, -1, -1};
   trace.record(m.prompt_runs(&first, 1));
   runs[0].append(trace, first.n, tokens.data(), first.n);
-  require(draft_cells(m, 0).size() == 2019 * draft_cell_bytes(m), "missing early prompt pairs");
+  require(draft_cells(m, 0).size() == 2019 * cell_bytes(m), "missing early prompt pairs");
   Model::PromptRun pieces[]{{1, 0, tokens.data(), 27, -1, -1, -1},
                             {0, 2020, tokens.data() + 2020, 27, -1, -1, -1}};
   trace.record(m.prompt_runs(pieces, 2), 2);
-  runs[1].append(trace, 27 * 73, tokens.data(), 27);
+  runs[1].append(trace, 54, tokens.data(), 27);
   runs[0].append(trace, 27, tokens.data() + 2020, 27);
   std::array<uint32_t, 2> pos{2047, 27};
   std::vector<Replay> references;
@@ -1083,7 +1098,10 @@ void histories(Model &m, Trace &trace, const char *path) {
       for (uint32_t j = 1; j <= 3; ++j)
         plan[row + j] = {s, pos[s] + j, trace.rows[runs[s].predictions[j - 1]][0].token};
     }
+    const auto path = trace.dir / "residuals.bin";
+    const auto before = fs::file_size(path);
     const auto base = trace.record(m.step(plan, 8, true), 8);
+    require(fs::file_size(path) == before + 8 * Replay::width * sizeof(uint16_t), "target window trace layout");
     CommitRun bad[]{commits[0], commits[0]};
     invalid([&] { m.commit_runs(bad, 2); });
     bad[1] = commits[1];
@@ -1163,7 +1181,7 @@ void histories(Model &m, Trace &trace, const char *path) {
   const uint32_t index = 3;
   trace.record(nemochonk::native_draft(m).mtp_catchup(&final, 1, {0}, &index));
   invalid([&] { nemochonk::native_draft(m).mtp_draft(0, 2056, 1, 0); });
-  require(draft_cells(m, 0).size() == 2056 * draft_cell_bytes(m), "context end");
+  require(draft_cells(m, 0).size() == 2056 * cell_bytes(m), "context end");
   std::puts("checkpoint, aligned/partial copy, reset, reuse, isolation, unmapped and context limits OK");
   m.reset_slot(0);
   m.set_pages(0, 0, a.data(), pages);
@@ -1258,7 +1276,7 @@ int main(int argc, char **argv) try {
   Trace trace;
   trace.start(history);
   const engine::SafetensorsSource source(argv[1]);
-  auto model = argc == 6 ? engine::nemochonk::open_verifier(source, opt) : engine::nemochonk::open(source, opt);
+  auto model = argc == 6 ? engine::nemochonk::open_verifier(source, opt, history) : engine::nemochonk::open(source, opt);
   const auto info = check_model(*model, opt);
   if (serving) {
     prompt_windows(*model, trace);

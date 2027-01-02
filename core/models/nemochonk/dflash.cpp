@@ -14,6 +14,7 @@
 #include "models/shared/draft_vocab.h"
 #include "models/shared/kernel_layout.h"
 #include "models/shared/trace.h"
+#include "ze/allocation.h"
 
 namespace engine::nemochonk {
 
@@ -40,16 +41,13 @@ struct Dflash::Impl {
   const shared::DflashShape &shape = config.shape;
   const uint32_t E = shape.embd, V = shape.target_vocab;
   const shared::DraftVocab vocab_map;
-  const uint32_t context_event = 2 * shape.layers, embed_event = context_event + 1;
   const size_t batch = size_t(STEP_MAX_ROWS) * E;
-  const uint32_t C, capacity, k;
+  const uint32_t C, capacity;
   std::vector<uint32_t> first;
-  ze::EventPool events;
-  DraftPlan *ctx, *block;
+  shared::DflashHostBuffers host;
   PromptPlan *packed;
-  uint32_t *ids, *indices, *counts;
-  float *values, *embed = nullptr, *staged = nullptr;
-  std::vector<void *> device;
+  uint32_t *ids;
+  std::vector<ze::Allocation> device;
   std::vector<Card> cards;
   std::vector<uint64_t *> ticks;
 
@@ -58,32 +56,17 @@ struct Dflash::Impl {
       : rt(runtime), lib(library), weights(target), dir(o.draft_dir),
         config(old ? old->config : read_dflash(dir, pattern, embd, vocab)),
         vocab_map(old ? old->vocab_map : shared::DraftVocab::read(dir, V)),
-        C(rt.ncards()),
-        capacity(std::max<uint32_t>(o.prompt_chunk, STEP_MAX_ROWS)), k(std::max(o.candidates, shape.selector_top_k)), first(o.slots),
-        events(rt, (embed_event + 1) * C) {
-    shape.validate_cards(C);
+        C(rt.ncards()), capacity(std::max<uint32_t>(o.prompt_chunk, STEP_MAX_ROWS)), first(o.slots),
+        host(rt, shape, C, std::max(o.candidates, shape.selector_top_k),
+             shared::DflashHostBuffers::Input::sharded, lib.peer_access()) {
     if (o.trace)
       for (uint32_t c = 0; c < C; ++c) ticks.push_back(static_cast<uint64_t *>(rt.alloc_host(8192 * 8)));
-    ctx = static_cast<DraftPlan *>(rt.alloc_host(sizeof(DraftPlan)));
-    block = static_cast<DraftPlan *>(rt.alloc_host(sizeof(DraftPlan)));
-    *ctx = {};
-    *block = {};
     packed = static_cast<PromptPlan *>(rt.alloc_host(2 * sizeof(PromptPlan)));
     ids = static_cast<uint32_t *>(rt.alloc_host(STEP_MAX_ROWS * sizeof(uint32_t)));
-    const size_t rows = C * STEP_MAX_ROWS;
-    indices = static_cast<uint32_t *>(rt.alloc_host(rows * k * sizeof(uint32_t)));
-    counts = static_cast<uint32_t *>(rt.alloc_host(rows * sizeof(uint32_t)));
-    values = static_cast<float *>(rt.alloc_host(rows * k * sizeof(float)));
-    if (C > 1) {
-      embed = static_cast<float *>(rt.alloc_host(batch * sizeof(float)));
-      if (!lib.peer_access())
-        staged = static_cast<float *>(rt.alloc_host(2 * shape.layers * C * batch * sizeof(float)));
-    }
   }
 
   void release() {
     cards.clear();  // destroy lists before releasing their bound addresses
-    for (void *p : device) rt.release(p, "Nano DFlash 2");
     device.clear();
   }
 
@@ -123,7 +106,7 @@ struct Dflash::Impl {
       ze::List up(rt, c, ze::List::immediate);
       auto upload = [&](const void *src, size_t size) {
         void *p = rt.alloc_device(c, size);
-        device.push_back(p);
+        device.push_back({rt, p});
         if (src) {
           up.copy(p, src, size);
           up.synchronize();
@@ -136,9 +119,9 @@ struct Dflash::Impl {
       else shared::df_load_card(d, *file, shape, c, C, (uint32_t)first.size(), upload);
       d.captured = static_cast<uint16_t *>(upload(nullptr, size_t(capacity) * shape.feat_dim() * sizeof(uint16_t)));
       d.logits = static_cast<float *>(upload(nullptr, size_t(STEP_MAX_ROWS) * (V / C) * sizeof(float)));
-      if (C > 1 && !staged) {
+      if (C > 1 && !host.staged) {
         d.peer = static_cast<float *>(rt.alloc_usm(c, 2 * C * batch * sizeof(float)));
-        device.push_back(d.peer);
+        device.push_back({rt, d.peer});
       }
       if (capacity > STEP_MAX_ROWS) {
         const size_t width = std::max(E, 2 * d.nkv * shape.head_dim);
@@ -155,12 +138,12 @@ struct Dflash::Impl {
   void embedding(ze::List &q, uint32_t c, uint32_t rows, const void *table) {
     auto &d = cards[c];
     const uint32_t width = E / C;
-    q.launch(lib.get(c, "nano_dflash", "df_embed"), {table, ids, d.bplan, width, c * width, C > 1 ? embed : d.h, E},
+    q.launch(lib.get(c, "nano_dflash", "df_embed"), {table, ids, d.bplan, width, c * width, C > 1 ? host.embed : d.h, E},
              width / 64, rows, 1, 64);
     if (C > 1) {
-      q.signal(events[embed_event * C + c]);
-      q.wait({events[embed_event * C + (1 - c)]});
-      q.copy(d.h, embed, size_t(rows) * E * sizeof(float));
+      q.signal(host.events[host.embed_event * C + c]);
+      q.wait({host.events[host.embed_event * C + (1 - c)]});
+      q.copy(d.h, host.embed, size_t(rows) * E * sizeof(float));
     }
   }
 
@@ -179,8 +162,8 @@ struct Dflash::Impl {
       q.launch(lib.get(c, "nano_dflash", "df_indexed_head"),
                {output, d.token_ids, c * width, E, d.xb, n, d.logits, width}, d.vocab.count, rows, 1, 128);
     const size_t base = size_t(c) * STEP_MAX_ROWS;
-    q.launch(common("topk_rows"), {d.logits, width, d.vocab.count, k, d.vocab.offset, n, indices + base * k,
-                                   values + base * k, counts + base}, rows, 1, 1, 1024);
+    q.launch(common("topk_rows"), {d.logits, width, d.vocab.count, host.k, d.vocab.offset, n, host.indices + base * host.k,
+                                   host.values + base * host.k, host.counts + base}, rows, 1, 1, 1024);
   }
 
   ze::List &list(uint32_t c, uint32_t rows, uint32_t head_rows = 0) {
@@ -190,19 +173,19 @@ struct Dflash::Impl {
     if (entry) return *entry;
     auto q = std::make_unique<ze::List>(rt, c, ze::List::regular);
     const shared::DflashRecorder recorder{lib, shape, "nano_dflash", c, c, C, !ticks.empty()};
-    const auto ready = events[context_event * C + c];
+    const auto ready = host.ready(c);
     if (!head_rows) {
-      q->copy(d.cplan, ctx, sizeof(DraftPlan));
+      q->copy(d.cplan, host.ctx, sizeof(DraftPlan));
       q->launch(lib.get(c, "nano_dflash", "df_gather"), {d.captured, d.cplan, d.feat}, shape.feat_dim() / 512, rows, 1, 64);
-      recorder.record(*q, d, rows, false, events, staged);
+      recorder.record(*q, d, rows, false, host.events, host.staged);
       q->signal(ready);
     } else {
       const auto &trunk = c ? weights.trunk1 : weights.trunk;
-      q->copy(d.bplan, block, sizeof(DraftPlan));
+      q->copy(d.bplan, host.block, sizeof(DraftPlan));
       if (!ticks.empty()) q->trace(ticks[c], 8192);
       q->wait({ready});
       embedding(*q, c, rows, trunk.at("tok_embeddings.weight"));
-      recorder.record(*q, d, rows, true, events, staged, d.peer, d.peer ? cards[1 - c].peer : nullptr);
+      recorder.record(*q, d, rows, true, host.events, host.staged, d.peer, d.peer ? cards[1 - c].peer : nullptr);
       head(*q, c, head_rows, trunk.at("output.weight"));
     }
     q->close();
@@ -210,33 +193,12 @@ struct Dflash::Impl {
     return *entry;
   }
 
-  // A successfully submitted block can still be waiting for a peer whose submission failed.
-  void cancel(std::span<ze::List *> contexts, std::span<ze::List *> blocks) noexcept {
-    if (ze::queue_stuck()) return;
-    try {
-      if (!blocks.empty())
-        for (uint32_t i = 0; i < events.size(); i++)
-          if (i / C != context_event && i % C < C - blocks.size()) ZE_CHECK(zeEventHostSignal(events[i]));
-      for (auto *q : blocks) q->synchronize();
-      for (auto *q : contexts) q->synchronize();
-    } catch (...) {
-      ze::mark_stuck();
-    }
-  }
-
   shared::DfCandidates submit(std::span<const shared::DfBlock> blocks) {
     const shared::DflashPassConfig cfg{C, (uint32_t)first.size(), shape.sliding_window, config.mask_token, config.is_causal, first};
-    const shared::DflashCandidateView cand{vocab_map, C, k, indices, values, counts};
-    return shared::df_submit_pass(
-        cfg, ctx->nrows, *block, blocks, cand, [&](uint32_t r, int32_t token) { ids[r] = (uint32_t)token; },
-        [&](bool empty) {
-          for (uint32_t i = 0; i < events.size(); i++) ZE_CHECK(zeEventHostReset(events[i]));
-          if (empty)
-            for (uint32_t c = 0; c < C; c++) ZE_CHECK(zeEventHostSignal(events[context_event * C + c]));
-        },
+    return host.submit(
+        cfg, blocks, vocab_map, [&](uint32_t r, int32_t token) { ids[r] = (uint32_t)token; },
         [&](uint32_t c, uint32_t rows) -> ze::List & { return list(c, rows); },
-        [&](uint32_t c, shared::DflashBlockKey key) -> ze::List & { return list(c, key.width, key.head_width); },
-        [&](auto contexts, auto submitted) { cancel(contexts, submitted); });
+        [&](uint32_t c, shared::DflashBlockKey key) -> ze::List & { return list(c, key.width, key.head_width); });
   }
 
   // A confirmed prompt run is contiguous in captured. Project it in tiles without a step-sized gather per tile.
@@ -272,7 +234,7 @@ void Dflash::peer_buffers(PeerBuffers &buffers) {
   for (uint32_t c = 0; c < 2; ++c) {
     auto &d = impl_->cards[c];
     d.block_lists.clear();
-    buffers.add(c, d.peer, &impl_->device);
+    buffers.add(c, d.peer, impl_->device);
   }
 }
 
@@ -317,7 +279,7 @@ void Dflash::df_start(uint32_t slot, uint32_t first) { impl_->first.at(slot) = f
 
 shared::DfCandidates Dflash::df_pass_rows(TargetRows view, std::span<const ConfirmedRun> runs,
                                           std::span<const shared::DfBlock> blocks) {
-  shared::df_gather_context(*impl_->ctx, view, runs, impl_->capacity, tile,
+  shared::df_gather_context(*impl_->host.ctx, view, runs, impl_->capacity, tile,
                             [&](uint32_t src, uint32_t n, const StepIn &row) { impl_->prompt(src, n, row); },
                             [&] { impl_->submit({}); });
   return impl_->submit(blocks);

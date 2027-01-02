@@ -61,7 +61,7 @@ int main() {
     ggml_type type;
     int K;
   } cases[] = {{GGML_TYPE_IQ2_S, 2560}, {GGML_TYPE_IQ3_XXS, 2560}, {GGML_TYPE_IQ3_S, 2560}, {GGML_TYPE_IQ4_XS, 2560},
-               {GGML_TYPE_IQ4_NL, 320}, {GGML_TYPE_IQ4_NL, 640}, {GGML_TYPE_Q2_0, 320}, {GGML_TYPE_Q2_0, 640}};
+               {GGML_TYPE_IQ4_NL, 32}, {GGML_TYPE_IQ4_NL, 96}, {GGML_TYPE_IQ4_NL, 320}, {GGML_TYPE_IQ4_NL, 640}, {GGML_TYPE_Q2_0, 320}, {GGML_TYPE_Q2_0, 640}};
   for (const auto &c : cases) {
     const DotRows dr = dot_rows_for(c.type);
     EXPECT((dr != nullptr) == packed_dots, "%s: wrong dot dispatch for %s", ggml_type_name(c.type), ENGINE_CPU_LEVEL);

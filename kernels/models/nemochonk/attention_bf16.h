@@ -5,7 +5,6 @@
 #include "plan.h"
 #include "attention_cells.h"
 #include "kernel_sizes.h"
-#define ATT_BF16
 #define ATT_HEADS 16
 #define ATT_SLOTS 16
 #define ATT_KV 1

@@ -136,6 +136,9 @@ REQD_SG __kernel void matvec_indexed(__global const uchar *W, uint rows, uint bp
 #undef KS_ENTRY
 #endif
 
+// Fallback and MTP use 16 lanes for gate/up, four for down. Wide K-block builds are test references.
+#if (LANES == 16 || LANES == 4) && (MAXT == 8 || (defined(ENGINE_TEST_KERNELS) && \
+    (QTYPE == QT_Q4_K || QTYPE == QT_Q5_K || QTYPE == QT_Q6_K)))
 static inline float silu(float x) { return x / (1.0f + exp(-x)); }
 
 // An expert's products by groups (MoeGroup): group g (group id 1) is one cached expert and up to MOE_GROUP_MAX
@@ -146,7 +149,7 @@ static inline float silu(float x) { return x / (1.0f + exp(-x)); }
 static inline void row_dot_g(__global const uchar *W, ulong n, uint r, uint bpr, __global const uchar *act, uint K,
                              uint act_stride, uint div, const uint asg[MOE_GROUP_MAX], uint na,
                              float acc[MOE_GROUP_MAX] GRID_PARAM) {
-#if MAXT == 8 && (LANES == 16 || LANES == 4) && (QTYPE == QT_Q4_K || QTYPE == QT_Q5_K || QTYPE == QT_Q6_K)
+#if MAXT == 8 && (QTYPE == QT_Q4_K || QTYPE == QT_Q5_K || QTYPE == QT_Q6_K)
   // The whole group shares na. A single assignment needs only one accumulator and one lane reduction.
   if (na == 1) {
     float one[MAXT];
@@ -175,6 +178,7 @@ static inline void row_dot_g(__global const uchar *W, ulong n, uint r, uint bpr,
   for (uint t = 0; t < MOE_GROUP_MAX; t++) acc[t] = lanes_sum(acc[t]);
 }
 
+#if LANES == 16
 REQD_SG __kernel void moe_gate_up_g(__global const uchar *cache, ulong slot_bytes, __global const MoeGroup *groups,
                                     __global const uint *ngroups, uint rows, uint bpr, ulong up_off,
                                     __global const uchar *act, uint K, uint act_stride, uint per_tok,
@@ -195,6 +199,7 @@ REQD_SG __kernel void moe_gate_up_g(__global const uchar *cache, ulong slot_byte
       if (t < g.n) h[g.asg[t] * rows + r] = SWIGLU(gv[t], uv[t]);
 }
 
+#else
 REQD_SG __kernel void moe_down_g(__global const uchar *cache, ulong slot_bytes, __global const MoeGroup *groups,
                                  __global const uint *ngroups, uint rows, uint bpr, ulong down_off,
                                  __global const uchar *act, uint K, uint act_stride, __global float *y,
@@ -212,3 +217,5 @@ REQD_SG __kernel void moe_down_g(__global const uchar *cache, ulong slot_bytes, 
     for (uint t = 0; t < MOE_GROUP_MAX; t++)
       if (t < g.n) y[g.asg[t] * rows + r] = acc[t];
 }
+#endif
+#endif

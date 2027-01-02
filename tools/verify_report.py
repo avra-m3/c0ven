@@ -1,9 +1,6 @@
 """Render a private verification run directory as report.json and summary.md, offline."""
 
-import os
 import re
-import statistics
-import tempfile
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
@@ -19,7 +16,8 @@ from tools import (
     verify_pieces,
     verify_resume,
 )
-from tools.verify_files import check_policy, digest, encode, interrupted_attempts, parse, raw, require
+from tools.check_metrics import measurements
+from tools.verify_files import check_policy, digest, encode, interrupted_attempts, parse, raw, require, write_report
 
 Rec = dict[str, Any]
 
@@ -242,29 +240,15 @@ def _metrics(rows: list[Rec]) -> dict[str, Any]:
         entry: Rec = result.setdefault(arm, {}).setdefault(scenario, {})
         entry["requests"] = len(items)
         for key in ("seconds", "ttft", "decode_tps", "tokens"):
-            values: list[float] = []
-            for item in items:
-                value = item.get(key)
-                if isinstance(value, (int, float)) and not isinstance(value, bool):
-                    values.append(float(value))
+            sample = measurements(item.get(key) for item in items)
             entry[key] = {
-                "count": len(values),
-                "median": statistics.median(values) if values else None,
-                "min": min(values) if values else None,
-                "max": max(values) if values else None,
+                "count": sample.count,
+                "median": sample.median,
+                "min": sample.minimum,
+                "max": sample.maximum,
             }
         entry["finishes"] = sorted({str(item.get("finish")) for item in items})
     return result
-
-
-def _write(path: Path, data: bytes) -> None:
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
-        tmp.write(data)
-        tmp.flush()
-        os.fsync(tmp.fileno())
-        name = tmp.name
-    Path(name).chmod(0o600)
-    Path(name).replace(path)
 
 
 def _show(row: Rec, key: str) -> str:
@@ -544,8 +528,8 @@ def write_check(runner: check.Check) -> None:
         gaps=gaps,
     )
     report: Rec = dict(version=1, plan=plan, verification=result, simulated=runner.mock_backend)
-    _write(runner.out / "report.json", encode(report))
-    _write(runner.out / "pr.md", check_pr.verification(report).encode())
+    write_report(runner.out / "report.json", encode(report))
+    write_report(runner.out / "pr.md", check_pr.verification(report).encode())
 
 
 def build(root: Path) -> tuple[Rec, str]:
@@ -764,8 +748,8 @@ def _build(root: Path) -> tuple[Rec, str]:
 def write(root: Path, *, head: str | None = None) -> Rec:
     """Write private reports and pr.md. Mark pr.md stale if the supplied full PR head differs."""
     report, summary = build(root)
-    _write(root / "report.json", encode(report))
+    write_report(root / "report.json", encode(report))
     if not report["plan"].get("check"):
-        _write(root / "summary.md", summary.encode())
-    _write(root / "pr.md", check_pr.verification(report, head).encode())
+        write_report(root / "summary.md", summary.encode())
+    write_report(root / "pr.md", check_pr.verification(report, head).encode())
     return report

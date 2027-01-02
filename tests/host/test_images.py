@@ -14,7 +14,7 @@ from starlette.testclient import TestClient
 from tokenizers import Tokenizer
 
 import protocol
-from engine.api.interface import IMAGE_PATCH_BYTES, Image, prefix_key
+from engine.api.interface import Image, prefix_key
 from engine.process import read_image
 from frontend import images
 from frontend.app import create_app
@@ -58,7 +58,7 @@ def test_patches_are_in_the_encoders_order():
     rgb = np.random.default_rng(1).integers(0, 256, (64, 96, 3), dtype=np.uint8)
     data = images.patches(rgb)
     gh, gw = 4, 6
-    assert len(data) == gh * gw * IMAGE_PATCH_BYTES
+    assert len(data) == gh * gw * protocol.IMAGE_LAYOUT.patch_bytes
     n = 0
     for big_r in range(gh // 2):
         for big_c in range(gw // 2):
@@ -79,6 +79,23 @@ def test_area_resizing():
     assert (gh, gw) == (2, 2)
     row = np.frombuffer(data, dtype=np.uint8).reshape(4, 3, 14, 14)[0, 0, 0]
     assert row.tolist() == [0] * 9 + [140] + [210] * 4
+
+
+@pytest.mark.parametrize(("height", "width"), [(3, 1), (15, 75), (155, 37), (93, 107), (1, 12289)])
+def test_area_projection_matches_pixel_coverage(height: int, width: int):
+    def weights(old: int, size: int) -> np.ndarray:
+        left = np.arange(size)[:, None] * old
+        edges = np.arange(old) * size
+        return np.maximum(0, np.minimum(left + old, edges + size) - np.maximum(left, edges)) / old
+
+    rgb = np.random.default_rng(433).integers(0, 256, (height, width, 3), dtype=np.uint8)
+    out = io.BytesIO()
+    PILImage.fromarray(rgb).save(out, "PNG")
+    layout = protocol.ROW_IMAGE_LAYOUT
+    gh, gw, data = images.prepare(out.getvalue(), 4, layout)
+    vertical, horizontal = weights(height, gh * layout.side), weights(width, gw * layout.side)
+    expected = np.stack([vertical @ channel @ horizontal.T for channel in rgb.transpose(2, 0, 1)], axis=-1)
+    assert data == images.patches(np.rint(expected).astype(np.uint8), layout.side)
 
 
 def test_row_image(tmp_path: Path):

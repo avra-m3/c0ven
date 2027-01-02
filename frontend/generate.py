@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import os
 import time
-from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -71,11 +71,18 @@ class Request:
 
 @dataclass(slots=True)
 class Prompt:
-    text: str
+    _text: str | Callable[[], str]
     ids: list[int]
     thinking: bool
     """The rendered prompt ends inside `<think>`: the output starts as reasoning."""
     images: list[PromptImage] = field(default_factory=lambda: [])
+
+    @property
+    def text(self) -> str:
+        """Rendered text for workload tools. Token-native templates need decoding only on demand."""
+        if callable(self._text):
+            self._text = self._text()
+        return self._text
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,7 +155,7 @@ def render(
                 ids = model.template.fim_ids(prefix, suffix)
             except TemplateFailed as exc:
                 raise BadRequest(str(exc)) from None
-            return Prompt(decode(model.tokenizer, ids), ids, False)
+            return Prompt(lambda: decode(model.tokenizer, ids), ids, False)
         if suffix is not None:
             raise BadRequest("this model does not support suffix infilling")
         ids = encode(model.tokenizer, prefix)
@@ -174,7 +181,7 @@ def render(
                 if controls != (10, 12, 13):
                     raise BadRequest("unexpected Tekken image controls")
                 ids, placed = expand(ids, controls[0], prepared, row_ends=(controls[1], controls[2]))
-            return Prompt(decode(model.tokenizer, ids), ids, thinking, placed)
+            return Prompt(lambda: decode(model.tokenizer, ids), ids, thinking, placed)
         text = model.template.render(request.conversation)
     except ImageError as exc:
         raise BadRequest(str(exc)) from None

@@ -723,7 +723,7 @@ void List::add_part(ze_event_handle_t wait) {
   auto new_fence = pending(fence, zeFenceDestroy);
   parts_.push_back({list, fence, false});
   list_ = new_list.release();
-  fence_ = new_fence.release();
+  new_fence.release();
 }
 
 #if defined(ENGINE_CHECK_LISTS) || !defined(NDEBUG)
@@ -768,6 +768,25 @@ ListProfile::ListProfile(uint64_t *ts, size_t cap) : ticks(ts), capacity(cap), p
 }
 ListProfile::~ListProfile() { profile = previous; }
 
+// Level Zero accepts mutable arrays even for input handles. Keep short waits on the stack.
+namespace {
+struct WaitEvents {
+  ze_event_handle_t local[2];
+  std::vector<ze_event_handle_t> other;
+  ze_event_handle_t *data = nullptr;
+  explicit WaitEvents(std::initializer_list<ze_event_handle_t> events) {
+    if (!events.size()) return;
+    if (events.size() <= std::size(local)) {
+      std::copy(events.begin(), events.end(), local);
+      data = local;
+    } else {
+      other = events;
+      data = other.data();
+    }
+  }
+};
+}  // namespace
+
 void List::launch(ze_kernel_handle_t k, std::initializer_list<Arg> args, uint32_t gx, uint32_t gy, uint32_t gz,
                   uint32_t lx, uint32_t ly, uint32_t lz, ze_event_handle_t signal,
                   std::initializer_list<ze_event_handle_t> wait) {
@@ -786,7 +805,7 @@ void List::launch(ze_kernel_handle_t k, std::initializer_list<Arg> args, uint32_
   }
   ZE_CHECK(zeKernelSetGroupSize(k, lx, ly, lz));
   ze_group_count_t g = {gx, gy, gz};
-  std::vector<ze_event_handle_t> w(wait);
+  WaitEvents w(wait);
   uint64_t *pair = nullptr;
   if (profile && profile->ticks) {
     if (profile->launches.size() < profile->capacity) {
@@ -797,7 +816,7 @@ void List::launch(ze_kernel_handle_t k, std::initializer_list<Arg> args, uint32_
       ++profile->dropped;
     }
   }
-  ZE_CHECK(zeCommandListAppendLaunchKernel(list_, k, &g, signal, (uint32_t)w.size(), w.empty() ? nullptr : w.data()));
+  ZE_CHECK(zeCommandListAppendLaunchKernel(list_, k, &g, signal, (uint32_t)wait.size(), w.data));
   if (!in_order_ && (!together_ || trace_ || pair)) barrier();
   if (pair) timestamp(pair + 1);
   const bool tracing = trace_ && trace_names_.size() + 1 < trace_cap_;
@@ -828,9 +847,8 @@ void List::trace(uint64_t *ts, size_t cap) {
 void List::copy(void *dst, const void *src, size_t bytes, ze_event_handle_t signal,
                 std::initializer_list<ze_event_handle_t> wait) {
   ONE_USER;
-  std::vector<ze_event_handle_t> w(wait);
-  ZE_CHECK(zeCommandListAppendMemoryCopy(list_, dst, src, bytes, signal, (uint32_t)w.size(),
-                                         w.empty() ? nullptr : w.data()));
+  WaitEvents w(wait);
+  ZE_CHECK(zeCommandListAppendMemoryCopy(list_, dst, src, bytes, signal, (uint32_t)wait.size(), w.data));
   if (!in_order_) barrier();
 }
 
@@ -868,8 +886,8 @@ void List::fill(void *dst, const void *pattern, size_t pattern_size, size_t byte
 
 void List::wait(std::initializer_list<ze_event_handle_t> events) {
   ONE_USER;
-  std::vector<ze_event_handle_t> w(events);
-  ZE_CHECK(zeCommandListAppendWaitOnEvents(list_, (uint32_t)w.size(), w.data()));
+  WaitEvents w(events);
+  ZE_CHECK(zeCommandListAppendWaitOnEvents(list_, (uint32_t)events.size(), w.data));
 }
 
 void List::signal(ze_event_handle_t e) {
@@ -944,7 +962,6 @@ void List::execute_part(uint32_t part) {
   if (p.submitted) ZE_CHECK(zeFenceReset(p.fence));
   ZE_CHECK(zeCommandQueueExecuteCommandLists(queue_, 1, &p.list, p.fence));
   p.submitted = true;
-  if (part == 0) submitted_ = true;
 }
 
 bool Runtime::peer_candidate(uint32_t a, uint32_t b) const {
@@ -1014,11 +1031,10 @@ bool Runtime::peer_access(uint32_t a, uint32_t b, Library *lib, std::string *why
   auto run_list = [&](List &peer, const std::string &tag) -> bool {
     ze_result_t r = zeCommandListClose(peer.list_);
     if (!check_peer_probe(r, tag + "zeCommandListClose", why)) return false;
-    r = zeCommandQueueExecuteCommandLists(peer.queue_, 1, &peer.list_, peer.fence_);
+    r = zeCommandQueueExecuteCommandLists(peer.queue_, 1, &peer.list_, peer.parts_.front().fence);
     if (!check_peer_probe(r, tag + "zeCommandQueueExecuteCommandLists", why)) return false;
-    peer.submitted_ = true;
-    peer.parts_[0].submitted = true;
-    r = zeFenceHostSynchronize(peer.fence_, kListWaitNs);
+    peer.parts_.front().submitted = true;
+    r = zeFenceHostSynchronize(peer.parts_.front().fence, kListWaitNs);
     if (!check_peer_probe(r, tag + "zeFenceHostSynchronize", why, true)) return false;
     return true;
   };
@@ -1145,8 +1161,6 @@ void List::reset_list() {
     }
     ZE_CHECK(zeCommandListReset(p.list));
     list_ = p.list;
-    fence_ = p.fence;
-    submitted_ = false;
     together_ = false;
   }
 }
@@ -1170,7 +1184,8 @@ void *Runtime::carve(uint32_t card, size_t bytes, size_t align) {
   const size_t end = offset + bytes;
   if (end > b.backed) {
     const size_t n = (end - b.backed + b.page - 1) / b.page * b.page;
-    vm_map(b.base + b.backed, n, vm_create(card, n));
+    Extent next{b.base + b.backed, card, n, nullptr};
+    restore(next);
     b.backed += n;
   }
   b.used = end;
@@ -1205,8 +1220,14 @@ void Runtime::retire(const Extent &part) {
 }
 
 void Runtime::restore(Extent &part) {
-  part.handle = vm_create(part.dev, part.bytes);
-  if (part.va) vm_map(part.va, part.bytes, part.handle);
+  auto handle = vm_create(part.dev, part.bytes);
+  try {
+    if (part.va) vm_map(part.va, part.bytes, handle);
+  } catch (...) {
+    if (!queue_stuck()) retire({nullptr, part.dev, part.bytes, handle});
+    throw;
+  }
+  part.handle = handle;
 }
 
 }  // namespace engine::ze

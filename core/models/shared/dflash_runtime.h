@@ -234,31 +234,32 @@ void df_load_card(DflashCardBuffers &D, const DflashFile &file, const DflashShap
   const size_t ring = (size_t)slots * s.ring_len() * kd * sizeof(uint16_t);
   if (!c && s.selector_rank)
     D.projection = dev16(file.tensor("candidate_selector.hidden_projection.weight", size_t(s.selector_rank) * E));
-  D.fc = dev16(file.tensor("fc.weight", (size_t)E * feat_dim));
-  D.hnorm = devf(file.tensor("hidden_norm.weight", E));
-  D.norm = devf(file.tensor("norm.weight", E));
+  auto tensor = [&](const std::string &name, size_t n) { return file.tensor(name, n, c + 1 == C); };
+  D.fc = dev16(tensor("fc.weight", (size_t)E * feat_dim));
+  D.hnorm = devf(tensor("hidden_norm.weight", E));
+  D.norm = devf(tensor("norm.weight", E));
   for (uint32_t l = 0; l < s.layers; l++) {
     auto &Ly = D.layers[l];
     const std::string p = "layers." + std::to_string(l) + ".";
-    Ly.in_norm = devf(file.tensor(p + "input_layernorm.weight", E));
-    Ly.post_norm = devf(file.tensor(p + "post_attention_layernorm.weight", E));
-    Ly.qn = devf(file.tensor(p + "self_attn.q_norm.weight", s.head_dim));
-    Ly.kn = devf(file.tensor(p + "self_attn.k_norm.weight", s.head_dim));
+    Ly.in_norm = devf(tensor(p + "input_layernorm.weight", E));
+    Ly.post_norm = devf(tensor(p + "post_attention_layernorm.weight", E));
+    Ly.qn = devf(tensor(p + "self_attn.q_norm.weight", s.head_dim));
+    Ly.kn = devf(tensor(p + "self_attn.k_norm.weight", s.head_dim));
     Ly.qkv = dev16(concat_bf16(
-        {slice_rows(file.tensor(p + "self_attn.q_proj.weight", (size_t)s.heads * s.head_dim * E), E, c * qd, qd),
-         slice_rows(file.tensor(p + "self_attn.k_proj.weight", (size_t)s.kv_heads * s.head_dim * E), E, c * kd, kd),
-         slice_rows(file.tensor(p + "self_attn.v_proj.weight", (size_t)s.kv_heads * s.head_dim * E), E, c * kd, kd)}));
-    Ly.o = dev16(slice_cols(file.tensor(p + "self_attn.o_proj.weight", (size_t)E * s.heads * s.head_dim), E,
+        {slice_rows(tensor(p + "self_attn.q_proj.weight", (size_t)s.heads * s.head_dim * E), E, c * qd, qd),
+         slice_rows(tensor(p + "self_attn.k_proj.weight", (size_t)s.kv_heads * s.head_dim * E), E, c * kd, kd),
+         slice_rows(tensor(p + "self_attn.v_proj.weight", (size_t)s.kv_heads * s.head_dim * E), E, c * kd, kd)}));
+    Ly.o = dev16(slice_cols(tensor(p + "self_attn.o_proj.weight", (size_t)E * s.heads * s.head_dim), E,
                             (size_t)s.heads * s.head_dim, c * qd, qd));
     Ly.gu = dev16(concat_bf16(
-        {slice_rows(file.tensor(p + "mlp.gate_proj.weight", (size_t)s.ff * E), E, (size_t)c * D.ff, D.ff),
-         slice_rows(file.tensor(p + "mlp.up_proj.weight", (size_t)s.ff * E), E, (size_t)c * D.ff, D.ff)}));
+        {slice_rows(tensor(p + "mlp.gate_proj.weight", (size_t)s.ff * E), E, (size_t)c * D.ff, D.ff),
+         slice_rows(tensor(p + "mlp.up_proj.weight", (size_t)s.ff * E), E, (size_t)c * D.ff, D.ff)}));
     Ly.down =
-        dev16(slice_cols(file.tensor(p + "mlp.down_proj.weight", (size_t)E * s.ff), E, s.ff, (size_t)c * D.ff, D.ff));
-    Ly.abase = devf(file.tensor(p + "attention_conv.base_kernel", conv_base));
-    Ly.akp = dev16(file.tensor(p + "attention_conv.kernel_projection.weight", (size_t)kp_dim * E));
-    Ly.mbase = devf(file.tensor(p + "mlp_conv.base_kernel", conv_base));
-    Ly.mkp = dev16(file.tensor(p + "mlp_conv.kernel_projection.weight", (size_t)kp_dim * E));
+        dev16(slice_cols(tensor(p + "mlp.down_proj.weight", (size_t)E * s.ff), E, s.ff, (size_t)c * D.ff, D.ff));
+    Ly.abase = devf(tensor(p + "attention_conv.base_kernel", conv_base));
+    Ly.akp = dev16(tensor(p + "attention_conv.kernel_projection.weight", (size_t)kp_dim * E));
+    Ly.mbase = devf(tensor(p + "mlp_conv.base_kernel", conv_base));
+    Ly.mkp = dev16(tensor(p + "mlp_conv.kernel_projection.weight", (size_t)kp_dim * E));
     Ly.rk = static_cast<uint16_t *>(upload(nullptr, ring));
     Ly.rv = static_cast<uint16_t *>(upload(nullptr, ring));
   }

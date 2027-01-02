@@ -54,7 +54,6 @@ struct ArchProfile {
   bool supports_chunked_wy = false;
 
   bool is_hpg() const { return family == ArchFamily::xe_hpg; }
-  bool is_xe2() const { return family == ArchFamily::xe2; }
 };
 
 ArchProfile build_arch_profile(uint32_t ip_version, uint32_t device_id = 0, bool apply_env_overrides = true);

@@ -39,7 +39,7 @@ int main() {
   EXPECT(ze::format_ip_version(0).empty(), "format 0 empty");
 
   const ze::ArchProfile b60 = ze::build_arch_profile(make_ip(20, 1, 0), 0xe211, false);
-  EXPECT(b60.is_xe2() && !b60.is_hpg(), "B60 family flags");
+  EXPECT(b60.family == ze::ArchFamily::xe2 && !b60.is_hpg(), "B60 family flags");
   EXPECT(b60.vector_sg == 16 && b60.xmx_sg == 16 && b60.dpas_m == 8 && b60.dpas_k == 16, "B60 geometry");
   EXPECT(b60.has_block2d && b60.has_tf32_xmx && !b60.has_dpas_first_wa, "B60 ISA caps");
   EXPECT(b60.host_flag_polling && !b60.writeback_mapping && b60.copy_2d_arena, "B60 quirks");
@@ -49,13 +49,13 @@ int main() {
          "B60 no HPG flags");
 
   const ze::ArchProfile b580 = ze::build_arch_profile(make_ip(20, 2, 0), 0xe20b, false);
-  EXPECT(b580.is_xe2() && !b580.prefer_qgemm_wide && !b580.prefer_qgemm_down_bands, "B580 tuning");
+  EXPECT(b580.family == ze::ArchFamily::xe2 && !b580.prefer_qgemm_wide && !b580.prefer_qgemm_down_bands, "B580 tuning");
   EXPECT(b580.supports_chunked_wy && !b580.prefer_single_sg_matvec_bf16 && !b580.prefer_simd16_bf16_mv &&
              !b580.prefer_packed_gemm,
          "B580 supports chunked WY");
 
   const ze::ArchProfile acm = ze::build_arch_profile(make_ip(12, 55, 8), 0x56a0, false);
-  EXPECT(acm.is_hpg() && !acm.is_xe2(), "ACM family flags");
+  EXPECT(acm.is_hpg() && acm.family == ze::ArchFamily::xe_hpg, "ACM family flags");
   EXPECT(acm.vector_sg == 16 && acm.xmx_sg == 8 && acm.dpas_m == 8 && acm.dpas_k == 16, "ACM geometry");
   EXPECT(!acm.has_block2d && !acm.has_tf32_xmx && acm.has_dpas_first_wa, "ACM ISA caps");
   EXPECT(!acm.host_flag_polling && acm.writeback_mapping && !acm.copy_2d_arena, "ACM quirks");

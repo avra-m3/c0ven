@@ -30,7 +30,7 @@ from engine.models.qwen_checkpoint import checkpoint, router_width
 from engine.models.shared.banks import BankLayout, ExpertBank
 from engine.models.shared.dflash import DflashTensors, find_dflash_dir
 from engine.models.shared.groups import Group, group_of_card, page_classes_of, plan_groups, rank_widths
-from engine.models.shared.open_config import build_open_config
+from engine.models.shared.open_config import TensorView, build_open_config
 from engine.safetensors import is_safetensors
 
 CPU_WORKERS = 16
@@ -657,19 +657,18 @@ def open_from_plan(
     """Build the ABI config for `mp` and `options`. A served model supplies its tensor offsets and splits;
     the mock has none. `replan` retains only the metadata needed to size new targets.
     `draft` is the optional drafter path. `ENGINE_CPU_WORKERS` overrides `cpu_workers`."""
-    tensors = (
-        tuple(
+
+    def inspect() -> tuple[Tensor, ...]:
+        return tuple(
             Tensor(t.name, t.ggml_type, t.shard - 1, t.offset, t.nbytes, t.shape, split_of(t.name), t.layer)
             for t in table.tensors
         )
-        if served
-        else ()
-    )
+
     limit = mp.ordinary_host_limit if options.hugetlb_pool is not None else None
     config = build_open_config(
         mp,
         shard_paths=tuple(str(p) for p in table.shard_paths),
-        tensors=tensors,
+        tensors=TensorView(inspect) if served else (),
         eos_ids=table.eos_ids,
         vocab_size=table.vocab,
         deterministic=deterministic,

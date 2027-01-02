@@ -32,9 +32,9 @@ PLAN_32K = {
     "reserve_per_sequence": 317677568,
     "reserve_per_card": 317677568,
     "free_per_card": 17833035766,
-    "experts_cached": 17019,
+    "experts_cached": 16992,
     "experts_total": 24576,
-    "arena_bytes": 15464644800,
+    "arena_bytes": 15519897600,
     "streamed_kv_bytes": 0,
     "checkpoint_bytes": 947257344,
     "pages": 8192,
@@ -50,8 +50,8 @@ GOLDEN = [
             "reserve_per_sequence": 504848384,
             "reserve_per_card": 504848384,
             "free_per_card": 16831121398,
-            "experts_cached": 15983,
-            "arena_bytes": 17584715200,
+            "experts_cached": 15936,
+            "arena_bytes": 17680896000,
             "streamed_kv_bytes": 3422552064,
             "pages": 65536,
             "kv_resident_cells": 32768,
@@ -65,8 +65,8 @@ GOLDEN = [
             "working_per_card": 2640217866,
             "reserve_per_card": 1270710272,
             "free_per_card": 16798214134,
-            "experts_cached": 15949,
-            "arena_bytes": 17654292800,
+            "experts_cached": 15936,
+            "arena_bytes": 17680896000,
             "pages": 32768,
         },
     ),
@@ -78,8 +78,8 @@ GOLDEN = [
             "reserve_per_sequence": 504848384,
             "reserve_per_card": 2019393536,
             "free_per_card": 14287923190,
-            "experts_cached": 13355,
-            "arena_bytes": 22962654400,
+            "experts_cached": 13344,
+            "arena_bytes": 22985164800,
             "streamed_kv_bytes": 13690208256,
             "pages": 262144,
             "kv_resident_cells": 32768,
@@ -94,8 +94,8 @@ GOLDEN = [
             "reserve_per_sequence": 344416256,
             "reserve_per_card": 688832512,
             "free_per_card": 18175456246,
-            "experts_cached": 17372,
-            "arena_bytes": 14742265600,
+            "experts_cached": 17328,
+            "arena_bytes": 14832307200,
             "streamed_kv_bytes": 1711276032,
             "pages": 32768,
             "kv_resident_cells": 32768,
@@ -108,8 +108,8 @@ GOLDEN = [
             "working_per_card": 2856224522,
             "reserve_per_card": 1270710272,
             "free_per_card": 16582207478,
-            "experts_cached": 15726,
-            "arena_bytes": 18110640000,
+            "experts_cached": 15696,
+            "arena_bytes": 18172032000,
             "streamed_kv_bytes": 3422552064,
             "pages": 65536,
             "kv_resident_cells": 32768,
@@ -126,8 +126,8 @@ GOLDEN = [
             "reserve_per_sequence": 634986496,
             "reserve_per_card": 634986496,
             "free_per_card": 15029944832,
-            "experts_cached": 6356,
-            "arena_bytes": 37285408000,
+            "experts_cached": 6336,
+            "arena_bytes": 37326336000,
             "checkpoint_bytes": 944308224,
         },
     ),
@@ -154,8 +154,8 @@ GOLDEN = [
         | {
             "working_per_card": 570077184,
             "free_per_card": 19821387520,
-            "experts_cached": 19073,
-            "arena_bytes": 11261339200,
+            "experts_cached": 19056,
+            "arena_bytes": 11296128000,
             "checkpoint_bytes": 0,
         },
     ),
@@ -169,13 +169,13 @@ GOLDEN_ROWS = [
     ("working memory per card (estimate)", "3,373,172,490 B (3.14 GiB)"),
     ("reserve per sequence per card", "504,848,384 B (0.47 GiB)"),
     ("free for experts per card", "16,831,121,398 B (15.68 GiB)"),
-    ("experts cached", "15,983 of 24,576"),
-    ("host arena", "17,584,715,200 B (16.38 GiB)"),
+    ("experts cached", "15,936 of 24,576"),
+    ("host arena", "17,680,896,000 B (16.47 GiB)"),
     ("streamed KV", "3,422,552,064 B (3.19 GiB)"),
     ("checkpoints", "8 x 118,407,168 B"),
-    ("pinned host memory", "21,954,524,608 B (20.45 GiB)"),
+    ("pinned host memory", "22,050,705,408 B (20.54 GiB)"),
     ("n-gram table", "28,800,138,240 B (26.82 GiB), read from the file"),
-    ("host memory with working set (estimate)", "25,175,750,080 B (23.45 GiB)"),
+    ("host memory with working set (estimate)", "25,271,930,880 B (23.54 GiB)"),
     ("KV pages", "65,536 of 4 cells"),
 ]
 
@@ -184,11 +184,11 @@ GOLDEN_FIT = {
     "fit_card1": "Arc_Pro_B60,22.71GiB,IP_20.1.0,20_Xe_cores,PCIe_4.0_x8/22.71GiB/-",
     "fit_experts": "-/332/389",
     "fit_working": "-/3.14GiB/3.14GiB",
-    "fit_mem_available": "64.00GiB/23.45GiB/1.00GiB",
+    "fit_mem_available": "64.00GiB/23.54GiB/1.00GiB",
     "fit_memory_max": "-/-/-",
     "fit_ram_max": "-/-/-",
-    "fit_arena": "-/16.38GiB/13.00GiB",
-    "fit_pinned": "-/20.45GiB/-",
+    "fit_arena": "-/16.47GiB/13.00GiB",
+    "fit_pinned": "-/20.54GiB/-",
     "fit_swap": "8.00GiB,cgroup:-/-/-",
     "fit_memlock": "unlimited/-/-",
     "fit_cpu": "Test_CPU,32_CPUs,16_cores,quota:none/16_workers_by_cores/16_workers",
@@ -237,9 +237,7 @@ def test_qwen4exps_fit_report_is_what_it_was():
         checkpoints=8,
         experts_cached=389,
         vram_used=(),
-        vram_free=(),
         host_pinned=13 * GIB,
-        timing_fd=-1,
         version="t",
         host_read_bytes_per_s=32.7e9,
         loader_threads=8,
@@ -534,9 +532,7 @@ def test_the_report_after_a_load_holds_the_tiers(monkeypatch: pytest.MonkeyPatch
         checkpoints=0,
         experts_cached=40,
         vram_used=(),
-        vram_free=(),
         host_pinned=GIB,
-        timing_fd=-1,
         version="t",
     )
     rows = {r.key: r for r in report(the_host, [card, card], p, 2, facts)[0]}
@@ -576,6 +572,13 @@ def test_flash_next_only_allocates_the_ring_when_experts_spill():
     assert sum(cold.tiers.ssd) > 0
     for v, h, s in zip(cold.tiers.vram, cold.tiers.arena, cold.tiers.ssd, strict=True):
         assert v + h + s == m.experts // m.layers
+
+
+def test_exact_piece_memlock_excludes_trimmed_alignment_padding():
+    model = model_memory(TABLE)
+    opts = plan_options(host_memory=100 * GIB, hugetlb_pool=0)
+    assert not plan(model, replace(opts, arena_memlock=GIB - 1)).arena_bytes
+    assert 0 < plan(model, replace(opts, arena_memlock=GIB)).arena_bytes <= GIB
 
 
 @pytest.mark.parametrize("pieces", [0, 3])
@@ -665,6 +668,72 @@ def test_rank_slices_round_each_bank_before_the_next():
         replace(model, rank_slot_bytes=((1,), (1, 2)))
     with pytest.raises(ValueError, match="coupled"):
         replace(model, uniform_cache=True)
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("stage", [20 * MIB, 21 * MIB])
+def test_cache_can_be_cheaper_than_staging(grouped: bool, stage: int):
+    m = three_tiers(
+        uniform_cache=True,
+        staging_per_uncached=stage,
+        groups=((0, 1),) if grouped else (),
+        group_layers=((0, 4),) if grouped else (),
+    )
+    budget = 3 * GIB + 2000 * MIB
+    full = replace(options(None), usable_vram=budget)
+    p = plan(m, full)
+    assert p.experts_cached == m.experts
+    assert not p.prompt_staging_per_card
+    with pytest.raises(PlanError, match="prompt staging"):
+        plan(m, replace(full, usable_vram=budget - 1))
+    if stage > 20 * MIB:
+        with pytest.raises(PlanError, match="--experts"):
+            plan(m, replace(full, experts_per_layer=99))
+
+
+@pytest.mark.parametrize("ranked", [False, True])
+def test_full_cache_still_rejects_more_experts_than_the_bank(ranked: bool):
+    m = three_tiers(uniform_cache=True, staging_per_uncached=2 * MIB, ssd_tier=False)
+    if ranked:
+        m = replace(m, rank_slot_bytes=tuple((size // 2, size // 2) for size in m.expert_sizes))
+    opts = replace(options(None), usable_vram=8 * GIB, experts_per_layer=100)
+    full = plan(m, opts)
+    assert full.experts_cached == m.experts
+    assert full.prompt_staging_per_card == 0
+    assert full.arena_bytes == 0
+    with pytest.raises(PlanError, match="--experts must be between 0 and 100"):
+        plan(m, replace(opts, experts_per_layer=200))
+
+
+def test_uniform_plan_counts_only_whole_cache_columns():
+    m = three_tiers(uniform_cache=True, staging_per_uncached=2 * MIB, ssd_tier=False)
+    p = plan(m, options(None))
+    width = (GIB - 100 * 2 * MIB) // (18 * MIB)
+    assert p.experts_cached == width * 4
+    assert p.prompt_staging_per_card == (100 - width) * 2 * MIB
+    assert p.arena_bytes == (100 - width) * 40 * MIB
+
+
+def test_ranked_cache_uses_the_shared_staging_rate_when_no_card_overrides_it():
+    model = replace(
+        bank_ledger((32, 32)),
+        cards=2,
+        uniform_cache=True,
+        rank_slot_bytes=((MIB // 4, 3 * MIB // 4), (MIB // 2, 3 * MIB // 2)),
+        ssd_tier=False,
+    )
+    opts = replace(options(None), cards=2, usable_vram=24 * MIB, card_vram=(24 * MIB, 58 * MIB), vm_blocks=(MIB, MIB))
+    # Rank 1 fits 25 columns without staging. At 24, 54 MiB of weights and 4 MiB of staging fit exactly.
+    assert plan(model, opts).experts_cached == 50
+    scalar = replace(model, staging_per_uncached=MIB // 2)
+    cards = replace(model, uniform_cache=False, card_staging_per_uncached=(MIB // 2,) * 2)
+    p = plan(scalar, opts)
+    assert p == plan(cards, opts)
+    assert p.experts_cached == 48
+    assert p.prompt_staging_per_card == 4 * MIB
+    assert p.arena_bytes == 24 * MIB
+    with pytest.raises(ValueError, match="staging"):
+        replace(model, card_staging_per_uncached=(MIB,))
 
 
 def test_smaller_common_cache_must_still_fit_both_staging_slots():

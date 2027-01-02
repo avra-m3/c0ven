@@ -72,9 +72,6 @@ static inline void sg_write_f32_2(__global float *p, float2 v) {
   intel_sub_group_block_write2((__global uint *)p, as_uint2(v));
 }
 
-// Device core-clock counter (cl_khr_kernel_clock), provided by IGC's runtime library.
-ulong __attribute__((overloadable)) clock_read_device(void);
-
 // f32 to bf16, rounding to nearest even, NaN kept quiet (ggml's GGML_FP32_TO_BF16).
 static inline ushort f32_to_bf16(float f) {
   uint u = as_uint(f);

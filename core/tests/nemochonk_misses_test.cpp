@@ -72,8 +72,7 @@ void check(CpuExperts &cpu, DiskBacking &disk, bool split, uint32_t cut = 0) {
   std::fill(output.begin(), output.end(), -7.f);
   service.submit(layer, jobs, 2);
   const auto stats = split ? service.execute(x.data(), output.data()).get() : service.compute(x.data(), output.data());
-  EXPECT(stats.disk_experts == 2 && stats.host_experts == 1 && stats.disk_bytes == 2 * bytes,
-         "miss grouping or read amplification");
+  EXPECT(stats.disk_bytes == 2 * bytes, "each distinct disk expert is read once");
   const size_t batches = disk.capacity() == 1 ? 2 : 1;
   EXPECT(stats.disk.size() == batches && stats.cpu.size() == batches + 1, "disk batches and one host batch");
   for (size_t i = 0; i < output.size(); ++i)

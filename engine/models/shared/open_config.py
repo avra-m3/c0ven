@@ -6,7 +6,9 @@ package for a model architecture.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from collections.abc import Callable, Sequence
+from functools import cached_property
+from typing import TYPE_CHECKING, overload
 
 from engine.api.interface import OpenConfig, Tensor
 from engine.memory_plan import ARENA_PIECE
@@ -16,11 +18,32 @@ if TYPE_CHECKING:
     from engine.memory_plan import MemoryPlan
 
 
+class TensorView(Sequence[Tensor]):
+    """Build the inspection table once, on first access. Propagate errors from the loader."""
+
+    def __init__(self, load: Callable[[], tuple[Tensor, ...]]) -> None:
+        self._load = load
+
+    @cached_property
+    def _items(self) -> tuple[Tensor, ...]:
+        return self._load()
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    @overload
+    def __getitem__(self, index: int) -> Tensor: ...
+    @overload
+    def __getitem__(self, index: slice) -> tuple[Tensor, ...]: ...
+    def __getitem__(self, index: int | slice) -> Tensor | tuple[Tensor, ...]:
+        return self._items[index]
+
+
 def build_open_config(
     mp: MemoryPlan,
     *,
     shard_paths: tuple[str, ...],
-    tensors: tuple[Tensor, ...],
+    tensors: Sequence[Tensor],
     eos_ids: tuple[int, ...],
     vocab_size: int,
     deterministic: bool,

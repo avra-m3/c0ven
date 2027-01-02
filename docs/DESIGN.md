@@ -397,7 +397,7 @@ during a change.
 | Where | What it holds |
 | --- | --- |
 | Each card's VRAM (device allocations and mapped physical blocks) | The card's share of its layers' weights and of each cached expert, its KV pages, draft KV and state heads, its buffers and recorded lists |
-| Pinned host memory (`zeMemAllocHost`) | Each card's streamed target K and V (or small staging buffers when streamed KV lives in reserved huge pages), checkpoints (or a single bounce buffer when checkpoints live in reserved huge pages), what both cards or the CPU read (step plans, the misses' jobs and answers, one-row exchanges and multi-row/prompt/vision exchanges without peer access, [ADR-0080](adr/0080-peer-exchanges-fall-back-to-host-memory.md), the step's n-gram rows, the cards' candidates), and the Qwen image encoder's weights (two stages with [ADR-0099](adr/0099-vision-in-spare-pages.md)) |
+| Pinned host memory (`zeMemAllocHost`) | Each card's streamed target K and V (or small staging buffers when streamed KV lives in reserved huge pages), checkpoints (or one slot-sized bounce buffer when checkpoints live in reserved huge pages), what both cards or the CPU read (step plans, the misses' jobs and answers, one-row exchanges and multi-row/prompt/vision exchanges without peer access, [ADR-0080](adr/0080-peer-exchanges-fall-back-to-host-memory.md), the step's n-gram rows, the cards' candidates), and the Qwen image encoder's weights (two stages with [ADR-0099](adr/0099-vision-in-spare-pages.md)) |
 | Reserved huge pages (`HostPool`, `--hugepages`) | Host pools own the `MAP_HUGETLB` slabs, in priority order: the expert arena ([ADR-0066](adr/0066-the-arena-may-take-reserved-huge-pages.md)), the n-gram table or row cache ([ADR-0070](adr/0070-the-ngram-table-takes-the-huge-pages-the-arena-leaves.md)), target streamed KV, conversation checkpoints ([ADR-0093](adr/0093-hugetlb-host-pool.md)), then optional image weights. KV, checkpoint and image slabs are never imported into Level Zero; they stream through small `zeMemAllocHost` staging and bounce buffers |
 | The expert arena: the engine's own memory, from `mmap` in 1 GiB pieces, in huge pages while the host keeps free 2 MiB blocks; with `--hugepages`, in the host's reserved huge pages while they last ([ADR-0066](adr/0066-the-arena-may-take-reserved-huge-pages.md)) | Every expert no card caches, each in one place. The CPU reads it for misses and copies from it for short prompt chunks, and the copy engines read it in place for longer chunks and swaps. The driver cannot move this memory under the host's reclaim, and it counts against the engine's cgroup ([ADR-0035](adr/0035-the-arena-in-the-engines-own-memory.md); [Quick start](../README.md#4-start-the-server)) |
 | RAM | The n-gram rows already read, in a cache of 1,048,576 rows; or the whole n-gram table, when the host has room for it ([ADR-0057](adr/0057-the-engine-reads-the-host-it-runs-on.md)). With `--hugepages` and `--ngram-ram auto`, the reserved huge pages the arena leaves at its largest hold the table, its first part when the rest fits the host's memory, or else a cache of as many rows as they hold ([ADR-0070](adr/0070-the-ngram-table-takes-the-huge-pages-the-arena-leaves.md)) |
@@ -483,7 +483,8 @@ weights in RAM, so a wake reads only the cards' part of the model again
 
 The core keeps its last 4,096 timing records, one for each prompt piece, decode step or draft round, with its rows
 and the experts the CPU computed, and one for the draft pass after a plan's step or round (rows 0). `engine_read_timing` takes them out. The core stores only these small binary
-records. Python adds them up and formats them.
+records. Python adds the times for each queued plan and keeps a bounded history for tools
+([ADR-0147](adr/0147-drain-timing.md)).
 
 The core also keeps counters since open, `engine_stats` in [`include/engine_api.h`](../include/engine_api.h): plans
 and the engine thread's time in them; prompt chunks and windowed pieces with their rows and time; decode steps that
@@ -568,9 +569,6 @@ estimates. The protocol's
 `PP` and `DONE` lines carry each request's prompt and decode times.
 
 `Options::trace` in the core times every kernel of a prompt chunk's or a decode step's lists, for tests and tools.
-
-`tools/attach.py` reads a shared timing region that no backend provides yet, so it cannot attach to a running engine
-([ADR-0027](adr/0027-the-c-abi-as-the-core-was-optimised.md), item 10).
 
 In a container, `gdb` can debug the engine only when it starts it, unless the container has `CAP_SYS_PTRACE` or
 `ptrace_scope` is 0. Debugging kernels on the card, with Intel's GDB through Level Zero's debug API, needs the

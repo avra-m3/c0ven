@@ -215,7 +215,7 @@ struct StepStats {
 
 struct NgramStats {
   uint64_t rows = 0;    // rows asked for
-  uint64_t hits = 0;    // served by the cache
+  uint64_t hits = 0;    // served by the RAM table or its row cache
   uint64_t reads = 0;   // read from the SSD
 };
 

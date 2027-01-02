@@ -1,5 +1,6 @@
 // CPU-only. Run --hugetlb-1g separately with --ulimit memlock=-1:-1.
 #include "cpu/arena.h"
+#include "util/host_pool.h"
 
 #include <unistd.h>
 
@@ -74,6 +75,28 @@ void growth() {
   throw std::runtime_error("oversized allocation accepted");
 }
 
+void loan() {
+  engine::HostPool next;
+  Arena output(huge, Policy::ordinary, 0, &next);
+  uint8_t *address;
+  {
+    engine::HostPool old;
+    Arena input(huge, Policy::ordinary, 0, &old);
+    address = input.allocate(huge);
+    *address = 7;
+    {
+      Arena aborted(huge, Policy::ordinary, 0, &next);
+      (void)aborted.borrow(input, 0);
+      check(aborted.remaining() == huge, "loan inherited the old cursor");
+    }
+    check(*address == 7, "rollback released the source");
+    auto commit = output.borrow(input, 0);
+    check(output.allocate(256) == address && output.remaining() == huge - 256, "loan lost its address");
+    commit();
+  }
+  check(*address == 7 && output.allocate(huge - 256) == address + 256, "source released the adopted piece");
+}
+
 void probe(const char *name, Policy policy, uint64_t bytes, unsigned count, uint64_t budget = 0) {
   std::fprintf(stderr, "arena_test: %s\n", name);
   const long page = sysconf(_SC_PAGESIZE);
@@ -117,6 +140,7 @@ int main(int argc, char **argv) try {
     check(argc == 1, "usage: arena_test [--hugetlb-1g]");
     piece_budget();
     growth();
+    loan();
     probe("direct THP", Policy::request_thp, huge, 1);
     probe("ordinary rollover", Policy::ordinary, huge, 2);
     probe("budgeted THP", Policy::thp, huge, 1);

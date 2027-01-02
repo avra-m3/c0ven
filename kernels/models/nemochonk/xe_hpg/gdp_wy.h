@@ -34,7 +34,7 @@ REQD_XMX_SG __kernel void p_gdp_wy_prep(__global const half *u16, uint nch, __gl
   __global const half *keys = u16 + (ulong)first * nch + (nvh + h) * GDN_K;
   __global const half *values = u16 + (ulong)first * nch + 2 * nvh * GDN_K + h * GDN_V;
   __global float *growth = gam + index * 2 * GDN_CHUNK;
-  __local float decay[64], beta[64], bw[64], lower[64][64], inverse[64][64];
+  __local float decay[64], beta[64], bw[64], lower[64][65], inverse[64][65];
   if (id < n) {
     decay[id] = exp(gb[(ulong)(first + id) * 2 * nvh + h]);
     beta[id] = gb[(ulong)(first + id) * 2 * nvh + nvh + h];
@@ -51,7 +51,8 @@ REQD_XMX_SG __kernel void p_gdp_wy_prep(__global const half *u16, uint nch, __gl
     bw[id] = prefix * beta[id];
   }
   const uint r = (sg_id() % 8) * 8;
-  for (uint j = (sg_id() / 8) * 32 + sg_lane(); j < (sg_id() / 8 + 1) * 32; j += 8) {
+  for (uint block = (sg_id() / 8) * 8; block <= r && r < n; block += 16) {
+    const uint j = block + sg_lane();
     const float8 dot = gdp_dot(keys, keys, nch, n, r, j);
     float p = 1;
     for (uint k = j + 1; k < r && k < n; ++k) p *= decay[k];
@@ -73,20 +74,24 @@ REQD_XMX_SG __kernel void p_gdp_wy_prep(__global const half *u16, uint nch, __gl
       inverse[i][id] = val;
     }
   barrier(CLK_LOCAL_MEM_FENCE);
-  if (r >= n) return;
-  for (uint c = id / 64 * 8 + sg_lane(); c < GDN_K + GDN_V; c += 16) {
-    const bool w = c < GDN_K;
-    const uint d = w ? c : c - GDN_K, width = w ? GDN_K : GDN_V;
-    float8 acc = 0;
-    for (uint k = 0; k <= r; k += 16) {
-      int8 a;
-      for (uint i = 0; i < 8; ++i)
-        a[i] = as_int(convert_half2(vload2(sg_lane(), inverse[r + i] + k)));
-      const int8 b = gdp_b((w ? keys : values) + d, nch, n, k, w ? bw : beta);
-      acc = xmx_dpas_f16_first(a, b, acc);
+  // Each sub-group takes one quarter of the columns in a short row tile and its long partner.
+  for (uint pass = 0; pass < 2; ++pass) {
+    const uint tile = sg_id() % 4, row = 8 * (pass ? 7 - tile : tile);
+    if (row >= n) continue;
+    for (uint c = sg_id() / 4 * 8 + sg_lane(); c < GDN_K + GDN_V; c += 32) {
+      const bool w = c < GDN_K;
+      const uint d = w ? c : c - GDN_K, width = w ? GDN_K : GDN_V;
+      float8 acc = 0;
+      for (uint k = 0; k <= row; k += 16) {
+        int8 a;
+        for (uint i = 0; i < 8; ++i)
+          a[i] = as_int(convert_half2(vload2(sg_lane(), inverse[row + i] + k)));
+        const int8 b = gdp_b((w ? keys : values) + d, nch, n, k, w ? bw : beta);
+        acc = xmx_dpas_f16_first(a, b, acc);
+      }
+      for (uint i = 0; i < 8 && row + i < n; ++i)
+        (w ? w16 : u_wy)[((ulong)h * wu_stride + first + row + i) * width + d] = convert_half(acc[i]);
     }
-    for (uint i = 0; i < 8 && r + i < n; ++i)
-      (w ? w16 : u_wy)[((ulong)h * wu_stride + first + r + i) * width + d] = convert_half(acc[i]);
   }
 }
 
@@ -140,13 +145,14 @@ REQD_XMX_SG __kernel void p_gdp_intra_raw(__global const half *u16, uint nch, __
   if (first >= total_steps) return;
   const uint n = min(64u, total_steps - first), r = sg_id() * 8, id = get_local_id(0);
   __local float decay[64];
-  __local half scores[64][64];
+  __local half scores[64][66];
   if (id < n) decay[id] = exp(gb[(ulong)(first + id) * 2 * nvh + h]);
   barrier(CLK_LOCAL_MEM_FENCE);
-  if (r >= n) return;
   __global const half *q = u16 + (ulong)first * nch + h * GDN_K;
   __global const half *delta = u_wy + ((ulong)h * wu_stride + first) * GDN_V;
-  for (uint j = sg_lane(); j < 64; j += 8) {
+  // Include the full last 16-column tile: DPAS reads the zeros above its diagonal.
+  for (uint block = 0; r < n && block <= (r | 15u); block += 8) {
+    const uint j = block + sg_lane();
     const float8 dot = gdp_dot(q, q + nvh * GDN_K, nch, n, r, j);
     float p = 1;
     for (uint k = j + 1; k < r; ++k) p *= decay[k];
@@ -155,20 +161,24 @@ REQD_XMX_SG __kernel void p_gdp_intra_raw(__global const half *u16, uint nch, __
       scores[r + i][j] = j <= r + i ? convert_half(dot[i] * p) : 0.0h;
     }
   }
-  sub_group_barrier(CLK_LOCAL_MEM_FENCE);
-  for (uint c = sg_lane(); c < GDN_V; c += 8) {
-    float8 acc = 0;
-    for (uint k = 0; k <= r; k += 16) {
-      int8 a;
-      for (uint i = 0; i < 8; ++i)
-        a[i] = as_int(vload2(sg_lane(), scores[r + i] + k));
-      acc = xmx_dpas_f16_first(a, gdp_b(delta + c, GDN_V, n, k, 0), acc);
-    }
-    for (uint i = 0; i < 8 && r + i < n; ++i) {
-      const uint step = first + r + i;
-      if (step % GDN_U == GDN_U - 1) {
-        const float prev = convert_float(raw16[((ulong)step * nvh + h) * GDN_V + c]);
-        raw[((ulong)(step / GDN_U) * nvh + h) * GDN_V + c] = (prev + acc[i]) * rsqrt((float)GDN_K);
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (uint pass = 0; pass < 2; ++pass) {
+    const uint tile = sg_id() % 4, row = 8 * (pass ? 7 - tile : tile);
+    if (row >= n) continue;
+    for (uint c = sg_id() / 4 * 8 + sg_lane(); c < GDN_V; c += 16) {
+      float8 acc = 0;
+      for (uint k = 0; k <= row; k += 16) {
+        int8 a;
+        for (uint i = 0; i < 8; ++i)
+          a[i] = as_int(vload2(sg_lane(), scores[row + i] + k));
+        acc = xmx_dpas_f16_first(a, gdp_b(delta + c, GDN_V, n, k, 0), acc);
+      }
+      for (uint i = 0; i < 8 && row + i < n; ++i) {
+        const uint step = first + row + i;
+        if (step % GDN_U == GDN_U - 1) {
+          const float prev = convert_float(raw16[((ulong)step * nvh + h) * GDN_V + c]);
+          raw[((ulong)(step / GDN_U) * nvh + h) * GDN_V + c] = (prev + acc[i]) * rsqrt((float)GDN_K);
+        }
       }
     }
   }
