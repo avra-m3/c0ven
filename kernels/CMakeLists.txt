@@ -109,5 +109,11 @@ foreach(type IQ2_S IQ3_XXS IQ3_S IQ4_XS IQ4_NL Q2_0 Q8_0 Q5_1 IQ2_XXS IQ2_XS IQ1
     engine_add_kernel_module(moe_${lower}_g${a} SOURCE kernels/quant/moe.cl
                              OPTIONS -DQTYPE=QT_${type} -DGROUP=${a} -I${CMAKE_SOURCE_DIR}/kernels/quant
                              ${hpg_opts})
+    if(type STREQUAL "MXFP4")
+      # Match the standalone activation's tanh rounding without changing split W1, W2 or the draft head.
+      engine_add_kernel_module(moe_mxfp4_w1_g${a} SOURCE kernels/quant/moe.cl
+                               OPTIONS -DQTYPE=QT_MXFP4 -DGROUP=${a} -DFULL_W1 -cl-mad-enable
+                                       -I${CMAKE_SOURCE_DIR}/kernels/quant)
+    endif()
   endforeach()
 endforeach()

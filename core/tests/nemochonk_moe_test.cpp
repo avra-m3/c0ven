@@ -507,7 +507,11 @@ bool Library::peer_access() {
 }
 bool Library::has_module(uint32_t, const std::string &) const { return true; }
 Module::~Module() = default;
-ze_kernel_handle_t Library::get(uint32_t, const std::string &, const std::string &name) {
+ze_kernel_handle_t Library::get(uint32_t, const std::string &module, const std::string &name) {
+  if (name == "moe_w1_act_a8")
+    EXPECT(module.starts_with(rt_.ncards() == 1 ? "moe_mxfp4_w1_g" : "moe_mxfp4_g"),
+           "wrong activation module: %s", module.c_str());
+  if (name == "moe_down_g") EXPECT(module.starts_with("moe_mxfp4_g"), "wrong W2 module: %s", module.c_str());
   kernel = name;
   return nullptr;
 }

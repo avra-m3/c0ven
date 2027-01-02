@@ -52,12 +52,13 @@ struct Experts::Scratch {
                 {input, width, rows, packed_in}, (rows * in_blocks + 3u) / 4u, 1, 1, 64);
     const void *grids = nullptr;
     const uint32_t local_wg = 16u * MOE_WG_ROWS / MOE_DOWN_ROWS(QT_MXFP4, largest);
-    const auto mod = "moe_mxfp4_g" + std::to_string(largest);
-    list.launch(lib.get(card, mod, "moe_w1_act_a8"),
+    const auto group = std::to_string(largest);
+    const auto *w1 = local_hidden == hidden ? "moe_mxfp4_w1_g" : "moe_mxfp4_g";
+    list.launch(lib.get(card, w1 + group, "moe_w1_act_a8"),
                 {cache, slot_stride, groups, num, local_hidden, in_blocks, uint64_t(0),
                  packed_in, width, in_stride, ranks, packed_h, grids},
                 local_hidden / MOE_WG_ROWS, count, 1, local_wg);
-    list.launch(lib.get(card, mod, "moe_down_g"),
+    list.launch(lib.get(card, "moe_mxfp4_g" + group, "moe_down_g"),
                 {cache, slot_stride, groups, num, width, h_blocks, slot_stride / 2,
                  packed_h, local_hidden, h_stride, output, grids},
                 width / MOE_WG_ROWS, count, 1, local_wg);
