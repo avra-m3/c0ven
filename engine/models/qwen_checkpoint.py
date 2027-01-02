@@ -16,6 +16,7 @@ from engine.api.interface import OpenConfig
 from engine.gguf_files import shard_identity
 from engine.models.qwen4exp.tensors import TOKEN_IDS, FileTensor, TensorTable, from_gguf
 from engine.models.qwen_vision import VisionShape
+from engine.models.shared.open_config import TensorView
 from engine.models.shared.packing import Array, Fields, Kind, Weight, bf16_chunks, cached_files, mapped, write_gguf
 from engine.safetensors import Index, Tensor, checkpoint_files, index_path, read_headers, read_index, read_json
 
@@ -419,9 +420,9 @@ class Checkpoint:
             (w.name, w.shape[::-1], int(w.kind)) for w in self.decoder
         ):
             raise ValueError(f"{path}: cached layout differs from the plan")
-        tensors = tuple(
-            replace(t, offset=stored.offset) for t, stored in zip(config.tensors, actual.tensors, strict=True)
-        )
+        planned = config.tensors
+        offsets = tuple(t.offset for t in actual.tensors)
+        tensors = TensorView(lambda: tuple(replace(t, offset=o) for t, o in zip(planned, offsets, strict=True)))
         if embedded_image:
 
             def build_image(root: Path) -> None:

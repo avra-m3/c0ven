@@ -155,10 +155,12 @@ class Rank:
 
 @dataclass(frozen=True, slots=True)
 class OpenConfig:
-    """What `open` is given: the files, the tensor table and the memory plan, all decided in Python."""
+    """What `open` is given: the files and the memory plan. The core reads its own tensor table."""
 
     shard_paths: tuple[str, ...]
-    tensors: tuple[Tensor, ...]
+    tensors: Sequence[Tensor]
+    """For inspection only. First access can reread the model headers and raise OSError or ValueError.
+    Keep the model files in place and unchanged while using this config."""
     slots: int
     max_context: int
     pages: int
