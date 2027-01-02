@@ -4,17 +4,13 @@
 #include <array>
 #include <algorithm>
 #include <atomic>
-#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
-#include <fstream>
-#include <sstream>
 #include <stdexcept>
 #include <string>
-#include <sys/mman.h>
 #include <sys/stat.h>
 #include <thread>
 
@@ -343,7 +339,7 @@ void Runtime::load_cards(bool first, Transition *tx) {
                first ? ", the arena with them" : "");
   reader_.reset();
   if (first && opt_.anon_arena) {
-    settle_arena();
+    arena_->settle();
     info_.host_read_bytes_per_s = tx ? tx->source.info_.host_read_bytes_per_s : measure_host_read();
   }
   record_passes();
@@ -443,102 +439,23 @@ void Runtime::wake() {
   info_.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
-// The host's free memory in blocks of 2 MiB or more, from /proc/buddyinfo: a line per zone, then the free blocks of
-// each order. All the memory there could be if the file cannot be read.
-static uint64_t free_huge_blocks() {
-  std::ifstream f("/proc/buddyinfo");
-  if (!f) return UINT64_MAX;
-  uint64_t bytes = 0;
-  const int huge_order = 9;
-  for (std::string line; std::getline(f, line);) {
-    std::istringstream words(line);
-    std::string node, id, zone, name;
-    words >> node >> id >> zone >> name;
-    uint64_t count;
-    for (int order = 0; words >> count; order++)
-      if (order >= huge_order) bytes += count * (4096ull << order);
+uint8_t *Runtime::arena_piece(uint64_t need) {
+  if (arena_) {
+    const auto n = arena_->pieces().size();
+    auto *p = arena_->allocate(need);
+    // Charge a new anonymous mapping before first touch. Loans and reserved pages are already covered.
+    if (arena_->pieces().size() != n && !host_pool_->contains(p)) rt_->charge_host(kArenaPiece);
+    return p;
   }
-  return bytes;
-}
-
-void Runtime::Unmap::operator()(void *map) const noexcept {
-  if (map) munmap(map, bytes);
-}
-
-// Large pieces reduce allocation and read overhead (docs/measurements/MEASUREMENTS.md).
-// Anonymous allocations use reserved huge pages first, then aligned process memory (ADR-0035).
-uint8_t *Runtime::arena_piece(uint64_t need, std::optional<bool> reserve) {
-  if (arena_left_ < need) {
-    const bool reserved_piece = reserve.value_or(
-        opt_.anon_arena && opt_.hugetlb_arena && anon_pieces_.size() < opt_.arena_huge_pieces);
-    void *reserved = reserved_piece ? host_pool_->alloc_arena_piece(kArenaPiece, anon_pieces_.size()) : nullptr;
-    if (reserved) {
-      arena_at_ = static_cast<uint8_t *>(reserved);
-      anon_pieces_.push_back({Mapping(nullptr, Unmap{0}), arena_at_, 0, false, true});
-    } else if (opt_.anon_arena) {
-      const uint64_t huge = 2ull << 20, bytes = kArenaPiece + huge;
-      rt_->charge_host(bytes);
-      void *m = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-      if (m == MAP_FAILED) throw std::runtime_error("anon_arena: mmap of a piece failed");
-      Mapping mapping(m, Unmap{bytes});
-      // Locked as the load fills it: a page the kernel swaps out drops the cards' userptr bindings of it, and a copy
-      // that faults it back in under reclaim can fail and reset the copy engine. A memory lock too small for it
-      // (Docker's default) stops the load, unless ENGINE_UNLOCKED_ARENA is set (docs/DEVELOPING.md).
-      if (mlock2(m, bytes, MLOCK_ONFAULT) != 0) {
-        const int e = errno;
-        if (!std::getenv("ENGINE_UNLOCKED_ARENA")) {
-          throw std::runtime_error(std::string("anon_arena: the arena cannot be locked in memory (mlock2: ") +
-                                   std::strerror(e) +
-                                   "); run the container with --ulimit memlock=-1:-1, or set ENGINE_UNLOCKED_ARENA=1 "
-                                   "to load it unlocked");
-        }
-        if (!arena_lock_errno_) arena_lock_errno_ = e;
-      }
-      arena_at_ = reinterpret_cast<uint8_t *>((reinterpret_cast<uintptr_t>(m) + huge - 1) & ~(huge - 1));
-      // The pieces that may take huge pages: settled at the first such piece, before any is filled.
-      if (!thp_settled_) {
-        const uint64_t blocks = free_huge_blocks();
-        huge_pieces_ = blocks > kKeepFreeHuge ? (blocks - kKeepFreeHuge) / kArenaPiece : 0;
-        thp_settled_ = true;
-      }
-      const bool in_huge = thp_pieces_++ < huge_pieces_;
-      anon_pieces_.push_back({std::move(mapping), arena_at_, 0, in_huge, false});
-      madvise(arena_at_, kArenaPiece, in_huge ? MADV_HUGEPAGE : MADV_NOHUGEPAGE);
-    } else {
-      arena_at_ = static_cast<uint8_t *>(rt_->alloc_host(kArenaPiece));
-    }
-    arena_left_ = kArenaPiece;
+  if (!need || need > kArenaPiece) throw std::invalid_argument("invalid pinned arena allocation");
+  if (pinned_left_ < need) {
+    pinned_at_ = static_cast<uint8_t *>(rt_->alloc_host(kArenaPiece));
+    pinned_left_ = kArenaPiece;
   }
-  uint8_t *p = arena_at_;
-  arena_at_ += need;
-  arena_left_ -= need;
-  if (opt_.anon_arena && !anon_pieces_.empty()) anon_pieces_.back().used = kArenaPiece - arena_left_;
+  auto *p = pinned_at_;
+  pinned_at_ += need;
+  pinned_left_ -= need;
   return p;
-}
-
-// Each huge piece's filled part in huge pages before any list binds it (record_prompt_copy). Compaction moves small
-// pages, locked ones too while vm.compact_unevictable_allowed is 1, but not huge ones, and khugepaged would collapse
-// the small ones later, under the bindings. Best effort: a range the kernel cannot collapse now stays in small pages.
-void Runtime::settle_arena() {
-  const uint64_t huge = 2ull << 20;
-  const auto t0 = std::chrono::steady_clock::now();
-  uint64_t ranges = 0, collapsed = 0;
-  uint64_t reserved = 0;
-  for (const AnonPiece &a : anon_pieces_)
-    if (a.reserved)
-      reserved++;
-    else
-      for (uint64_t o = 0; o + huge <= a.used; o += huge, ranges++)
-        if (a.in_huge && madvise(a.at + o, huge, MADV_COLLAPSE) == 0) collapsed++;
-  const std::string lock = arena_lock_errno_ ? std::string("not locked (mlock2: ") + std::strerror(arena_lock_errno_) +
-                                                   "), so the kernel may swap it out"
-                                             : "locked in memory";
-  std::fprintf(stderr,
-               "engine: the arena: %llu of %llu pieces in reserved huge pages; of the rest, %llu of %llu 2 MiB ranges "
-               "in huge pages, in %.2f s; %s\n",
-               (unsigned long long)reserved, (unsigned long long)anon_pieces_.size(), (unsigned long long)collapsed,
-               (unsigned long long)ranges,
-               std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), lock.c_str());
 }
 
 // The loader's thread count: probed on the largest shard, and kept in ENGINE_CACHE_DIR beside the draft layer's
@@ -609,7 +526,7 @@ double Runtime::measure_copy(uint32_t card) {
 double Runtime::measure_host_read() {
   constexpr uint64_t kTask = 4ull << 20, kMost = 4ull << 30;
   std::vector<const uint64_t *> tasks;
-  for (const AnonPiece &a : anon_pieces_)
+  for (const auto &a : arena_->pieces())
     for (uint64_t o = 0; o + kTask <= a.used && tasks.size() * kTask < kMost; o += kTask)
       tasks.push_back(reinterpret_cast<const uint64_t *>(a.at + o));
   if (tasks.empty()) return 0;

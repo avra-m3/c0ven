@@ -343,7 +343,7 @@ void Runtime::Transition::mtp(Card &card) {
 void Runtime::Transition::arena(std::span<const uint32_t> cached) {
   if (!target.opt_.anon_arena) return;
   std::vector<uint8_t> reserved;
-  for (const auto &p : source.anon_pieces_) reserved.push_back(p.reserved);
+  for (const auto &p : source.arena_->pieces()) reserved.push_back(source.host_pool_->contains(p.at));
   uint32_t pieces = 0;
   uint64_t left = 0;
   for (uint32_t l = 0; l < cached.size(); ++l) {
@@ -363,25 +363,9 @@ void Runtime::Transition::arena(std::span<const uint32_t> cached) {
 }
 
 uint8_t *Runtime::Transition::piece(uint64_t bytes) {
-  if (target.opt_.anon_arena && target.arena_left_ < bytes) {
-    const auto j = target.anon_pieces_.size();
-    const auto i = reuse.pieces.at(j);
-    if (i == shared::Recycle::fresh) {
-      const bool huge = reuse.extra_huge != 0;
-      if (huge) --reuse.extra_huge;
-      return target.arena_piece(bytes, huge);
-    }
-    const auto &p = source.anon_pieces_.at(i);
-    target.anon_pieces_.push_back({Mapping(nullptr, Unmap{0}), p.at, 0, p.in_huge, p.reserved});
-    if (p.reserved) {
-      move.drain.adopt(target.host_pool_->borrow_piece(*source.host_pool_, p.at));
-    } else {
-      move.drain.adopt([&a = source, &b = target, i, j] {
-        b.anon_pieces_[j].map = std::move(a.anon_pieces_[i].map);
-      });
-    }
-    target.arena_at_ = p.at;
-    target.arena_left_ = kArenaPiece;
+  if (target.arena_ && target.arena_->remaining() < bytes) {
+    const auto i = reuse.pieces.at(target.arena_->pieces().size());
+    if (i != shared::Recycle::fresh) move.drain.adopt(target.arena_->borrow(*source.arena_, i));
   }
   return target.arena_piece(bytes);
 }

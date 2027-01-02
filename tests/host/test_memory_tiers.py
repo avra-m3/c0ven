@@ -578,6 +578,13 @@ def test_flash_next_only_allocates_the_ring_when_experts_spill():
         assert v + h + s == m.experts // m.layers
 
 
+def test_exact_piece_memlock_excludes_trimmed_alignment_padding():
+    model = model_memory(TABLE)
+    opts = plan_options(host_memory=100 * GIB, hugetlb_pool=0)
+    assert not plan(model, replace(opts, arena_memlock=GIB - 1)).arena_bytes
+    assert 0 < plan(model, replace(opts, arena_memlock=GIB)).arena_bytes <= GIB
+
+
 @pytest.mark.parametrize("pieces", [0, 3])
 def test_memlock_limits_ordinary_not_reserved_arena_pieces(pieces: int):
     m = model_memory(TABLE)

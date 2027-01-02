@@ -81,7 +81,7 @@ uint8_t *Rebind::piece() {
   const auto &pieces = arena.pieces();
   const auto count = pieces.size();
   bool borrowed = false;
-  if (pieces.empty() || pieces.back().used + Experts::slot_bytes > gib) {
+  if (arena.remaining() < Experts::slot_bytes) {
     const auto i = reuse.pieces.at(count);
     if (i != shared::Recycle::fresh) {
       drain.adopt(arena.borrow(sources.front().weights.arena(), i));

@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "api/model.h"
+#include "cpu/arena.h"
 #include "cpu/experts.h"
 #include "load/direct.h"
 #include "load/gguf.h"
@@ -392,13 +393,12 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   void install_copies();
   void log_share(const char *why, std::chrono::steady_clock::time_point t0 = {});
   uint8_t *spare_piece(uint64_t need);
-  uint8_t *arena_piece(uint64_t need, std::optional<bool> reserve = {});
+  uint8_t *arena_piece(uint64_t need);
   void init_kv_host(bool first);
   void flush_dec_kv(uint32_t dev, uint32_t l, const StepIn *rows, uint32_t n);
   double measure_host_read();
   unsigned loader_threads();
   double measure_copy(uint32_t card);
-  void settle_arena();
   uint32_t ngram_ev() const;  // the event the host signals when a decode step's n-gram rows are in
   uint32_t idx_ev(uint32_t attn, uint32_t c) const;  // rank c's indexer candidates of attention layer attn are out
   uint32_t handoff_ev(uint32_t dev) const;           // decode residual handoff event for physical card dev
@@ -552,32 +552,12 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   uint8_t *swap_buf_ = nullptr;  // pinned host memory: swap_next_'s halves, card-minor
   uint64_t swap_buf_bytes_ = 0;
 
-  // The prompt path (prompt.cpp): the chunk's plan, embeddings and n-gram rows, its events.
   static constexpr uint64_t kArenaPiece = 1ull << 30;
-  uint8_t *arena_at_ = nullptr;  // the arena's current piece, and what is left of it
-  uint64_t arena_left_ = 0;
-  struct Unmap {
-    size_t bytes;
-    void operator()(void *map) const noexcept;
-  };
-  using Mapping = std::unique_ptr<void, Unmap>;
-  struct AnonPiece {
-    Mapping map;
-    uint8_t *at;       // the piece: 2 MiB aligned, kArenaPiece bytes
-    uint64_t used;     // bytes of it arena_piece has handed out
-    bool in_huge;      // it may take huge pages (kKeepFreeHuge)
-    bool reserved;     // from the host's reserved huge pages (hugetlb_piece), never moved, swapped or locked
-  };
-  std::vector<AnonPiece> anon_pieces_;  // Options::anon_arena
-  // The host's free 2 MiB blocks the arena leaves alone. A host with too few of them in its free memory compacts and
-  // reclaims without end, and each small arena page that moves stops the card while its binding is made again. So
-  // the pieces past this limit stay in small pages: those come from the host's broken-up free memory first, and
-  // nothing moves them while the host has blocks to spare.
-  static constexpr uint64_t kKeepFreeHuge = 5ull << 30;
-  uint64_t huge_pieces_ = 0;
-  uint64_t thp_pieces_ = 0;    // the pieces not from reserved huge pages, which huge_pieces_ counts
-  bool thp_settled_ = false;   // huge_pieces_ is set
-  int arena_lock_errno_ = 0;            // why mlock2 failed for a piece; 0: every piece is locked
+  std::optional<cpu::Arena> arena_;
+  uint8_t *pinned_at_ = nullptr;  // Level Zero owns the pieces when anon_arena is off.
+  uint64_t pinned_left_ = 0;
+
+  // The prompt path (prompt.cpp): the chunk's plan, embeddings and n-gram rows, its events.
   uint32_t tmax_ = 0;
   uint32_t last_width_ = 1;  // the width of the last decode step
   PromptPlan *pplan_ = nullptr;  // the chunk's plan, then its runs' (PROMPT_MAX_RUNS, n 0 when unused)

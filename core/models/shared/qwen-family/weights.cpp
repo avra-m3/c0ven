@@ -519,6 +519,10 @@ void Runtime::load_experts(bool first, Transition *tx) {
     host_poll_ = false;
   }
   if (tx) tx->arena(count);
+  if (first && opt_.anon_arena) {
+    const auto fresh = tx ? tx->reuse.extra_huge : opt_.arena_huge_pieces;
+    arena_.emplace(kArenaPiece, cpu::Arena::Policy::thp, opt_.hugetlb_arena ? fresh * kArenaPiece : 0, host_pool_.get());
+  }
   std::vector<qwen_family::ExpertLayer> layers;
   for (uint32_t l = 0; l < shape_.layers; l++) {
     if (first) {

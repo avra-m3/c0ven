@@ -1038,9 +1038,7 @@ def _arena_budget(m: ModelMemory, o: PlanOptions, pinned_outside_arena: int) -> 
         largest = max(m.layer_expert_bytes, default=m.expert_bytes)
         payload = max(0, payload - (-(-largest // 256) * 256 - 1))
     reserved = o.arena_pool // ARENA_PIECE * payload
-    # Qwen locks the alignment slack too. Nano trims it before mlock2.
-    piece = ARENA_PIECE + (2 * MIB if m.uniform_cache else 0)
-    locked = max(0, o.arena_memlock) // piece * payload if o.arena_memlock is not None else None
+    locked = max(0, o.arena_memlock) // ARENA_PIECE * payload if o.arena_memlock is not None else None
     limit = _plan_limit(m, o)
     if limit is None:
         return reserved + (locked or 0)
